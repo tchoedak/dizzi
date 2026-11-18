@@ -8,6 +8,7 @@
 //! - [`codex`]: Codex hook and rollout shapes.
 //! - [`tree`]: working-tree changes, so edits count however they were made.
 //! - [`replay`]: Claude Code transcripts to turns of events (D9 baseline).
+//! - [`report`]: the live gate report and item 1 secondary metrics.
 
 pub mod codex;
 pub mod evidence;
@@ -15,4 +16,5 @@ pub mod gate;
 pub mod observe;
 pub mod predict;
 pub mod replay;
+pub mod report;
 pub mod tree;

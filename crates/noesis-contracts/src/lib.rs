@@ -186,6 +186,10 @@ pub struct StopRequested {
     pub session_id: String,
     pub prompt_id: Option<String>,
     pub stop_hook_active: bool,
+    /// What the model just told the user (`last_assistant_message`), when
+    /// the host sends it. Recorded for the gate report, never used to allow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<String>,
 }
 
 /// `Some` means block the stop with this reason.
@@ -230,6 +234,70 @@ pub struct Episode {
     pub tree_base: Option<String>,
 }
 
+/// One evidence-gate decision at `Stop`, as recorded for the gate report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopRecord {
+    pub session_id: String,
+    pub prompt_id: Option<String>,
+    /// The turn's last episode `seq` when the stop arrived (0 if none), so
+    /// later episodes are known to come after this decision.
+    pub after_seq: i64,
+    /// `allow`, `block`, or `shadow-block` (the gate is off, but would have
+    /// blocked: the ablation arm).
+    pub decision: String,
+    /// `no-edits`, `verified`, `loop-guard` or `unverified-edits`.
+    pub reason: String,
+    /// Edits not followed by a passing check, whatever was decided (the loop
+    /// guard allows those too).
+    pub unverified: bool,
+    /// Whether the final message says the change is unverified; `None` when
+    /// the host sent no message.
+    pub declared: Option<bool>,
+    pub at: i64,
+}
+
+/// `gate.report` parameters: stops at or after `since` (unix seconds).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GateReportRequest {
+    pub since: i64,
+}
+
+/// How the evidence gate behaved live, and the item 1 secondary metrics.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GateReport {
+    /// Turns that reached `Stop` at least once.
+    pub turns: u64,
+    /// Turns never blocked, by why the last stop was allowed.
+    pub allowed_no_edits: u64,
+    pub allowed_verified: u64,
+    pub allowed_other: u64,
+    /// Turns blocked at least once.
+    pub blocked: u64,
+    /// Turns with the gate off that it would have blocked.
+    pub shadow_blocked: u64,
+    /// What blocked turns did next: a check passed and the turn ended
+    /// verified; checks ran but the turn still ended unverified; the turn
+    /// ended saying it was unverified; or nothing at all.
+    pub after_block_verified: u64,
+    pub after_block_checks_failed: u64,
+    pub after_block_declared: u64,
+    pub after_block_nothing: u64,
+    /// Blocks whose message already said the change was unverified: the
+    /// cost of the gate not trusting declarations.
+    pub blocked_while_declared: u64,
+    /// Verifications run, how many carried a `predict:` line, and how those
+    /// were scored.
+    pub verifications: u64,
+    pub predicted: u64,
+    pub predictions_matched: u64,
+    pub predictions_mismatched: u64,
+    /// Turns with a failed check, how many later passed, and the median
+    /// number of checks from the first failure to the first pass.
+    pub turns_with_failure: u64,
+    pub recovered: u64,
+    pub median_loop_length: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListEpisodes {
     pub session_id: Option<String>,
@@ -252,6 +320,7 @@ pub mod rpc {
     pub const SESSION_STOP: &str = "session.stop";
     pub const EPISODE_END: &str = "episode.end";
     pub const EPISODE_LIST: &str = "episode.list";
+    pub const GATE_REPORT: &str = "gate.report";
 
     pub const PARSE_ERROR: i64 = -32700;
     pub const METHOD_NOT_FOUND: i64 = -32601;

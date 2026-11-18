@@ -12,6 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use noesis_contracts::GateReport;
 use noesis_episodes::gate::{classify_turn, TurnClass};
 use noesis_episodes::replay::replay;
 use noesis_episodes::tree::Fingerprint;
@@ -423,6 +424,68 @@ pub fn print(report: &Report, top: usize) {
     row("TOTAL", &report.total);
     println!(
         "rate = false-done / turns with code edits. Heuristic: hand-label a --sample before trusting it."
+    );
+}
+
+/// `noesis eval gate`: the live record, as counts and shares.
+pub fn print_gate(r: &GateReport, days: u32) {
+    let pct = |n: u64, of: u64| {
+        if of == 0 {
+            "-".to_string()
+        } else {
+            format!("{:.0}%", n as f64 * 100.0 / of as f64)
+        }
+    };
+    println!("last {days} days: {} turns reached Stop", r.turns);
+    println!(
+        "  allowed: {} no edits, {} verified, {} other (loop guard from another hook, gate off)",
+        r.allowed_no_edits, r.allowed_verified, r.allowed_other
+    );
+    println!(
+        "  blocked: {} turns ({} of turns)",
+        r.blocked,
+        pct(r.blocked, r.turns)
+    );
+    if r.blocked > 0 {
+        println!("  after a block:");
+        println!(
+            "    ran a check and ended verified   {:>4}",
+            r.after_block_verified
+        );
+        println!(
+            "    ran checks, still unverified     {:>4}",
+            r.after_block_checks_failed
+        );
+        println!(
+            "    said it was unverified           {:>4}",
+            r.after_block_declared
+        );
+        println!(
+            "    did nothing                      {:>4}",
+            r.after_block_nothing
+        );
+        println!(
+            "  blocked although the message already said unverified: {}",
+            r.blocked_while_declared
+        );
+    }
+    if r.shadow_blocked > 0 {
+        println!("  gate off, would have blocked: {} turns", r.shadow_blocked);
+    }
+    let scored = r.predictions_matched + r.predictions_mismatched;
+    println!(
+        "predictions: {} of {} checks had one; {} scored, {} right",
+        r.predicted,
+        r.verifications,
+        scored,
+        pct(r.predictions_matched, scored)
+    );
+    let median = r
+        .median_loop_length
+        .map_or("-".to_string(), |m| format!("{m:.1}"));
+    println!(
+        "loops: {} turns had a failing check, {} later passed; median {median} checks from first failure to pass",
+        r.turns_with_failure, r.recovered
     );
 }
 

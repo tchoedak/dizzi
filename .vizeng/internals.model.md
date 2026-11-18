@@ -98,6 +98,7 @@ notes: Item 1 slice built as EpisodeService (episodes.rs): records episodes, sco
 -> writes CautionMarkerStore (incidents)
 -> calls SubprocessExecAdapter (recall verifier) [weak]
 -> reads WorkingTreeSource (tree fingerprint)
+-> calls GateReportTransform (turns + stops)
 
 ## EventSalienceRouter [Router]
 group: runtime
@@ -117,8 +118,8 @@ paths: crates/noesis-episodes/src/predict.rs; crates/noesis-episodes/src/observe
 
 ## DoneEvidenceGate [Gate]
 group: runtime
-purpose: Block ending a turn whose code edits have no successful check or run after the last edit, unless the agent says the change is unverified (2.6). Edits count however they were made: a working-tree fingerprint change is an edit, and a check that changed files is not evidence for them. Open loops (5.3) not yet.
-in: the turn's episodes (kind, outcome, tree fingerprint) + stop_hook_active
+purpose: Block ending a turn whose code edits have no successful check or run after the last edit (2.6). The block asks for a check or an explicit 'unverified'; the host's loop guard allows the next stop. Edits count however they were made: a working-tree fingerprint change is an edit, and a check that changed files is not evidence for them. Open loops (5.3) not yet.
+in: the turn's episodes (kind, outcome, tree fingerprint) + stop_hook_active; the final message is recorded, never used to allow
 out: Allow | Block + reason
 paths: crates/noesis-episodes/src/gate.rs; crates/noesis-episodes/src/evidence.rs; crates/noesis-episodes/src/tree.rs
 
@@ -204,7 +205,7 @@ never: rewrite or delete entries except by rotation policy
 effects: disk append, 0600
 fails: append failure -> pipeline returns error Verdict; no decision without a record
 paths: crates/noesisd/src/store/episodes.rs
-notes: Built (item 1) as SQLite tables episodes + session_state in state.db; the append-only JSONL log is not built yet.
+notes: Built (item 1) as SQLite tables episodes, stops (one row per gate decision, including shadow blocks with the gate off) and session_state in state.db; the append-only JSONL log is not built yet.
 
 ## PlaceMemoryStore [Store]
 group: state
@@ -440,3 +441,12 @@ effects: runs `git status` with GIT_OPTIONAL_LOCKS=0; reads changed files
 fails: git error -> logged, episode recorded without a fingerprint; the tool-based rule still applies
 paths: crates/noesisd/src/sources/worktree.rs
 tests: crates/noesisd/src/sources/worktree.rs; crates/noesisd/src/episodes.rs
+
+## GateReportTransform [Transform]
+group: runtime
+purpose: Summarize how the evidence gate behaved live: blocks, what blocked turns did next, prediction accuracy, loop length before success (2.6 metrics).
+never: read the store or the network
+in: each turn's episodes + stop records
+out: GateReport (counts, median loop length)
+paths: crates/noesis-episodes/src/report.rs
+notes: Served by noesisd as gate.report; printed by `noesis eval gate`.

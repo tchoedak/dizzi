@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use noesis_client::DaemonClient;
 use noesis_contracts::{
-    rpc, Episode, HookContext, ListEpisodes, Pong, SessionStarted, StopDecision, StopRequested,
-    ToolEnded,
+    rpc, Episode, GateReport, GateReportRequest, HookContext, ListEpisodes, Pong, SessionStarted,
+    StopDecision, StopRequested, ToolEnded,
 };
 use serde_json::{json, Value};
 
@@ -63,6 +63,7 @@ fn stop(c: &DaemonClient, active: bool) -> Option<String> {
             session_id: "s1".into(),
             prompt_id: Some("p1".into()),
             stop_hook_active: active,
+            last_message: Some("Done.".into()),
         },
     )
     .unwrap()
@@ -163,6 +164,21 @@ fn evidence_gate_over_the_socket_and_episodes_persist() {
     );
     assert_eq!(eps[0].verify_class.as_deref(), Some("cargo test"));
     assert_eq!(stop(&c, false), None);
+
+    // Every decision was recorded and survives the restart.
+    let r = report(&c);
+    assert_eq!((r.turns, r.blocked, r.after_block_verified), (1, 1, 1));
+    assert_eq!(r.blocked_while_declared, 0, "\"Done.\" declares nothing");
+    assert_eq!(
+        (r.verifications, r.turns_with_failure, r.recovered),
+        (2, 1, 1)
+    );
+    assert_eq!(r.median_loop_length, Some(2.0));
+}
+
+fn report(c: &DaemonClient) -> GateReport {
+    c.call(rpc::GATE_REPORT, &GateReportRequest { since: 0 })
+        .unwrap()
 }
 
 #[test]
@@ -186,4 +202,10 @@ fn disabled_gate_never_blocks() {
         ended("t1", "Write", json!({"file_path": "src/b.rs"}), "ok", ""),
     );
     assert_eq!(stop(&c, false), None);
+    let r = report(&c);
+    assert_eq!(
+        (r.blocked, r.shadow_blocked),
+        (0, 1),
+        "the ablation arm records what the gate would have done"
+    );
 }

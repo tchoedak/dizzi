@@ -11,13 +11,17 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use noesis_contracts::{
-    Episode, HookContext, ListEpisodes, SessionStarted, StopDecision, StopRequested, ToolEnded,
+    Episode, GateReport, GateReportRequest, HookContext, ListEpisodes, SessionStarted,
+    StopDecision, StopRecord, StopRequested, ToolEnded,
 };
 use noesis_episodes::codex;
 use noesis_episodes::evidence::{classify, CallKind, PATCH_TOOL};
-use noesis_episodes::gate::{evaluate, GateDecision, TurnEvent};
+use noesis_episodes::gate::{
+    declares_unverified, evaluate, unverified_edits, AllowReason, GateDecision, TurnEvent,
+};
 use noesis_episodes::observe::{Observation, Outcome};
 use noesis_episodes::predict::{diff, find_prediction, parse_prediction, Lookup, Verdict};
+use noesis_episodes::report::{gate_report, stops_by_turn, TurnLog};
 use noesis_episodes::tree::{with_tree_changes, Step, TreeState};
 use serde_json::Value;
 
@@ -251,7 +255,7 @@ impl EpisodeService {
     }
 
     pub fn stop(&self, s: &StopRequested) -> Result<StopDecision> {
-        if !(self.cfg.episodes && self.cfg.evidence_gate) {
+        if !self.cfg.episodes {
             return Ok(StopDecision::default());
         }
         let episodes = self.store.turn(&s.session_id, s.prompt_id.as_deref())?;
@@ -274,17 +278,56 @@ impl EpisodeService {
             episodes.iter().map(turn_event).collect()
         };
         let decision = evaluate(&events, s.stop_hook_active);
+        let gate_on = self.cfg.evidence_gate;
+        let (recorded, reason) = match &decision {
+            GateDecision::Block(_) if gate_on => ("block", "unverified-edits"),
+            // Gate off: allow, but record what it would have done, so the
+            // ablation arm is measured too.
+            GateDecision::Block(_) => ("shadow-block", "unverified-edits"),
+            GateDecision::Allow(AllowReason::LoopGuard) => ("allow", "loop-guard"),
+            GateDecision::Allow(AllowReason::NoEdits) => ("allow", "no-edits"),
+            GateDecision::Allow(AllowReason::Verified) => ("allow", "verified"),
+        };
         log!(
-            "stop {} turn {}: {decision:?}",
+            "stop {} turn {}: {recorded} ({reason})",
             s.session_id,
             s.prompt_id.as_deref().unwrap_or("-")
         );
+        let record = StopRecord {
+            session_id: s.session_id.clone(),
+            prompt_id: s.prompt_id.clone(),
+            after_seq: 0,
+            decision: recorded.into(),
+            reason: reason.into(),
+            unverified: unverified_edits(&events) == Some(true),
+            declared: s.last_message.as_deref().map(declares_unverified),
+            at: 0,
+        };
+        // The report is measurement: losing a row must not change the
+        // decision, but it is logged, never dropped silently.
+        if let Err(e) = self.store.insert_stop(&record) {
+            log!("record stop for {} failed: {e:#}", s.session_id);
+        }
         Ok(StopDecision {
             block_reason: match decision {
-                GateDecision::Block(reason) => Some(reason),
-                GateDecision::Allow(_) => None,
+                GateDecision::Block(reason) if gate_on => Some(reason),
+                _ => None,
             },
         })
+    }
+
+    /// The live gate report over stops at or after `since`.
+    pub fn report(&self, r: &GateReportRequest) -> Result<GateReport> {
+        let mut turns = Vec::new();
+        for ((session, prompt), stops) in stops_by_turn(self.store.stops_since(r.since)?) {
+            let episodes = self.store.turn(&session, prompt.as_deref())?;
+            turns.push((episodes, stops));
+        }
+        let logs: Vec<TurnLog> = turns
+            .iter()
+            .map(|(episodes, stops)| TurnLog { episodes, stops })
+            .collect();
+        Ok(gate_report(&logs))
     }
 
     pub fn list(&self, l: &ListEpisodes) -> Result<Vec<Episode>> {
@@ -379,6 +422,7 @@ mod tests {
             session_id: "s1".into(),
             prompt_id: Some("p1".into()),
             stop_hook_active: active,
+            last_message: None,
         })
         .unwrap()
         .block_reason
