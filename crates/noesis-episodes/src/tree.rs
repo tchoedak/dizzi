@@ -2,83 +2,70 @@
 //! `python3 -c '...write_text...'`, a codegen script), not only through
 //! the host's edit tools.
 //!
-//! After each tool call noesisd takes a fingerprint of the repo's changed
-//! source files. A call that changed it is an edit; a verification that
+//! After each tool call noesisd takes a fingerprint of the repo's source
+//! files that differ from the commit checked out when the turn started (its
+//! base). Diffing against that fixed base, not the current `HEAD`, means a
+//! `git commit` changes nothing, while a checkout or reset still does. A call that changed it is an edit; a verification that
 //! itself changed files is not evidence for those changes. The IO (running
 //! git, reading files) lives in noesisd; this module is the rules.
+
+use std::collections::HashMap;
 
 use crate::evidence::is_prose;
 use crate::gate::TurnEvent;
 
-/// Directories whose untracked contents are build or tool output.
-const ARTIFACT_DIRS: [&str; 17] = [
+/// Directories that only ever hold caches or installed dependencies, tracked
+/// or not (a commit can sweep them in when nothing ignores them).
+const CACHE_DIRS: [&str; 12] = [
     "__pycache__",
     ".pytest_cache",
     ".mypy_cache",
     ".ruff_cache",
     ".tox",
     ".venv",
-    "venv",
     "node_modules",
     ".next",
-    "target",
-    "dist",
-    "build",
-    "coverage",
     ".nyc_output",
     ".gradle",
     ".cache",
     ".noesis",
 ];
-/// Extensions of untracked files that are build or tool output.
+/// Directory names that usually hold build output but can hold source:
+/// excluded only while untracked.
+const BUILD_DIRS: [&str; 5] = ["target", "dist", "build", "coverage", "venv"];
+/// Extensions of build or tool output, tracked or not.
 const ARTIFACT_EXTENSIONS: [&str; 9] =
     ["pyc", "pyo", "o", "a", "so", "dylib", "class", "log", "tmp"];
 
-/// One changed path from `git status --porcelain=v1 -z`.
+/// One path that differs from the turn's base commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
     pub path: String,
     pub untracked: bool,
 }
 
-/// Parses `git status --porcelain=v1 -z --untracked-files=all`. Renames
-/// and copies carry the old path as a second field; only the new path is
-/// kept (the old one is gone from the tree).
-pub fn parse_porcelain(out: &[u8]) -> Vec<Change> {
-    let text = String::from_utf8_lossy(out);
-    let mut fields = text.split('\0');
-    let mut changes = Vec::new();
-    while let Some(entry) = fields.next() {
-        if entry.len() < 4 {
-            continue;
-        }
-        let (xy, path) = entry.split_at(3);
-        let xy = xy.as_bytes();
-        if matches!(xy[0], b'R' | b'C') {
-            fields.next();
-        }
-        changes.push(Change {
-            path: path.to_string(),
-            untracked: xy[0] == b'?',
-        });
-    }
-    changes
+/// Paths from NUL-separated git output (`git diff --name-only -z`,
+/// `git ls-files -z`).
+pub fn nul_paths(out: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(out)
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
-/// Whether a changed path belongs in the fingerprint: never prose, and
-/// untracked files only when they are not build or tool output.
+/// Whether a changed path belongs in the fingerprint: never prose, caches
+/// or compiled output; build directories only once tracked.
 pub fn counts(c: &Change) -> bool {
-    if is_prose(&c.path) {
-        return false;
-    }
-    if !c.untracked {
-        return true;
-    }
     let file = c.path.rsplit('/').next().unwrap_or("");
-    let in_artifact_dir = c.path.split('/').any(|p| ARTIFACT_DIRS.contains(&p));
+    let dirs: Vec<&str> = c.path.split('/').collect();
+    let dirs = &dirs[..dirs.len() - 1];
     let ext = file.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-    let artifact_ext = matches!(ext.as_deref(), Some(e) if ARTIFACT_EXTENSIONS.contains(&e));
-    !(in_artifact_dir || artifact_ext || file == ".DS_Store")
+    let artifact = matches!(ext.as_deref(), Some(e) if ARTIFACT_EXTENSIONS.contains(&e))
+        || file == ".DS_Store"
+        || dirs.iter().any(|d| CACHE_DIRS.contains(d))
+        || (c.untracked && dirs.iter().any(|d| BUILD_DIRS.contains(d)));
+    !(artifact || is_prose(&c.path))
 }
 
 /// FNV-1a, 64 bit: stable across Rust versions and restarts, unlike
@@ -116,7 +103,16 @@ impl Fingerprint {
 /// flag is off).
 pub struct Step {
     pub event: TurnEvent,
-    pub tree: Option<String>,
+    pub tree: Option<TreeState>,
+}
+
+/// A fingerprint and the repo it was taken in. Fingerprints are only
+/// compared within one repo: a session that moves between repos has not
+/// edited anything by moving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeState {
+    pub root: String,
+    pub fp: String,
 }
 
 /// Turn events with tree changes made explicit: a step whose fingerprint
@@ -126,15 +122,15 @@ pub struct Step {
 /// baseline: changes before it (including the user's own between turns) are
 /// not attributed to the agent.
 pub fn with_tree_changes(steps: &[Step]) -> Vec<TurnEvent> {
-    let mut last: Option<&str> = None;
+    let mut last: HashMap<&str, &str> = HashMap::new();
     let mut out = Vec::with_capacity(steps.len());
     for s in steps {
         out.push(s.event.clone());
-        if let Some(fp) = s.tree.as_deref() {
-            if matches!(last, Some(prev) if prev != fp) && s.event != TurnEvent::CodeEdit {
+        if let Some(t) = &s.tree {
+            let prev = last.insert(&t.root, &t.fp);
+            if matches!(prev, Some(p) if p != t.fp) && s.event != TurnEvent::CodeEdit {
                 out.push(TurnEvent::CodeEdit);
             }
-            last = Some(fp);
         }
     }
     out
@@ -147,30 +143,12 @@ mod tests {
     use TurnEvent::*;
 
     #[test]
-    fn porcelain_parses_renames_untracked_and_spaces() {
-        let out = b" M src/a.rs\0R  new name.rs\0old.rs\0?? tests/t.py\0D  gone.rs\0";
+    fn nul_paths_keep_spaces_and_skip_the_trailing_nul() {
         assert_eq!(
-            parse_porcelain(out),
-            [
-                Change {
-                    path: "src/a.rs".into(),
-                    untracked: false
-                },
-                Change {
-                    path: "new name.rs".into(),
-                    untracked: false
-                },
-                Change {
-                    path: "tests/t.py".into(),
-                    untracked: true
-                },
-                Change {
-                    path: "gone.rs".into(),
-                    untracked: false
-                },
-            ]
+            nul_paths(b"src/a.rs\0new name.rs\0"),
+            ["src/a.rs", "new name.rs"]
         );
-        assert!(parse_porcelain(b"").is_empty());
+        assert!(nul_paths(b"").is_empty());
     }
 
     #[test]
@@ -190,6 +168,13 @@ mod tests {
         assert!(!c("target/debug/noesis", true));
         assert!(!c("run.log", true));
         assert!(!c(".DS_Store", true));
+        assert!(
+            !c("__pycache__/calc.cpython-312.pyc", false),
+            "committed caches still do not count"
+        );
+        assert!(!c("pkg/node_modules/x/index.js", false));
+        assert!(c("target/notes.rs", false));
+        assert!(!c("target/notes.rs", true));
     }
 
     #[test]
@@ -207,10 +192,31 @@ mod tests {
     }
 
     fn step(event: TurnEvent, tree: Option<&str>) -> Step {
+        in_repo("/r", event, tree)
+    }
+
+    fn in_repo(root: &str, event: TurnEvent, tree: Option<&str>) -> Step {
         Step {
             event,
-            tree: tree.map(str::to_string),
+            tree: tree.map(|fp| TreeState {
+                root: root.into(),
+                fp: fp.into(),
+            }),
         }
+    }
+
+    #[test]
+    fn fingerprints_compare_only_within_a_repo() {
+        let events = with_tree_changes(&[
+            in_repo("/a", Other, Some("fa")),
+            in_repo("/b", Other, Some("fb")),
+            in_repo("/a", Verification { ok: true }, Some("fa")),
+            in_repo("/b", Other, Some("fb2")),
+        ]);
+        assert_eq!(
+            events,
+            [Other, Other, Verification { ok: true }, Other, CodeEdit]
+        );
     }
 
     #[test]

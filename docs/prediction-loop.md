@@ -64,9 +64,11 @@ At `Stop`, over the current turn's episodes (same `prompt_id`):
    These never count: commands that only inspect, move files or talk to git; heredoc bodies; sourcing `.env` files.
 4. Otherwise, block: either run the check that proves the change, or say explicitly that it is unverified and why.
 
-**Edits however they were made.** Edit tools are not the only way files change: `sed -i`, a `python3 -c` that rewrites a file, a codegen script. After each tool call, `noesisd` takes a fingerprint of the repo's changed source files:
-- **How:** `git status` run with `GIT_OPTIONAL_LOCKS=0`, plus the contents of the changed files. It is read-only and takes about 20 ms on the repos measured.
-- **Excluded:** prose, and untracked build or tool output (`__pycache__`, `node_modules`, `target`, `*.pyc`, ...).
+**Edits however they were made.** Edit tools are not the only way files change: `sed -i`, a `python3 -c` that rewrites a file, a codegen script. After each tool call, `noesisd` takes a fingerprint of the repo's source files that differ from the turn's **base**, the commit checked out at the turn's first fingerprint in that repo:
+- **How:** `git diff --name-only <base>` and `git ls-files --others`, both run with `GIT_OPTIONAL_LOCKS=0`, plus the contents of those files. It is read-only and takes about 20 ms on the repos measured.
+- **Why a fixed base:** a `git commit` changes no file contents, so it must not change the fingerprint. A first version diffed against the current `HEAD`; committing after the tests emptied the diff and counted as an edit (caught live by this gate on its own author). A checkout or reset still counts, since contents change.
+- **Excluded:** prose; caches, dependencies and compiled output wherever they are (`__pycache__`, `node_modules`, `*.pyc`, ...); `target`, `dist`, `build` and similar only while untracked.
+- **Per repo:** fingerprints are compared only within the same repo root, so moving between repos is not an edit.
 - **Read-only tools** (`Read`, `Grep`, ...) are fingerprinted only when they are the turn's first call, to set its baseline.
 
 A call after which the fingerprint differs from the previous one counts as an edit, placed after the call's own event. So a verification that itself changed files is not evidence for those changes. The first fingerprint of a turn is the baseline: the user's own changes between turns are not attributed to the agent. Outside a git repo, only the edit tools count.

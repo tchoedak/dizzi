@@ -18,7 +18,7 @@ use noesis_episodes::evidence::{classify, CallKind, PATCH_TOOL};
 use noesis_episodes::gate::{evaluate, GateDecision, TurnEvent};
 use noesis_episodes::observe::{Observation, Outcome};
 use noesis_episodes::predict::{diff, find_prediction, parse_prediction, Lookup, Verdict};
-use noesis_episodes::tree::{with_tree_changes, Step};
+use noesis_episodes::tree::{with_tree_changes, Step, TreeState};
 use serde_json::Value;
 
 use crate::config::PredictionConfig;
@@ -53,6 +53,12 @@ const READ_ONLY_TOOLS: [&str; 9] = [
     "TodoWrite",
     "ToolSearch",
 ];
+
+struct Snapshot {
+    root: String,
+    base: String,
+    fp: String,
+}
 
 pub struct EpisodeService {
     store: EpisodeStore,
@@ -96,7 +102,7 @@ impl EpisodeService {
             CallKind::Verification(c) => c.clone(),
             _ => program_of(&t.tool_input),
         };
-        let tree_fp = self.tree_fingerprint(&t)?;
+        let tree = self.tree_snapshot(&t)?;
         let inserted = self.store.insert(&NewEpisode {
             id: t.tool_use_id.clone(),
             session_id: t.session_id.clone(),
@@ -119,7 +125,9 @@ impl EpisodeService {
                 Some(Verdict::Mismatch(d)) => Some(d.clone()),
                 _ => None,
             },
-            tree_fp,
+            tree_fp: tree.as_ref().map(|s| s.fp.clone()),
+            tree_root: tree.as_ref().map(|s| s.root.clone()),
+            tree_base: tree.map(|s| s.base),
         })?;
         if !inserted {
             log!(
@@ -147,26 +155,42 @@ impl EpisodeService {
         Ok(HookContext { context })
     }
 
-    /// The working-tree fingerprint after this call, if one is needed. A
-    /// git failure is logged and recorded as no fingerprint: this is not a
-    /// safety path, and the tool-based rule still applies.
-    fn tree_fingerprint(&self, t: &ToolEnded) -> Result<Option<String>> {
+    /// The working-tree snapshot after this call, if one is needed. The base
+    /// is the commit from the turn's first snapshot in the same repo, so a
+    /// commit during the turn changes nothing. A git failure is logged and
+    /// recorded as no snapshot: this is not a safety path, and the
+    /// tool-based rule still applies.
+    fn tree_snapshot(&self, t: &ToolEnded) -> Result<Option<Snapshot>> {
         let Some(cwd) = t.cwd.as_deref().filter(|_| self.cfg.tree_changes) else {
             return Ok(None);
         };
-        if READ_ONLY_TOOLS.contains(&t.tool_name.as_str())
-            && self
-                .store
-                .turn(&t.session_id, t.prompt_id.as_deref())?
+        let turn = self.store.turn(&t.session_id, t.prompt_id.as_deref())?;
+        let snap = || -> Result<Option<Snapshot>> {
+            let Some(root) = worktree::repo_root(Path::new(cwd))? else {
+                return Ok(None);
+            };
+            let root_s = root.display().to_string();
+            let earlier = turn
                 .iter()
-                .any(|e| e.tree_fp.is_some())
-        {
-            return Ok(None);
-        }
-        Ok(match worktree::fingerprint(Path::new(cwd)) {
-            Ok(fp) => fp,
+                .find(|e| e.tree_root.as_deref() == Some(root_s.as_str()));
+            if earlier.is_some() && READ_ONLY_TOOLS.contains(&t.tool_name.as_str()) {
+                return Ok(None);
+            }
+            let base = match earlier.and_then(|e| e.tree_base.clone()) {
+                Some(b) => b,
+                None => worktree::head(&root)?,
+            };
+            let fp = worktree::fingerprint(&root, &base)?;
+            Ok(Some(Snapshot {
+                root: root_s,
+                base,
+                fp,
+            }))
+        };
+        Ok(match snap() {
+            Ok(s) => s,
             Err(e) => {
-                log!("tree fingerprint for {} failed: {e:#}", t.tool_use_id);
+                log!("tree snapshot for {} failed: {e:#}", t.tool_use_id);
                 None
             }
         })
@@ -236,7 +260,13 @@ impl EpisodeService {
                 .iter()
                 .map(|e| Step {
                     event: turn_event(e),
-                    tree: e.tree_fp.clone(),
+                    tree: match (&e.tree_root, &e.tree_fp) {
+                        (Some(root), Some(fp)) => Some(TreeState {
+                            root: root.clone(),
+                            fp: fp.clone(),
+                        }),
+                        _ => None,
+                    },
                 })
                 .collect();
             with_tree_changes(&steps)
@@ -613,6 +643,20 @@ mod tests {
             stop(&s, false).is_none(),
             "a check after the change verifies it"
         );
+        // Seen live: committing after the check emptied `git status` and
+        // counted as an edit. The fingerprint is against the turn's base.
+        let ok = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("git add -A && git -c user.email=t@t -c user.name=t commit -qm fix")
+            .current_dir(repo.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        s.tool_ended(bash("c2", "git add -A && git commit -m fix"))
+            .unwrap();
+        assert!(stop(&s, false).is_none(), "a commit is not an edit");
         // A Read does not need a fingerprint once the turn has a baseline.
         s.tool_ended(in_repo(
             ended("d", "Read", json!({"file_path": "calc.py"}), "ok", ""),

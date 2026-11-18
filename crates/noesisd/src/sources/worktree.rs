@@ -1,19 +1,22 @@
-//! WorkingTreeSource: the fingerprint of a repo's changed source files, for
-//! the evidence gate (rules in `noesis_episodes::tree`).
+//! WorkingTreeSource: the fingerprint of a repo's source files that differ
+//! from a base commit, for the evidence gate (rules in
+//! `noesis_episodes::tree`).
 //!
-//! Read-only: `git status` runs with `GIT_OPTIONAL_LOCKS=0`, so it never
-//! takes `index.lock` from under the user's own git commands, and file
-//! contents are read, never written.
+//! Read-only: git runs with `GIT_OPTIONAL_LOCKS=0`, so it never takes
+//! `index.lock` from under the user's own git commands, and file contents
+//! are read, never written.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
-use noesis_episodes::tree::{counts, parse_porcelain, Fingerprint};
+use noesis_episodes::tree::{counts, nul_paths, Change, Fingerprint};
 
 /// Files larger than this are fingerprinted by size and mtime, not content.
 const CONTENT_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
+/// Git's empty tree: the base of a repo with no commits yet.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 fn git(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
     Command::new("git")
@@ -25,8 +28,24 @@ fn git(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
         .with_context(|| format!("run git {}", args.join(" ")))
 }
 
+fn git_ok(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let out = git(dir, args)?;
+    if !out.status.success() {
+        bail!(
+            "git {} in {} failed: {}",
+            args.join(" "),
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(out.stdout)
+}
+
 /// The repo root containing `cwd`, or `None` if it is not in a git repo.
-fn repo_root(cwd: &Path) -> Result<Option<PathBuf>> {
+pub fn repo_root(cwd: &Path) -> Result<Option<PathBuf>> {
+    if !cwd.is_dir() {
+        return Ok(None);
+    }
     let out = git(cwd, &["rev-parse", "--show-toplevel"])?;
     if !out.status.success() {
         return Ok(None);
@@ -35,32 +54,39 @@ fn repo_root(cwd: &Path) -> Result<Option<PathBuf>> {
     Ok((!root.is_empty()).then(|| PathBuf::from(root)))
 }
 
-/// Fingerprint of the changed source files under `cwd`'s repo, or `None`
-/// outside a git repo. Two calls give the same value iff the same files
-/// have the same contents (prose and untracked build output excluded).
-pub fn fingerprint(cwd: &Path) -> Result<Option<String>> {
-    if !cwd.is_dir() {
-        return Ok(None);
-    }
-    let Some(root) = repo_root(cwd)? else {
-        return Ok(None);
-    };
-    let out = git(
-        &root,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-    )?;
-    if !out.status.success() {
-        bail!(
-            "git status in {} failed: {}",
-            root.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    let mut changes: Vec<_> = parse_porcelain(&out.stdout)
+/// The commit checked out now, or the empty tree in a repo with no commits.
+pub fn head(root: &Path) -> Result<String> {
+    let out = git(root, &["rev-parse", "--verify", "-q", "HEAD"])?;
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok(if out.status.success() && !id.is_empty() {
+        id
+    } else {
+        EMPTY_TREE.to_string()
+    })
+}
+
+/// Fingerprint of the source files in `root` whose working-tree contents
+/// differ from `base` (tracked changes, committed or not, plus untracked
+/// files). Two calls with the same base give the same value iff the same
+/// files have the same contents; prose and untracked build output are
+/// excluded.
+pub fn fingerprint(root: &Path, base: &str) -> Result<String> {
+    let tracked = git_ok(root, &["diff", "--name-only", "-z", "--no-renames", base])?;
+    let untracked = git_ok(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let mut changes: Vec<Change> = nul_paths(&tracked)
         .into_iter()
+        .map(|path| Change {
+            path,
+            untracked: false,
+        })
+        .chain(nul_paths(&untracked).into_iter().map(|path| Change {
+            path,
+            untracked: true,
+        }))
         .filter(counts)
         .collect();
     changes.sort_by(|a, b| a.path.cmp(&b.path));
+    changes.dedup_by(|a, b| a.path == b.path);
     let mut fp = Fingerprint::default();
     for c in &changes {
         fp.field(c.path.as_bytes());
@@ -83,7 +109,7 @@ pub fn fingerprint(cwd: &Path) -> Result<Option<String>> {
             }
         }
     }
-    Ok(Some(fp.hex()))
+    Ok(fp.hex())
 }
 
 #[cfg(test)]
@@ -103,15 +129,19 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_tracks_source_changes_only() {
+    fn fingerprint_tracks_source_changes_against_the_base() {
         let d = tempfile::tempdir().unwrap();
-        let fp = || fingerprint(d.path()).unwrap().unwrap();
-        assert_eq!(fingerprint(d.path()).unwrap(), None, "not a repo");
+        assert_eq!(repo_root(d.path()).unwrap(), None, "not a repo");
+        sh(d.path(), "git init -q");
+        let root = repo_root(d.path()).unwrap().unwrap();
+        assert_eq!(head(&root).unwrap(), EMPTY_TREE, "no commits yet");
         sh(
             d.path(),
-            "git init -q && printf 'a\\n' > calc.py && git add . && \
+            "printf 'a\\n' > calc.py && git add . && \
              git -c user.email=t@t -c user.name=t commit -qm init",
         );
+        let base = head(&root).unwrap();
+        let fp = || fingerprint(&root, &base).unwrap();
         let clean = fp();
         sh(
             d.path(),
@@ -122,19 +152,27 @@ mod tests {
         let edited = fp();
         assert_ne!(edited, clean);
         assert_eq!(fp(), edited, "stable without changes");
+        // Committing changes no content: same fingerprint against the base.
+        sh(
+            d.path(),
+            "git add -A && git -c user.email=t@t -c user.name=t commit -qm fix",
+        );
+        assert_eq!(fp(), edited, "a commit is not an edit");
         sh(d.path(), "printf 'c\\n' > calc.py");
-        assert_ne!(
+        assert_ne!(fp(), edited, "an edit after the commit is");
+        sh(d.path(), "git checkout -q calc.py");
+        assert_eq!(
             fp(),
             edited,
-            "a second edit to a modified file still changes it"
+            "restoring the committed file restores the fingerprint"
         );
         sh(d.path(), "echo t > test_new.py");
         let added = fp();
+        assert_ne!(added, edited);
         sh(d.path(), "rm calc.py");
-        assert_ne!(fp(), added);
+        assert_ne!(fp(), added, "a deletion is a change");
         assert!(!d.path().join(".git/index.lock").exists());
-        // A subdirectory resolves to the same repo.
-        sh(d.path(), "mkdir -p sub");
-        assert_eq!(fingerprint(&d.path().join("sub")).unwrap(), Some(fp()));
+        sh(d.path(), "mkdir -p sub && touch sub/x.rs");
+        assert_eq!(repo_root(&d.path().join("sub")).unwrap(), Some(root));
     }
 }
