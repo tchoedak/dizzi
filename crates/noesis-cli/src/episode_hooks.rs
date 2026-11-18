@@ -2,16 +2,25 @@
 //! `PostToolUseFailure` and `Stop`. Each maps the host payload to one RPC
 //! and maps the answer back to the host's output format (spike O5).
 //!
+//! Codex fires the same events (verified 2026-11-18, codex-cli 0.162.1) with
+//! three differences handled here: the turn key is `turn_id`, `tool_response`
+//! is a plain string, and a failing command still fires `PostToolUse` with no
+//! exit code, so the result is read from the rollout file instead.
+//!
 //! Not a safety path (D2): when noesisd is unreachable the hook lets the
 //! session continue and says so once per session, never silently.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use noesis_client::{ClientError, DaemonClient};
 use noesis_contracts::{rpc, HookContext, SessionStarted, StopDecision, StopRequested, ToolEnded};
-use noesis_episodes::observe::exit_code_from_error;
+use noesis_episodes::codex;
+use noesis_episodes::observe::{exit_code_from_error, Outcome};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -19,6 +28,11 @@ use crate::util::write_private_new;
 
 /// Output sent to noesisd is bounded; test summaries are at the end.
 const OUTPUT_TAIL_CHARS: usize = 4000;
+/// How much of a Codex rollout to scan for a tool result.
+const ROLLOUT_TAIL_BYTES: u64 = 512 * 1024;
+/// The rollout may lag the hook: retry briefly, then record `unknown`.
+const ROLLOUT_RETRIES: u32 = 8;
+const ROLLOUT_RETRY_DELAY: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookKind {
@@ -42,6 +56,8 @@ struct HookInput {
     session_id: String,
     hook_event_name: Option<String>,
     prompt_id: Option<String>,
+    /// Codex's turn key; Claude Code sends `prompt_id` instead.
+    turn_id: Option<String>,
     cwd: Option<String>,
     transcript_path: Option<String>,
     tool_name: Option<String>,
@@ -92,7 +108,9 @@ fn call(
         }
         HookKind::PostTool => {
             let event = h.hook_event_name.as_deref().unwrap_or("PostToolUse");
-            let r: HookContext = client.call(rpc::EPISODE_END, &tool_ended(h, event))?;
+            let codex_result = h.is_codex().then(|| codex_tool_result(h));
+            let r: HookContext =
+                client.call(rpc::EPISODE_END, &tool_ended(h, event, codex_result))?;
             Ok(r.context.map(|c| add_context(event, &c)))
         }
         HookKind::Stop => {
@@ -100,7 +118,7 @@ fn call(
                 rpc::SESSION_STOP,
                 &StopRequested {
                     session_id: h.session_id.clone(),
-                    prompt_id: h.prompt_id.clone(),
+                    prompt_id: h.turn(),
                     stop_hook_active: h.stop_hook_active,
                 },
             )?;
@@ -110,10 +128,59 @@ fn call(
     }
 }
 
-/// Success fires `PostToolUse`; a non-zero exit fires `PostToolUseFailure`
-/// with `Exit code N` in `error` (spike O5).
-fn tool_ended(h: &HookInput, event: &str) -> ToolEnded {
-    let (outcome, exit_code, output) = if event == "PostToolUseFailure" {
+impl HookInput {
+    /// Codex sends `turn_id` and no `prompt_id`.
+    fn is_codex(&self) -> bool {
+        self.prompt_id.is_none() && self.turn_id.is_some()
+    }
+
+    fn turn(&self) -> Option<String> {
+        self.prompt_id.clone().or_else(|| self.turn_id.clone())
+    }
+}
+
+/// How a Codex tool call ended, from its rollout. `None` when the rollout
+/// cannot be read or has no result for the call after a short wait.
+fn codex_tool_result(h: &HookInput) -> Option<(Outcome, Option<i32>)> {
+    let (path, id) = (h.transcript_path.as_deref()?, h.tool_use_id.as_deref()?);
+    for attempt in 0..=ROLLOUT_RETRIES {
+        let tail = read_tail(Path::new(path), ROLLOUT_TAIL_BYTES).ok()?;
+        if let Some(r) = codex::tool_result(&tail, id) {
+            return Some(r);
+        }
+        if attempt < ROLLOUT_RETRIES {
+            thread::sleep(ROLLOUT_RETRY_DELAY);
+        }
+    }
+    None
+}
+
+fn read_tail(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(max_bytes)))?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Claude Code: success fires `PostToolUse`; a non-zero exit fires
+/// `PostToolUseFailure` with `Exit code N` in `error` (spike O5).
+/// Codex: always `PostToolUse`; `codex_result` is the result from the
+/// rollout, `Some(None)` when it could not be found (recorded `unknown`).
+fn tool_ended(
+    h: &HookInput,
+    event: &str,
+    codex_result: Option<Option<(Outcome, Option<i32>)>>,
+) -> ToolEnded {
+    let (outcome, exit_code, output) = if let Some(result) = codex_result {
+        let (outcome, exit_code) = result.unwrap_or((Outcome::Unknown, None));
+        let output = match (&h.tool_response, h.tool_name.as_deref()) {
+            (Value::String(s), Some("Bash")) => s.clone(),
+            _ => String::new(),
+        };
+        (outcome.as_str(), exit_code, output)
+    } else if event == "PostToolUseFailure" {
         let err = h.error.clone().unwrap_or_default();
         let outcome = if h.is_interrupt {
             "interrupted"
@@ -134,7 +201,7 @@ fn tool_ended(h: &HookInput, event: &str) -> ToolEnded {
     };
     ToolEnded {
         session_id: h.session_id.clone(),
-        prompt_id: h.prompt_id.clone(),
+        prompt_id: h.turn(),
         tool_use_id: h.tool_use_id.clone().unwrap_or_default(),
         tool_name: h.tool_name.clone().unwrap_or_default(),
         tool_input: h.tool_input.clone(),
@@ -144,6 +211,7 @@ fn tool_ended(h: &HookInput, event: &str) -> ToolEnded {
         duration_ms: h.duration_ms,
         cwd: h.cwd.clone(),
         transcript_path: h.transcript_path.clone(),
+        host: h.is_codex().then(|| "codex".to_string()),
     }
 }
 
@@ -202,7 +270,7 @@ mod tests {
             "tool_use_id": "t", "tool_input": {"command": "ls /x"},
             "error": "Exit code 2\nls: /x: No such file", "is_interrupt": false
         }));
-        let t = tool_ended(&h, "PostToolUseFailure");
+        let t = tool_ended(&h, "PostToolUseFailure", None);
         assert_eq!((t.outcome.as_str(), t.exit_code), ("fail", Some(2)));
         assert!(t.output_tail.contains("No such file"));
     }
@@ -213,7 +281,7 @@ mod tests {
             "session_id": "s", "tool_name": "Bash", "tool_use_id": "t",
             "tool_response": {"stdout": "Pytest: 1 passed", "stderr": "", "interrupted": false}
         }));
-        let t = tool_ended(&h, "PostToolUse");
+        let t = tool_ended(&h, "PostToolUse", None);
         assert_eq!(
             (t.outcome.as_str(), t.output_tail.as_str()),
             ("ok", "Pytest: 1 passed")
@@ -222,7 +290,38 @@ mod tests {
             "session_id": "s", "tool_name": "Read", "tool_use_id": "t",
             "tool_response": {"file": {"content": "big file"}}
         }));
-        assert_eq!(tool_ended(&h, "PostToolUse").output_tail, "");
+        assert_eq!(tool_ended(&h, "PostToolUse", None).output_tail, "");
+    }
+
+    #[test]
+    fn codex_payload_uses_turn_id_string_output_and_the_rollout_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let rollout = dir.path().join("rollout.jsonl");
+        let done = json!({"type": "event_msg", "payload": {"type": "item_completed",
+            "item": {"type": "CommandExecution", "id": "exec-1", "status": "failed", "exit_code": 1}}});
+        fs::write(&rollout, format!("cut line\n{done}\n")).unwrap();
+        let payload = |id: &str| {
+            input(json!({
+                "session_id": "s", "turn_id": "turn-1", "hook_event_name": "PostToolUse",
+                "tool_name": "Bash", "tool_use_id": id, "tool_input": {"command": "rtk pytest"},
+                "tool_response": "1 failed\n", "transcript_path": rollout.display().to_string()
+            }))
+        };
+        let h = payload("exec-1");
+        assert!(h.is_codex());
+        let t = tool_ended(&h, "PostToolUse", Some(codex_tool_result(&h)));
+        assert_eq!(
+            (t.outcome.as_str(), t.exit_code, t.prompt_id.as_deref()),
+            ("fail", Some(1), Some("turn-1"))
+        );
+        assert_eq!(
+            (t.output_tail.as_str(), t.host.as_deref()),
+            ("1 failed", Some("codex"))
+        );
+        // Not in the rollout: recorded as unknown rather than guessed.
+        let h = payload("exec-2");
+        let t = tool_ended(&h, "PostToolUse", Some(codex_tool_result(&h)));
+        assert_eq!((t.outcome.as_str(), t.exit_code), ("unknown", None));
     }
 
     #[test]

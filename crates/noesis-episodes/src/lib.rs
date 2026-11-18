@@ -5,8 +5,10 @@
 //! - [`observe`]: what a finished tool call showed (exit code, test counts).
 //! - [`predict`]: `predict:` lines, and prediction vs observation (2.1, 2.2).
 //! - [`gate`]: the evidence-gated done rule (2.6).
+//! - [`codex`]: Codex hook and rollout shapes.
 //! - [`replay`]: Claude Code transcripts to turns of events (D9 baseline).
 
+pub mod codex;
 pub mod evidence;
 pub mod gate;
 pub mod observe;

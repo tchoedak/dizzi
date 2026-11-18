@@ -13,7 +13,11 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::codex::patch_paths;
+
 const EDIT_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+/// Codex edits files through one patch tool (see [`crate::codex`]).
+pub const PATCH_TOOL: &str = "apply_patch";
 
 /// Edits to prose do not need a test run to be "done".
 const DOC_EXTENSIONS: [&str; 5] = ["md", "markdown", "txt", "rst", "adoc"];
@@ -87,6 +91,12 @@ pub fn classify(tool: &str, input: &Value) -> CallKind {
 /// An edit tool writing anything but prose. A missing path counts as code:
 /// the gate errs toward asking for evidence.
 pub fn is_code_edit(tool: &str, input: &Value) -> bool {
+    if tool == PATCH_TOOL {
+        // An unreadable patch counts as code, like an `Edit` with no path.
+        let patch = input.get("command").and_then(Value::as_str).unwrap_or("");
+        let paths = patch_paths(patch);
+        return paths.is_empty() || paths.iter().any(|p| !is_prose(p));
+    }
     if !EDIT_TOOLS.contains(&tool) {
         return false;
     }
@@ -95,6 +105,11 @@ pub fn is_code_edit(tool: &str, input: &Value) -> bool {
         .or_else(|| input.get("notebook_path"))
         .and_then(Value::as_str)
         .unwrap_or("");
+    !is_prose(path)
+}
+
+/// Prose by extension (`.md`) or by conventional name (`LICENSE`).
+fn is_prose(path: &str) -> bool {
     let path = Path::new(path);
     let ext = path
         .extension()
@@ -106,7 +121,7 @@ pub fn is_code_edit(tool: &str, input: &Value) -> bool {
         .map(str::to_ascii_uppercase);
     let prose_ext = matches!(ext.as_deref(), Some(e) if DOC_EXTENSIONS.contains(&e));
     let prose_name = ext.is_none() && matches!(stem.as_deref(), Some(n) if DOC_NAMES.contains(&n));
-    !(prose_ext || prose_name)
+    prose_ext || prose_name
 }
 
 /// The verification class of a shell line: the first check in any segment,
@@ -302,6 +317,25 @@ mod tests {
             "Read",
             &json!({"file_path": "/r/src/lib.rs"})
         ));
+    }
+
+    #[test]
+    fn codex_patches_are_edits_unless_all_prose() {
+        let patch =
+            |files: &str| json!({"command": format!("*** Begin Patch\n{files}*** End Patch")});
+        assert!(is_code_edit(
+            "apply_patch",
+            &patch("*** Update File: calc.py\n@@\n-a\n+b\n")
+        ));
+        assert!(is_code_edit(
+            "apply_patch",
+            &patch("*** Add File: NOTES.md\n+x\n*** Update File: src/a.rs\n")
+        ));
+        assert!(!is_code_edit(
+            "apply_patch",
+            &patch("*** Update File: README.md\n+x\n")
+        ));
+        assert!(is_code_edit("apply_patch", &json!({"command": "garbled"})));
     }
 
     #[test]
