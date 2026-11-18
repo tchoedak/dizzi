@@ -121,7 +121,7 @@ fn run_status() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Err(ClientError::Unreachable { path, .. }) => {
-            println!("noesisd not running (no socket at {path})");
+            println!("noesisd not running (no socket at {path}); start it with: noesisd &");
             Ok(ExitCode::FAILURE)
         }
         Err(e) => Err(e.into()),
