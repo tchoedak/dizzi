@@ -92,6 +92,30 @@ pub fn fixer_prompt(brief_path: &str, result_path: &str, branch: &str) -> String
     )
 }
 
+/// PR title: note id plus the comment cut at a word boundary.
+pub fn pr_title(id: &str, comment: &str) -> String {
+    const MAX: usize = 60;
+    let comment = comment.split_whitespace().collect::<Vec<_>>().join(" ");
+    if comment.chars().count() <= MAX {
+        return format!("feedback {id}: {comment}");
+    }
+    let mut out = String::new();
+    for word in comment.split(' ') {
+        if out.chars().count() + word.chars().count() + 1 > MAX {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    if out.is_empty() {
+        out = comment.chars().take(MAX).collect();
+    }
+    let out = out.trim_end_matches(|c: char| c.is_ascii_punctuation());
+    format!("feedback {id}: {out}...")
+}
+
 /// Branch-safe slug from the first words of a comment.
 pub fn slug(comment: &str) -> String {
     let words: Vec<String> = comment
@@ -129,6 +153,20 @@ mod tests {
             created_at: 0,
             updated_at: 0,
         }
+    }
+
+    #[test]
+    fn pr_title_cuts_at_word_boundary_without_counts() {
+        assert_eq!(pr_title("fb-1", "short  note"), "feedback fb-1: short note");
+        let long = "noesis status tells me noesisd is not running but not how to fix it. When down";
+        let t = pr_title("fb-1", long);
+        assert_eq!(
+            t,
+            "feedback fb-1: noesis status tells me noesisd is not running but not how to..."
+        );
+        assert!(!t.contains("truncated"));
+        let one_word = "x".repeat(80);
+        assert!(pr_title("fb-1", &one_word).ends_with(&format!("{}...", "x".repeat(60))));
     }
 
     #[test]

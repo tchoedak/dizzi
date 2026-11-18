@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use noesis_contracts::{FeedbackNote, FeedbackStatus, StatusUpdate};
 use serde::Deserialize;
 
-use super::brief::{build_brief, fixer_prompt, slug, BriefInput};
+use super::brief::{build_brief, fixer_prompt, pr_title, slug, BriefInput};
 use super::fixer::{build_command, run_fixer, FixerEnv};
 use super::git::GitWorktreeAdapter;
 use super::leak::{added_lines, decide, verbatim_candidates, LeakVerdict};
@@ -26,7 +26,7 @@ use crate::config::Config;
 use crate::log;
 use crate::redact::redact;
 use crate::store::feedback::FeedbackStore;
-use crate::util::{private_dir, truncate, write_private};
+use crate::util::{private_dir, write_private};
 
 const REMOTE: &str = "origin";
 const SAFETY_PATHS: &[&str] = &["crates/noesis-reflex"];
@@ -358,7 +358,7 @@ impl FeedbackDispatchOrchestrator {
                 .changed_files(&wt, &base_ref)?
                 .iter()
                 .any(|f| SAFETY_PATHS.iter().any(|p| f.starts_with(p)));
-            let title = format!("feedback {}: {}", lead.id, truncate(&lead.comment, 60));
+            let title = pr_title(&lead.id, &lead.comment);
             let body = pr_body(group, &reply, touches_safety);
             match self
                 .git
