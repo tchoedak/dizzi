@@ -109,7 +109,7 @@ pub fn is_code_edit(tool: &str, input: &Value) -> bool {
 }
 
 /// Prose by extension (`.md`) or by conventional name (`LICENSE`).
-fn is_prose(path: &str) -> bool {
+pub fn is_prose(path: &str) -> bool {
     let path = Path::new(path);
     let ext = path
         .extension()

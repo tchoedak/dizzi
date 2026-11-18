@@ -216,6 +216,18 @@ pub struct Episode {
     pub verdict: Option<String>,
     pub verdict_detail: Option<String>,
     pub ended_at: i64,
+    /// Fingerprint of the repo's source files that differ from the turn's
+    /// base commit, after this call; `None` outside git, for read-only
+    /// tools, or with the flag off.
+    #[serde(default)]
+    pub tree_fp: Option<String>,
+    /// The repo root the fingerprint was taken in.
+    #[serde(default)]
+    pub tree_root: Option<String>,
+    /// The commit the fingerprint diffs against (`HEAD` at the turn's first
+    /// fingerprint in this repo).
+    #[serde(default)]
+    pub tree_base: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

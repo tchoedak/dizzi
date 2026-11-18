@@ -97,6 +97,7 @@ notes: Item 1 slice built as EpisodeService (episodes.rs): records episodes, sco
 -> writes SessionLedgerStore (predictions, usage)
 -> writes CautionMarkerStore (incidents)
 -> calls SubprocessExecAdapter (recall verifier) [weak]
+-> reads WorkingTreeSource (tree fingerprint)
 
 ## EventSalienceRouter [Router]
 group: runtime
@@ -116,10 +117,10 @@ paths: crates/noesis-episodes/src/predict.rs; crates/noesis-episodes/src/observe
 
 ## DoneEvidenceGate [Gate]
 group: runtime
-purpose: Block ending a turn whose code edits have no successful check or run after the last edit, unless the agent says the change is unverified (2.6). Open loops (5.3) not yet.
-in: the turn's episodes + stop_hook_active
+purpose: Block ending a turn whose code edits have no successful check or run after the last edit, unless the agent says the change is unverified (2.6). Edits count however they were made: a working-tree fingerprint change is an edit, and a check that changed files is not evidence for them. Open loops (5.3) not yet.
+in: the turn's episodes (kind, outcome, tree fingerprint) + stop_hook_active
 out: Allow | Block + reason
-paths: crates/noesis-episodes/src/gate.rs; crates/noesis-episodes/src/evidence.rs
+paths: crates/noesis-episodes/src/gate.rs; crates/noesis-episodes/src/evidence.rs; crates/noesis-episodes/src/tree.rs
 
 ## BudgetFatigueGate [Gate]
 group: runtime
@@ -428,3 +429,14 @@ notes: RepoEventSource still reads git directly for watched repos; this adapter 
 group: contracts
 purpose: Feedback note: comment, episode anchors, window, session, Noesis version and flags, status, reply.
 paths: crates/noesis-contracts/src/feedback.rs
+
+## WorkingTreeSource [Source]
+group: runtime
+purpose: Fingerprint of the repo's changed source files after a tool call, so edits made through shell commands are seen.
+never: write to the repo or take index.lock
+in: cwd
+out: fingerprint | None outside git
+effects: runs `git status` with GIT_OPTIONAL_LOCKS=0; reads changed files
+fails: git error -> logged, episode recorded without a fingerprint; the tool-based rule still applies
+paths: crates/noesisd/src/sources/worktree.rs
+tests: crates/noesisd/src/sources/worktree.rs; crates/noesisd/src/episodes.rs

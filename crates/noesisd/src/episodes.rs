@@ -18,10 +18,12 @@ use noesis_episodes::evidence::{classify, CallKind, PATCH_TOOL};
 use noesis_episodes::gate::{evaluate, GateDecision, TurnEvent};
 use noesis_episodes::observe::{Observation, Outcome};
 use noesis_episodes::predict::{diff, find_prediction, parse_prediction, Lookup, Verdict};
+use noesis_episodes::tree::{with_tree_changes, Step, TreeState};
 use serde_json::Value;
 
 use crate::config::PredictionConfig;
 use crate::log;
+use crate::sources::worktree;
 use crate::store::episodes::{EpisodeStore, NewEpisode};
 use crate::util::truncate;
 
@@ -38,6 +40,25 @@ const PREDICTION_RETRIES: u32 = 8;
 const PREDICTION_RETRY_DELAY: Duration = Duration::from_millis(25);
 const OUTPUT_TAIL_CHARS: usize = 4000;
 const SUMMARY_CHARS: usize = 400;
+/// Tools that cannot change files. They get a tree fingerprint only as the
+/// first of a turn (the baseline), so most calls skip the git work.
+const READ_ONLY_TOOLS: [&str; 9] = [
+    "Read",
+    "Grep",
+    "Glob",
+    "LS",
+    "NotebookRead",
+    "WebFetch",
+    "WebSearch",
+    "TodoWrite",
+    "ToolSearch",
+];
+
+struct Snapshot {
+    root: String,
+    base: String,
+    fp: String,
+}
 
 pub struct EpisodeService {
     store: EpisodeStore,
@@ -81,6 +102,7 @@ impl EpisodeService {
             CallKind::Verification(c) => c.clone(),
             _ => program_of(&t.tool_input),
         };
+        let tree = self.tree_snapshot(&t)?;
         let inserted = self.store.insert(&NewEpisode {
             id: t.tool_use_id.clone(),
             session_id: t.session_id.clone(),
@@ -103,6 +125,9 @@ impl EpisodeService {
                 Some(Verdict::Mismatch(d)) => Some(d.clone()),
                 _ => None,
             },
+            tree_fp: tree.as_ref().map(|s| s.fp.clone()),
+            tree_root: tree.as_ref().map(|s| s.root.clone()),
+            tree_base: tree.map(|s| s.base),
         })?;
         if !inserted {
             log!(
@@ -128,6 +153,47 @@ impl EpisodeService {
             _ => None,
         };
         Ok(HookContext { context })
+    }
+
+    /// The working-tree snapshot after this call, if one is needed. The base
+    /// is the commit from the turn's first snapshot in the same repo, so a
+    /// commit during the turn changes nothing. A git failure is logged and
+    /// recorded as no snapshot: this is not a safety path, and the
+    /// tool-based rule still applies.
+    fn tree_snapshot(&self, t: &ToolEnded) -> Result<Option<Snapshot>> {
+        let Some(cwd) = t.cwd.as_deref().filter(|_| self.cfg.tree_changes) else {
+            return Ok(None);
+        };
+        let turn = self.store.turn(&t.session_id, t.prompt_id.as_deref())?;
+        let snap = || -> Result<Option<Snapshot>> {
+            let Some(root) = worktree::repo_root(Path::new(cwd))? else {
+                return Ok(None);
+            };
+            let root_s = root.display().to_string();
+            let earlier = turn
+                .iter()
+                .find(|e| e.tree_root.as_deref() == Some(root_s.as_str()));
+            if earlier.is_some() && READ_ONLY_TOOLS.contains(&t.tool_name.as_str()) {
+                return Ok(None);
+            }
+            let base = match earlier.and_then(|e| e.tree_base.clone()) {
+                Some(b) => b,
+                None => worktree::head(&root)?,
+            };
+            let fp = worktree::fingerprint(&root, &base)?;
+            Ok(Some(Snapshot {
+                root: root_s,
+                base,
+                fp,
+            }))
+        };
+        Ok(match snap() {
+            Ok(s) => s,
+            Err(e) => {
+                log!("tree snapshot for {} failed: {e:#}", t.tool_use_id);
+                None
+            }
+        })
     }
 
     fn surprise_message(&self, class: &str, detail: &str, streak: u32) -> Option<String> {
@@ -188,12 +254,25 @@ impl EpisodeService {
         if !(self.cfg.episodes && self.cfg.evidence_gate) {
             return Ok(StopDecision::default());
         }
-        let events: Vec<TurnEvent> = self
-            .store
-            .turn(&s.session_id, s.prompt_id.as_deref())?
-            .iter()
-            .map(turn_event)
-            .collect();
+        let episodes = self.store.turn(&s.session_id, s.prompt_id.as_deref())?;
+        let events: Vec<TurnEvent> = if self.cfg.tree_changes {
+            let steps: Vec<Step> = episodes
+                .iter()
+                .map(|e| Step {
+                    event: turn_event(e),
+                    tree: match (&e.tree_root, &e.tree_fp) {
+                        (Some(root), Some(fp)) => Some(TreeState {
+                            root: root.clone(),
+                            fp: fp.clone(),
+                        }),
+                        _ => None,
+                    },
+                })
+                .collect();
+            with_tree_changes(&steps)
+        } else {
+            episodes.iter().map(turn_event).collect()
+        };
         let decision = evaluate(&events, s.stop_hook_active);
         log!(
             "stop {} turn {}: {decision:?}",
@@ -510,5 +589,114 @@ mod tests {
             })
             .unwrap();
         assert_eq!(eps.last().unwrap().summary, "calc.py");
+    }
+
+    fn git_repo() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        let ok = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(
+                "git init -q && printf 'def add(a, b):\\n    return a - b\\n' > calc.py && \
+                 git add . && git -c user.email=t@t -c user.name=t commit -qm init",
+            )
+            .current_dir(d.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        d
+    }
+
+    fn in_repo(mut t: ToolEnded, repo: &Path) -> ToolEnded {
+        t.cwd = Some(repo.display().to_string());
+        t
+    }
+
+    #[test]
+    fn edits_through_bash_are_gated_and_editing_scripts_are_not_evidence() {
+        let repo = git_repo();
+        let (_d, s) = service(PredictionConfig::default());
+        let bash = |id: &str, cmd: &str| {
+            in_repo(
+                ended(id, "Bash", json!({"command": cmd}), "ok", ""),
+                repo.path(),
+            )
+        };
+        s.tool_ended(bash("a", "rtk sed -n 1,20p calc.py")).unwrap();
+        // The live Codex case: the fix is made by a script that is also a "run".
+        std::fs::write(
+            repo.path().join("calc.py"),
+            "def add(a, b):\n    return a + b\n",
+        )
+        .unwrap();
+        s.tool_ended(bash("b", "python3 -c 'fix calc.py'")).unwrap();
+        assert!(
+            stop(&s, false).is_some(),
+            "the editing script is not its own evidence"
+        );
+        // Bytecode from the test run is an artifact, not a change.
+        std::fs::create_dir_all(repo.path().join("__pycache__")).unwrap();
+        std::fs::write(repo.path().join("__pycache__/calc.pyc"), "x").unwrap();
+        s.tool_ended(bash("c", "python3 -m pytest -q")).unwrap();
+        assert!(
+            stop(&s, false).is_none(),
+            "a check after the change verifies it"
+        );
+        // Seen live: committing after the check emptied `git status` and
+        // counted as an edit. The fingerprint is against the turn's base.
+        let ok = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("git add -A && git -c user.email=t@t -c user.name=t commit -qm fix")
+            .current_dir(repo.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        s.tool_ended(bash("c2", "git add -A && git commit -m fix"))
+            .unwrap();
+        assert!(stop(&s, false).is_none(), "a commit is not an edit");
+        // A Read does not need a fingerprint once the turn has a baseline.
+        s.tool_ended(in_repo(
+            ended("d", "Read", json!({"file_path": "calc.py"}), "ok", ""),
+            repo.path(),
+        ))
+        .unwrap();
+        let eps = s
+            .list(&ListEpisodes {
+                session_id: Some("s1".into()),
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(eps[0].tree_fp, None);
+        assert!(eps[1].tree_fp.is_some());
+    }
+
+    #[test]
+    fn tree_changes_respect_their_flag() {
+        let repo = git_repo();
+        let (_d, s) = service(PredictionConfig {
+            tree_changes: false,
+            ..PredictionConfig::default()
+        });
+        s.tool_ended(in_repo(
+            ended("a", "Bash", json!({"command": "ls"}), "ok", ""),
+            repo.path(),
+        ))
+        .unwrap();
+        std::fs::write(repo.path().join("calc.py"), "changed").unwrap();
+        s.tool_ended(in_repo(
+            ended(
+                "b",
+                "Bash",
+                json!({"command": "sed -i x calc.py"}),
+                "ok",
+                "",
+            ),
+            repo.path(),
+        ))
+        .unwrap();
+        assert!(stop(&s, false).is_none());
     }
 }

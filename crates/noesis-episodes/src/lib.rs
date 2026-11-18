@@ -6,6 +6,7 @@
 //! - [`predict`]: `predict:` lines, and prediction vs observation (2.1, 2.2).
 //! - [`gate`]: the evidence-gated done rule (2.6).
 //! - [`codex`]: Codex hook and rollout shapes.
+//! - [`tree`]: working-tree changes, so edits count however they were made.
 //! - [`replay`]: Claude Code transcripts to turns of events (D9 baseline).
 
 pub mod codex;
@@ -14,3 +15,4 @@ pub mod gate;
 pub mod observe;
 pub mod predict;
 pub mod replay;
+pub mod tree;

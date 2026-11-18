@@ -78,6 +78,9 @@ pub struct PredictionConfig {
     pub investigate_after: u32,
     /// Block `Stop` after unverified code edits (2.6).
     pub evidence_gate: bool,
+    /// Count working-tree changes as edits, however they were made
+    /// (`sed -i`, scripts), using a git fingerprint after each tool call.
+    pub tree_changes: bool,
 }
 
 impl Default for PredictionConfig {
@@ -88,6 +91,7 @@ impl Default for PredictionConfig {
             surprise_context: true,
             investigate_after: 3,
             evidence_gate: true,
+            tree_changes: true,
         }
     }
 }
