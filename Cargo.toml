@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/noesis-contracts",
+    "crates/noesis-episodes",
     "crates/noesis-client",
     "crates/noesis-cli",
     "crates/noesisd",
@@ -27,6 +28,7 @@ toml = "0.8"
 uuid = { version = "1", features = ["v4"] }
 noesis-contracts = { path = "crates/noesis-contracts" }
 noesis-client = { path = "crates/noesis-client" }
+noesis-episodes = { path = "crates/noesis-episodes" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

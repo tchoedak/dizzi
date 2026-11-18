@@ -4,7 +4,7 @@ A coding agent harness modeled on how human minds plan, remember, react and anti
 
 Published as **noesis-agent**; the binaries are `noesis` and `noesisd`.
 
-> **Status: early.** Build item 0 (the feedback loop) works; item 1 is in design. Start with [docs/inspiration.md](docs/inspiration.md).
+> **Status: early.** Build items 0 (feedback loop) and 1 (prediction loop and evidence gate) work on top of Claude Code. Start with [docs/inspiration.md](docs/inspiration.md).
 
 ## Why
 
@@ -43,6 +43,21 @@ Wire the hook into Claude Code (`settings.json`):
 Then, in any session, type `fb: <what was wrong>` (or `fb:^3 ...` to point three turns back). The note is recorded without reaching the model. A fixer agent works on it in `~/.noesis/worktrees/<id>` on a `feedback/<id>-<slug>` branch, pushes it, and opens a draft PR. Track it with `noesis fb list` and `noesis fb show <id>`.
 
 Configuration lives in `~/.noesis/config.toml`; see [feedback-loop.md](docs/feedback-loop.md#configuration).
+
+## Try the prediction loop
+
+Add these hooks next to the one above:
+
+```json
+{"hooks": {
+  "SessionStart": [{"hooks": [{"type": "command", "command": "noesis hook session-start"}]}],
+  "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "noesis hook post-tool"}]}],
+  "PostToolUseFailure": [{"matcher": "*", "hooks": [{"type": "command", "command": "noesis hook post-tool"}]}],
+  "Stop": [{"hooks": [{"type": "command", "command": "noesis hook stop"}]}]
+}}
+```
+
+Every tool call becomes an episode (`noesis episodes`). The model is asked to write `predict: ...` before consequential commands and is told when it was wrong. A turn that edited code cannot end until a check or run succeeds after the last edit, or the model says the change is unverified. Measure the rate on your own past sessions with `noesis eval false-done`. Design and baseline: [prediction-loop.md](docs/prediction-loop.md).
 
 ## Docs
 

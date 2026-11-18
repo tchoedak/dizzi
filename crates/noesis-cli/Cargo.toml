@@ -16,6 +16,7 @@ anyhow.workspace = true
 clap.workspace = true
 noesis-client.workspace = true
 noesis-contracts.workspace = true
+noesis-episodes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

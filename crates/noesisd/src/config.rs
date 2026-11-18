@@ -24,6 +24,8 @@ struct RawConfig {
     worktrees_dir: Option<PathBuf>,
     #[serde(default)]
     fixer: FixerConfig,
+    #[serde(default)]
+    prediction: PredictionConfig,
 }
 
 fn default_base_branch() -> String {
@@ -61,6 +63,35 @@ impl Default for FixerConfig {
     }
 }
 
+/// Build item 1 mechanisms, each an ablation flag (inspiration 15).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PredictionConfig {
+    /// Record tool calls as episodes. Everything below needs it.
+    pub episodes: bool,
+    /// Ask for `predict:` lines at session start and score them (2.1, 2.2).
+    pub predictions: bool,
+    /// Tell the model when a prediction was wrong (2.3).
+    pub surprise_context: bool,
+    /// Mismatches in a row on one command class before investigation mode
+    /// (2.5); 0 disables.
+    pub investigate_after: u32,
+    /// Block `Stop` after unverified code edits (2.6).
+    pub evidence_gate: bool,
+}
+
+impl Default for PredictionConfig {
+    fn default() -> Self {
+        Self {
+            episodes: true,
+            predictions: true,
+            surprise_context: true,
+            investigate_after: 3,
+            evidence_gate: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// The Noesis repository fixers work on.
@@ -72,6 +103,7 @@ pub struct Config {
     pub fixer_timeout_secs: u64,
     pub worktrees_dir: PathBuf,
     pub fixer: FixerConfig,
+    pub prediction: PredictionConfig,
 }
 
 impl Config {
@@ -102,6 +134,7 @@ impl Config {
             fixer_timeout_secs: raw.fixer_timeout_secs,
             worktrees_dir: raw.worktrees_dir.unwrap_or_else(|| home.join("worktrees")),
             fixer: raw.fixer,
+            prediction: raw.prediction,
         })
     }
 
@@ -130,6 +163,26 @@ mod tests {
         assert!(c.push && c.draft_pr);
         assert_eq!(c.fixer, FixerConfig::Codex { model: None });
         assert_eq!(c.worktrees_dir, home.path().join("worktrees"));
+        assert_eq!(c.prediction, PredictionConfig::default());
+    }
+
+    #[test]
+    fn prediction_flags_parse_and_reject_typos() {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(
+            home.path().join("config.toml"),
+            "[prediction]\nevidence_gate = false\ninvestigate_after = 0\n",
+        )
+        .unwrap();
+        let p = Config::load(home.path()).unwrap().prediction;
+        assert!(!p.evidence_gate && p.episodes && p.predictions);
+        assert_eq!(p.investigate_after, 0);
+        fs::write(
+            home.path().join("config.toml"),
+            "[prediction]\nevidence_gates = false\n",
+        )
+        .unwrap();
+        assert!(Config::load(home.path()).is_err());
     }
 
     #[test]

@@ -9,12 +9,13 @@ use std::sync::Arc;
 use anyhow::Result;
 use noesis_contracts::rpc::{self, Request, Response, RpcError};
 use noesis_contracts::{
-    CreateFeedbackResult, FeedbackAnchor, FeedbackStatus, GetFeedback, ListFeedback, NewFeedback,
-    Pong, StatusUpdate,
+    CreateFeedbackResult, FeedbackAnchor, FeedbackStatus, GetFeedback, ListEpisodes, ListFeedback,
+    NewFeedback, Pong, SessionStarted, StatusUpdate, StopRequested, ToolEnded,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::episodes::EpisodeService;
 use crate::feedback::dispatch::snapshot_path;
 use crate::log;
 use crate::sources::claude_transcript::{read_last_turns, render};
@@ -25,6 +26,7 @@ use crate::util::write_private;
 pub struct Ctx {
     pub store: Arc<FeedbackStore>,
     pub wake: Sender<()>,
+    pub episodes: Arc<EpisodeService>,
 }
 
 pub fn handle_conn(stream: UnixStream, ctx: &Ctx) {
@@ -86,6 +88,18 @@ pub fn handle_line(line: &str, ctx: &Ctx) -> Response {
         }),
         rpc::FEEDBACK_SET_STATUS => params::<StatusUpdate>(&req.params)
             .and_then(|u| set_status(ctx, &u).map_err(internal))
+            .and_then(to_value),
+        rpc::SESSION_START => params::<SessionStarted>(&req.params)
+            .map(|p| ctx.episodes.session_start(&p))
+            .and_then(to_value),
+        rpc::EPISODE_END => params::<ToolEnded>(&req.params)
+            .and_then(|p| ctx.episodes.tool_ended(p).map_err(internal))
+            .and_then(to_value),
+        rpc::SESSION_STOP => params::<StopRequested>(&req.params)
+            .and_then(|p| ctx.episodes.stop(&p).map_err(internal))
+            .and_then(to_value),
+        rpc::EPISODE_LIST => params::<ListEpisodes>(&req.params)
+            .and_then(|p| ctx.episodes.list(&p).map_err(internal))
             .and_then(to_value),
         other => Err((rpc::METHOD_NOT_FOUND, format!("unknown method {other}"))),
     };

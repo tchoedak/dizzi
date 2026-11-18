@@ -1,6 +1,7 @@
 //! noesisd internals. See `.vizeng/internals.model.md` for the abstraction map.
 
 pub mod config;
+pub mod episodes;
 pub mod feedback;
 pub mod redact;
 pub mod server;

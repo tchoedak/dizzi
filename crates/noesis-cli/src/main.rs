@@ -1,7 +1,10 @@
 //! `noesis`: CliEntry, HookEntry and (later) McpToolEntry.
 
+mod episode_hooks;
+mod eval;
 mod hook;
 mod transcript;
+mod util;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -11,9 +14,11 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use noesis_client::{ClientError, DaemonClient};
 use noesis_contracts::{
-    paths, rpc, CreateFeedbackResult, FeedbackAnchor, FeedbackNote, FeedbackSource, FeedbackStatus,
-    GetFeedback, ListFeedback, NewFeedback, Pong, StatusUpdate,
+    paths, rpc, CreateFeedbackResult, Episode, FeedbackAnchor, FeedbackNote, FeedbackSource,
+    FeedbackStatus, GetFeedback, ListEpisodes, ListFeedback, NewFeedback, Pong, StatusUpdate,
 };
+
+use crate::episode_hooks::HookKind;
 
 #[derive(Parser)]
 #[command(name = "noesis", version, about = "Noesis coding agent harness")]
@@ -33,12 +38,47 @@ enum Cmd {
     Fb(FbArgs),
     /// Check whether noesisd is running.
     Status,
+    /// Recent episodes (recorded tool calls), newest first.
+    Episodes {
+        /// Only this session.
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
+    /// Offline evaluations over local session transcripts.
+    Eval {
+        #[command(subcommand)]
+        what: EvalWhat,
+    },
+}
+
+#[derive(Subcommand)]
+enum EvalWhat {
+    /// Baseline for the evidence gate: how often turns end after code edits
+    /// with no passing check and no admission that the change is unverified.
+    FalseDone {
+        /// Transcript root (default: Claude Code's projects directory).
+        dir: Option<PathBuf>,
+        /// Print N false-done turns (location and excerpt) for hand-labeling.
+        #[arg(long, default_value_t = 0)]
+        sample: usize,
+        /// Projects to list, by number of turns with edits.
+        #[arg(long, default_value_t = 15)]
+        top: usize,
+    },
 }
 
 #[derive(Subcommand)]
 enum HookEvent {
     /// Claude Code UserPromptSubmit: captures `fb: ...` prompts.
     PromptSubmit,
+    /// Claude Code SessionStart: asks for predictions when enabled.
+    SessionStart,
+    /// Claude Code PostToolUse and PostToolUseFailure: records an episode.
+    PostTool,
+    /// Claude Code Stop: the evidence gate.
+    Stop,
 }
 
 #[derive(Args)]
@@ -83,8 +123,21 @@ fn main() -> ExitCode {
         Cmd::Hook {
             event: HookEvent::PromptSubmit,
         } => run_prompt_submit(),
+        Cmd::Hook {
+            event: HookEvent::SessionStart,
+        } => run_episode_hook(HookKind::SessionStart),
+        Cmd::Hook {
+            event: HookEvent::PostTool,
+        } => run_episode_hook(HookKind::PostTool),
+        Cmd::Hook {
+            event: HookEvent::Stop,
+        } => run_episode_hook(HookKind::Stop),
         Cmd::Fb(args) => run_fb(args),
         Cmd::Status => run_status(),
+        Cmd::Episodes { session, limit } => run_episodes(session, limit),
+        Cmd::Eval {
+            what: EvalWhat::FalseDone { dir, sample, top },
+        } => run_eval_false_done(dir, sample, top),
     };
     match res {
         Ok(code) => code,
@@ -110,6 +163,55 @@ fn run_prompt_submit() -> Result<ExitCode> {
     if let Some(out) = hook::prompt_submit(&input, &home, &client()?)? {
         println!("{out}");
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Never fails the host session: problems are reported as a hook message.
+fn run_episode_hook(kind: HookKind) -> Result<ExitCode> {
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .context("read hook input")?;
+    let home = paths::noesis_home()?;
+    if let Some(out) = episode_hooks::handle(kind, &input, &home, &client()?) {
+        println!("{out}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_episodes(session: Option<String>, limit: u32) -> Result<ExitCode> {
+    let eps: Vec<Episode> = client()?.call(
+        rpc::EPISODE_LIST,
+        &ListEpisodes {
+            session_id: session,
+            limit,
+        },
+    )?;
+    if eps.is_empty() {
+        println!("no episodes");
+    }
+    for e in eps {
+        let summary: String = e.summary.chars().take(60).collect();
+        let verdict = match (&e.verdict, &e.verdict_detail) {
+            (Some(_), Some(d)) => format!("  [{d}]"),
+            (Some(v), None) => format!("  [prediction {v}]"),
+            _ => String::new(),
+        };
+        println!(
+            "{:>6}  {:<8} {:<6} {:<11} {}{}",
+            e.seq, e.tool, e.kind, e.outcome, summary, verdict
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_eval_false_done(dir: Option<PathBuf>, sample: usize, top: usize) -> Result<ExitCode> {
+    let root = match dir {
+        Some(d) => d,
+        None => transcript::claude_config_dir()?.join("projects"),
+    };
+    let report = eval::false_done(&root, sample)?;
+    eval::print(&report, top);
     Ok(ExitCode::SUCCESS)
 }
 

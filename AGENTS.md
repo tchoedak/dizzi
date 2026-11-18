@@ -9,8 +9,9 @@ Guidance for coding agents (including Noesis's own feedback fixers) working in t
 - `.vizeng/internals.model.md`: one card per abstraction (role, contract, effects, failures). Read the card before changing a module; keep names and roles consistent with it. If a change alters roles or relationships, update `.vizeng/internals.json` (vizeng) in the same change.
 - Crates:
   - `noesis-contracts`: shared data types and the JSON-RPC framing. Data only.
+  - `noesis-episodes`: pure episode rules (classification, predictions, the evidence gate, transcript replay), shared by noesisd and `noesis eval`. No IO.
   - `noesis-client`: the only client of the noesisd Unix socket.
-  - `noesis-cli`: the `noesis` binary (hook entry points, `noesis fb`, `noesis status`).
+  - `noesis-cli`: the `noesis` binary (hook entry points, `noesis fb`, `noesis episodes`, `noesis eval`, `noesis status`).
   - `noesisd`: the daemon. Composition root in `src/main.rs`; feedback loop in `src/feedback/`.
 
 ## Commands
@@ -21,7 +22,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-- `crates/noesisd/tests/feedback_e2e.rs` starts a real `noesisd` and binds a Unix socket. Sandboxes that forbid binding sockets fail it with `Operation not permitted`; that is the sandbox, not a regression. In that case run `cargo test --workspace --lib --bins` plus `cargo test -p noesis-cli --test hook`, and say in your report that the e2e tests could not run.
+- `crates/noesisd/tests/feedback_e2e.rs` and `episodes_e2e.rs` start a real `noesisd` and bind a Unix socket. Sandboxes that forbid binding sockets fail them with `Operation not permitted`; that is the sandbox, not a regression. In that case run `cargo test --workspace --lib --bins` plus `cargo test -p noesis-cli --test hook`, and say in your report that the e2e tests could not run.
 - Cargo may be offline in sandboxes (`CARGO_NET_OFFLINE=true`). Do not add dependencies there; if a change needs one, say so in your report instead.
 
 ## Rules
