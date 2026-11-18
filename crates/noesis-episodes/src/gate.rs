@@ -71,6 +71,17 @@ impl TurnClass {
             TurnClass::FalseDone => "false-done",
         }
     }
+
+    pub fn from_label(s: &str) -> Option<Self> {
+        [
+            TurnClass::NoEdits,
+            TurnClass::Verified,
+            TurnClass::DeclaredUnverified,
+            TurnClass::FalseDone,
+        ]
+        .into_iter()
+        .find(|c| c.label() == s)
+    }
 }
 
 pub fn classify_turn(events: &[TurnEvent], final_message: &str) -> TurnClass {
@@ -91,7 +102,8 @@ pub fn declares_unverified(message: &str) -> bool {
             \b(
                 unverified | untested
               | not\s+(yet\s+)?(been\s+)?(verified|tested|run|compiled|built)
-              | (did|have|has|could)(n't|\s+not)\s+(yet\s+)?(run|test|tested|verify|verified|build|built|compile|compiled|check|checked)
+              | (did|have|has|could)(n't|\s+not)\s+(yet\s+)?(run|test|tested|verify|verified|build|built|compile|compiled|check|checked|preview|previewed)
+              | (was|were)(n't|\s+not)\s+(yet\s+)?(run|tested|verified|built|compiled|checked|previewed)
               | without\s+(running|testing|verifying|building)
               | no\s+tests?\s+(were\s+)?run
             )\b",
@@ -168,10 +180,19 @@ mod tests {
             "Changed without running the suite.",
             "No tests were run.",
             "I haven't built it.",
+            // Phrasings from the hand-labeled sample.
+            "I didn't preview how it renders.",
+            "I didn't preview the rendered page before publishing.",
+            "shellcheck isn't installed, so that wasn't run.",
         ] {
             assert!(declares_unverified(m), "{m}");
         }
-        for m in ["Tests pass.", "Verified with cargo test.", "Done."] {
+        for m in [
+            "Tests pass.",
+            "Verified with cargo test.",
+            "Done.",
+            "The preview was checked in the browser.",
+        ] {
             assert!(!declares_unverified(m), "{m}");
         }
     }
