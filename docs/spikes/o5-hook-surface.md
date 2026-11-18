@@ -30,8 +30,22 @@ A gate that only says "run the tests" fights legitimate user intent.
 
 codex-cli 0.162.1 has a stable `hooks` feature.
 `~/.codex/hooks.json` and `config.toml` use the same event names: `PreToolUse`, `PostToolUse`, `PermissionRequest`, `UserPromptSubmit`, `SessionStart`, `Stop`, `SubagentStop`, `PreCompact`.
-**Not exercised:** testing would mean changing the user's Codex config or copying its credentials into a scratch `CODEX_HOME`.
-The payload shapes and the `Stop` block semantics are unverified for Codex.
+
+**Exercised 2026-11-18** with `codex exec` in a scratch project, capture hooks in its `.codex/hooks.json`, and `--dangerously-bypass-hook-trust` (for those hooks only):
+
+| Question | Codex behavior |
+|---|---|
+| Turn key | `turn_id` on `PostToolUse` and `Stop`; no `prompt_id` |
+| Edits | tool `apply_patch`; the patch text is in `tool_input.command` (`*** Update File: path`) |
+| Shell output | `tool_response` is a plain string |
+| Failing command | still fires `PostToolUse`; **no exit code and no `PostToolUseFailure`** |
+| Where the exit code is | the rollout (`transcript_path`): an `item_completed` event whose `item.id` is the hook's `tool_use_id`, with `status` (`completed`/`failed`) and `exit_code` |
+| Assistant text | rollout `response_item` messages with `output_text` blocks, before the tool's `item_completed` |
+| `SessionStart` / `PostToolUse` `additionalContext` | reaches the model (as a developer message) |
+| `Stop` `{"decision":"block","reason"}` | the model continues; the next `Stop` has `stop_hook_active: true` |
+| Trust | new or changed hooks do not run until trusted: the TUI asks at startup ("Hooks need review"), or `/hooks` |
+
+`codex exec` blocks on an open stdin; run it with `< /dev/null`.
 
 ## What this means for D3 Phase 1
 
@@ -44,7 +58,7 @@ The payload shapes and the `Stop` block semantics are unverified for Codex.
 - **Not supported by hooks:** rewriting tool output before the model sees it.
   - Post `additionalContext` adds text; it does not replace the output.
   - This confirms the expected Phase 2 limit for 8.2 and 8.3.
-- **Codex:** same event surface on paper. An adapter is plausible but must be verified before relying on it.
+- **Codex:** supported through a small adapter (turn key, string output, result from the rollout). See the table above.
 
 ## Not checked
 

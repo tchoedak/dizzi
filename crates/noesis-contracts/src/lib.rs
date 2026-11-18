@@ -157,7 +157,8 @@ pub struct HookContext {
     pub context: Option<String>,
 }
 
-/// A tool call finished (Claude Code `PostToolUse` / `PostToolUseFailure`).
+/// A tool call finished (Claude Code `PostToolUse` / `PostToolUseFailure`,
+/// Codex `PostToolUse`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolEnded {
     pub session_id: String,
@@ -165,7 +166,7 @@ pub struct ToolEnded {
     pub tool_use_id: String,
     pub tool_name: String,
     pub tool_input: serde_json::Value,
-    /// `ok`, `fail` or `interrupted`.
+    /// `ok`, `fail`, `interrupted` or `unknown`.
     pub outcome: String,
     pub exit_code: Option<i32>,
     /// The end of the tool's output, bounded by the client.
@@ -173,6 +174,10 @@ pub struct ToolEnded {
     pub duration_ms: Option<u64>,
     pub cwd: Option<String>,
     pub transcript_path: Option<String>,
+    /// `codex` when the host is Codex (its transcript is a rollout file);
+    /// absent for Claude Code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 /// The model is about to end its turn (Claude Code `Stop`).

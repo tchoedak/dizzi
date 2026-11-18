@@ -56,12 +56,12 @@ paths: crates/noesis-client/src/rpc.rs
 
 ## ClaudeCodeHookCodecTransform [Transform]
 group: clients
-purpose: Translate Claude Code hook payloads to/from HostEvent and Verdict.
+purpose: Translate Claude Code and Codex hook payloads to/from HostEvent and Verdict.
 in: hook JSON | Verdict
 out: HostEventContract | hook JSON
 fails: unknown event or field shape -> DecodeError naming the field
-paths: crates/noesis-cli/src/episode_hooks.rs
-notes: Built (item 1) inside episode_hooks.rs, mapping Claude Code payloads straight to RPC params; no HostEvent type yet.
+paths: crates/noesis-cli/src/episode_hooks.rs; crates/noesis-episodes/src/codex.rs
+notes: Built (item 1) inside episode_hooks.rs, mapping payloads straight to RPC params; no HostEvent type yet. Codex adapter: turn_id as the turn key, string tool_response, call result read from the rollout (noesis-episodes codex.rs), else outcome `unknown`.
 
 ## NoesisdEntry [Entry]
 group: runtime

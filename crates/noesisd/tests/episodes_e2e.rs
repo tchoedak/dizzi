@@ -52,6 +52,7 @@ fn ended(id: &str, tool: &str, input: Value, outcome: &str, output: &str) -> Too
         duration_ms: Some(10),
         cwd: Some("/work".into()),
         transcript_path: None,
+        host: None,
     }
 }
 
