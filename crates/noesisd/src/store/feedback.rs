@@ -43,6 +43,7 @@ impl FeedbackStore {
         let db = home.join("state.db");
         let conn = Connection::open(&db).with_context(|| format!("open {}", db.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)
             .context("migrate feedback_notes")?;
         Ok(Self {

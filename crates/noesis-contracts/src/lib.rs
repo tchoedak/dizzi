@@ -144,6 +144,81 @@ pub struct Pong {
     pub version: String,
 }
 
+/// A host session started (Claude Code `SessionStart`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionStarted {
+    pub session_id: String,
+    pub cwd: Option<String>,
+}
+
+/// Text for the hook to inject into the model's context, if any.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HookContext {
+    pub context: Option<String>,
+}
+
+/// A tool call finished (Claude Code `PostToolUse` / `PostToolUseFailure`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolEnded {
+    pub session_id: String,
+    pub prompt_id: Option<String>,
+    pub tool_use_id: String,
+    pub tool_name: String,
+    pub tool_input: serde_json::Value,
+    /// `ok`, `fail` or `interrupted`.
+    pub outcome: String,
+    pub exit_code: Option<i32>,
+    /// The end of the tool's output, bounded by the client.
+    pub output_tail: String,
+    pub duration_ms: Option<u64>,
+    pub cwd: Option<String>,
+    pub transcript_path: Option<String>,
+}
+
+/// The model is about to end its turn (Claude Code `Stop`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StopRequested {
+    pub session_id: String,
+    pub prompt_id: Option<String>,
+    pub stop_hook_active: bool,
+}
+
+/// `Some` means block the stop with this reason.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StopDecision {
+    pub block_reason: Option<String>,
+}
+
+/// One recorded tool call (inspiration 3.1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Episode {
+    /// The host's tool_use_id.
+    pub id: String,
+    pub seq: i64,
+    pub session_id: String,
+    pub prompt_id: Option<String>,
+    pub tool: String,
+    /// The command for Bash, the path for edits, a bounded summary otherwise.
+    pub summary: String,
+    /// `edit`, `verify` or `other`.
+    pub kind: String,
+    pub verify_class: Option<String>,
+    pub outcome: String,
+    pub exit_code: Option<i32>,
+    pub duration_ms: Option<u64>,
+    pub prediction: Option<String>,
+    /// `match`, `mismatch` or `unscored`; `None` without a prediction.
+    pub verdict: Option<String>,
+    pub verdict_detail: Option<String>,
+    pub ended_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListEpisodes {
+    pub session_id: Option<String>,
+    pub limit: u32,
+}
+
 /// JSON-RPC 2.0 framing: one JSON object per line over the Unix socket.
 pub mod rpc {
     use serde::{Deserialize, Serialize};
@@ -156,6 +231,10 @@ pub mod rpc {
     pub const FEEDBACK_LIST: &str = "feedback.list";
     pub const FEEDBACK_GET: &str = "feedback.get";
     pub const FEEDBACK_SET_STATUS: &str = "feedback.set_status";
+    pub const SESSION_START: &str = "session.start";
+    pub const SESSION_STOP: &str = "session.stop";
+    pub const EPISODE_END: &str = "episode.end";
+    pub const EPISODE_LIST: &str = "episode.list";
 
     pub const PARSE_ERROR: i64 = -32700;
     pub const METHOD_NOT_FOUND: i64 = -32601;

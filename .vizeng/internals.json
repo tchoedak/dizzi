@@ -2,7 +2,7 @@
   "vizeng": 1,
   "kind": "model-native",
   "title": "Noesis internals",
-  "summary": "Internal abstractions of the noesis client binary and the noesisd daemon. Nothing is implemented yet: paths are the planned Rust workspace layout. Solid = Phase 1, dashed (proposed) = Phase 2. One composition root (NoesisdEntry) for the daemon. All IO sits in Sources, Stores, Adapters and Sinks; Gates, Routers, Transforms and Policies are pure. ReflexThreatGate and ThreatRulesPolicy live in a dependency-free crate so the hook binary can enforce them with no daemon. Idea numbers like (2.6) reference docs/inspiration.md.",
+  "summary": "Internal abstractions of the noesis client binary and the noesisd daemon. Build items 0 and 1 are implemented; other paths are the planned Rust workspace layout. Solid = Phase 1, dashed (proposed) = Phase 2. One composition root (NoesisdEntry) for the daemon. All IO sits in Sources, Stores, Adapters and Sinks; Gates, Routers, Transforms and Policies are pure. ReflexThreatGate and ThreatRulesPolicy live in a dependency-free crate so the hook binary can enforce them with no daemon. Idea numbers like (2.6) reference docs/inspiration.md.",
   "technique": {
     "name": "Model-native architecture over a log-backbone daemon (Kreps)",
     "why": "Derived from .vizeng/system.json. Each brain-inspired mechanism becomes one deep abstraction with a closed-set role, so an agent can predict behavior and blast radius from one card plus one neighbor."
@@ -34,7 +34,8 @@
           "p99 < 50ms excluding daemon work"
         ],
         "paths": [
-          "crates/noesis-cli/src/hook.rs"
+          "crates/noesis-cli/src/hook.rs",
+          "crates/noesis-cli/src/episode_hooks.rs"
         ]
       },
       "shape": "box",
@@ -140,9 +141,9 @@
         "fails": [
           "unknown event or field shape -> DecodeError naming the field"
         ],
-        "notes": "A Codex codec is a sibling Transform, added when O5 confirms its hook surface.",
+        "notes": "Built (item 1) inside episode_hooks.rs, mapping Claude Code payloads straight to RPC params; no HostEvent type yet.",
         "paths": [
-          "crates/noesis-cli/src/codec/claude_code.rs"
+          "crates/noesis-cli/src/episode_hooks.rs"
         ]
       },
       "shape": "box",
@@ -212,8 +213,9 @@
           "episode append precedes any decision"
         ],
         "paths": [
-          "crates/noesisd/src/pipeline.rs"
-        ]
+          "crates/noesisd/src/episodes.rs"
+        ],
+        "notes": "Item 1 slice built as EpisodeService (episodes.rs): records episodes, scores predictions, runs the done gate. Reflexes and salience are not built yet."
       },
       "shape": "box",
       "w": 210,
@@ -256,7 +258,8 @@
           "guess on unstructured fields; returns undecidable instead"
         ],
         "paths": [
-          "crates/noesisd/src/prediction.rs"
+          "crates/noesis-episodes/src/predict.rs",
+          "crates/noesis-episodes/src/observe.rs"
         ]
       },
       "shape": "box",
@@ -272,11 +275,12 @@
       "group": "runtime",
       "card": {
         "role": "Gate",
-        "purpose": "Allow a done claim only with matched evidence predictions and no unresolved open loops (2.6, 5.3).",
-        "in": "session predictions + open loops",
-        "out": "Allow | Deny + missing evidence list",
+        "purpose": "Block ending a turn whose code edits have no successful check or run after the last edit, unless the agent says the change is unverified (2.6). Open loops (5.3) not yet.",
+        "in": "the turn's episodes + stop_hook_active",
+        "out": "Allow | Block + reason",
         "paths": [
-          "crates/noesisd/src/gates/done.rs"
+          "crates/noesis-episodes/src/gate.rs",
+          "crates/noesis-episodes/src/evidence.rs"
         ]
       },
       "shape": "box",
@@ -533,7 +537,8 @@
         ],
         "paths": [
           "crates/noesisd/src/store/episodes.rs"
-        ]
+        ],
+        "notes": "Built (item 1) as SQLite tables episodes + session_state in state.db; the append-only JSONL log is not built yet."
       },
       "w": 96,
       "h": 96,
@@ -894,7 +899,7 @@
         "role": "Contract",
         "purpose": "One append-only log record: event, prediction, outcome, verdict, timings. Versioned.",
         "paths": [
-          "crates/noesis-contracts/src/episode.rs"
+          "crates/noesis-contracts/src/lib.rs"
         ]
       },
       "shape": "box",
@@ -913,7 +918,8 @@
         "purpose": "Structured expectation: exit code, failing test ids, files changed, free-text fallback.",
         "paths": [
           "crates/noesis-contracts/src/prediction.rs"
-        ]
+        ],
+        "notes": "Not a contract yet: the prediction travels as text in Episode; its parsed form is noesis_episodes::predict::Prediction."
       },
       "shape": "box",
       "w": 210,

@@ -20,7 +20,7 @@ pub fn project_slug(cwd: &Path) -> String {
         .collect()
 }
 
-fn claude_config_dir() -> Result<PathBuf> {
+pub fn claude_config_dir() -> Result<PathBuf> {
     match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
         Some(d) => Ok(PathBuf::from(d)),
         None => Ok(noesis_contracts::paths::user_home()?.join(".claude")),

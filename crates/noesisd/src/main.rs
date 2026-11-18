@@ -11,9 +11,11 @@ use std::thread;
 use anyhow::{bail, Context, Result};
 use noesis_contracts::{paths, NewFeedback};
 use noesisd::config::Config;
+use noesisd::episodes::EpisodeService;
 use noesisd::feedback::dispatch;
 use noesisd::log;
 use noesisd::server::{create_feedback, handle_conn, Ctx};
+use noesisd::store::episodes::EpisodeStore;
 use noesisd::store::feedback::FeedbackStore;
 use noesisd::util::private_dir;
 
@@ -39,9 +41,14 @@ fn run() -> Result<()> {
         log!("marked {recovered} interrupted note(s) needs-human");
     }
     let (wake, _dispatcher) = dispatch::spawn(store.clone(), cfg.clone());
+    let episodes = Arc::new(EpisodeService::new(
+        EpisodeStore::open(&home.join("state.db"))?,
+        cfg.prediction.clone(),
+    ));
     let ctx = Ctx {
         store: store.clone(),
         wake: wake.clone(),
+        episodes,
     };
 
     let ingested = ingest_outbox(&home, &ctx)?;
@@ -65,10 +72,11 @@ fn run() -> Result<()> {
     let listener = UnixListener::bind(&sock).with_context(|| format!("bind {}", sock.display()))?;
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
     log!(
-        "listening on {} (repo {}, fixer {:?})",
+        "listening on {} (repo {}, fixer {:?}, prediction {:?})",
         sock.display(),
         cfg.repo.display(),
-        cfg.fixer
+        cfg.fixer,
+        cfg.prediction
     );
 
     for conn in listener.incoming() {

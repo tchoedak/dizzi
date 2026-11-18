@@ -1,0 +1,441 @@
+//! PredictionLoopOrchestrator (build item 1): records each finished tool call
+//! as an episode, scores the model's `predict:` line against what happened,
+//! and applies the evidence gate at `Stop`. The rules themselves live in the
+//! pure `noesis-episodes` crate; this module does the IO around them.
+
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{anyhow, Result};
+use noesis_contracts::{
+    Episode, HookContext, ListEpisodes, SessionStarted, StopDecision, StopRequested, ToolEnded,
+};
+use noesis_episodes::evidence::{classify, CallKind};
+use noesis_episodes::gate::{evaluate, GateDecision, TurnEvent};
+use noesis_episodes::observe::{Observation, Outcome};
+use noesis_episodes::predict::{diff, find_prediction, parse_prediction, Lookup, Verdict};
+use serde_json::Value;
+
+use crate::config::PredictionConfig;
+use crate::log;
+use crate::store::episodes::{EpisodeStore, NewEpisode};
+use crate::util::truncate;
+
+/// Injected at session start when predictions are on (2.1).
+pub const PREDICT_INSTRUCTION: &str = "noesis: before each consequential Bash command (tests, \
+builds, type checks, scripts, migrations), write one line `predict: <what you expect>` right \
+before the call, e.g. `predict: exit 1, 2 failed in test_orders.py` or `predict: passes`. \
+Noesis compares it with what actually happens and tells you when you were wrong.";
+
+/// How much of the transcript end to scan for a prediction.
+const TRANSCRIPT_TAIL_BYTES: u64 = 512 * 1024;
+/// The transcript may lag the hook (spike O5): retry briefly, then give up.
+const PREDICTION_RETRIES: u32 = 8;
+const PREDICTION_RETRY_DELAY: Duration = Duration::from_millis(25);
+const OUTPUT_TAIL_CHARS: usize = 4000;
+const SUMMARY_CHARS: usize = 400;
+
+pub struct EpisodeService {
+    store: EpisodeStore,
+    cfg: PredictionConfig,
+}
+
+impl EpisodeService {
+    pub fn new(store: EpisodeStore, cfg: PredictionConfig) -> Self {
+        Self { store, cfg }
+    }
+
+    pub fn session_start(&self, s: &SessionStarted) -> HookContext {
+        log!("session {} started", s.session_id);
+        HookContext {
+            context: (self.cfg.episodes && self.cfg.predictions)
+                .then(|| PREDICT_INSTRUCTION.to_string()),
+        }
+    }
+
+    pub fn tool_ended(&self, t: ToolEnded) -> Result<HookContext> {
+        if !self.cfg.episodes {
+            return Ok(HookContext::default());
+        }
+        let outcome =
+            Outcome::parse(&t.outcome).ok_or_else(|| anyhow!("unknown outcome {:?}", t.outcome))?;
+        let kind = classify(&t.tool_name, &t.tool_input);
+        let observation = Observation::new(outcome, t.exit_code, &t.output_tail);
+
+        let prediction = if self.cfg.predictions && t.tool_name == "Bash" {
+            t.transcript_path
+                .as_deref()
+                .and_then(|p| self.prediction_for(Path::new(p), &t.tool_use_id))
+        } else {
+            None
+        };
+        let verdict = prediction
+            .as_deref()
+            .map(|p| diff(&parse_prediction(p), &observation));
+
+        let class = match &kind {
+            CallKind::Verification(c) => c.clone(),
+            _ => program_of(&t.tool_input),
+        };
+        let inserted = self.store.insert(&NewEpisode {
+            id: t.tool_use_id.clone(),
+            session_id: t.session_id.clone(),
+            prompt_id: t.prompt_id.clone(),
+            cwd: t.cwd.clone(),
+            tool: t.tool_name.clone(),
+            summary: summarize(&t.tool_name, &t.tool_input),
+            kind: kind.label().to_string(),
+            verify_class: match &kind {
+                CallKind::Verification(c) => Some(c.clone()),
+                _ => None,
+            },
+            outcome: outcome.as_str().to_string(),
+            exit_code: t.exit_code,
+            output_tail: tail_chars(&t.output_tail, OUTPUT_TAIL_CHARS),
+            duration_ms: t.duration_ms,
+            prediction: prediction.clone(),
+            verdict: verdict.as_ref().map(|v| v.label().to_string()),
+            verdict_detail: match &verdict {
+                Some(Verdict::Mismatch(d)) => Some(d.clone()),
+                _ => None,
+            },
+        })?;
+        if !inserted {
+            log!(
+                "episode {} already recorded; ignoring repeat",
+                t.tool_use_id
+            );
+            return Ok(HookContext::default());
+        }
+
+        let context = match &verdict {
+            Some(Verdict::Mismatch(detail)) => {
+                let streak = self.store.record_verdict(&t.session_id, &class, true)?;
+                log!(
+                    "{} prediction error on `{class}` ({detail}), streak {streak}",
+                    t.tool_use_id
+                );
+                self.surprise_message(&class, detail, streak)
+            }
+            Some(Verdict::Match) => {
+                self.store.record_verdict(&t.session_id, &class, false)?;
+                None
+            }
+            _ => None,
+        };
+        Ok(HookContext { context })
+    }
+
+    fn surprise_message(&self, class: &str, detail: &str, streak: u32) -> Option<String> {
+        if !self.cfg.surprise_context {
+            return None;
+        }
+        let n = self.cfg.investigate_after;
+        if n > 0 && streak >= n {
+            return Some(format!(
+                "noesis: {streak} prediction errors in a row on `{class}` (latest: {detail}). \
+                 Your model of this code is off. Stop editing and investigate: read the failing \
+                 output and the code it points to, state a new hypothesis, then predict again."
+            ));
+        }
+        Some(format!(
+            "noesis prediction error: {detail}. Before editing again, re-read the output and \
+             say what you misunderstood."
+        ))
+    }
+
+    /// The `predict:` line written before this call, waiting briefly for the
+    /// transcript to catch up. Read errors are logged, not fatal: a missing
+    /// prediction must not break the session.
+    fn prediction_for(&self, transcript: &Path, tool_use_id: &str) -> Option<String> {
+        for attempt in 0..=PREDICTION_RETRIES {
+            let tail = match read_tail(transcript, TRANSCRIPT_TAIL_BYTES) {
+                Ok(t) => t,
+                Err(e) => {
+                    log!("read transcript {} failed: {e:#}", transcript.display());
+                    return None;
+                }
+            };
+            match find_prediction(&tail, tool_use_id) {
+                Lookup::Found(p) => return Some(p),
+                Lookup::NoPrediction => return None,
+                Lookup::NotYetWritten if attempt < PREDICTION_RETRIES => {
+                    thread::sleep(PREDICTION_RETRY_DELAY)
+                }
+                Lookup::NotYetWritten => {
+                    log!("{tool_use_id} not in transcript after retries; prediction unread");
+                }
+            }
+        }
+        None
+    }
+
+    pub fn stop(&self, s: &StopRequested) -> Result<StopDecision> {
+        if !(self.cfg.episodes && self.cfg.evidence_gate) {
+            return Ok(StopDecision::default());
+        }
+        let events: Vec<TurnEvent> = self
+            .store
+            .turn(&s.session_id, s.prompt_id.as_deref())?
+            .iter()
+            .map(turn_event)
+            .collect();
+        let decision = evaluate(&events, s.stop_hook_active);
+        log!(
+            "stop {} turn {}: {decision:?}",
+            s.session_id,
+            s.prompt_id.as_deref().unwrap_or("-")
+        );
+        Ok(StopDecision {
+            block_reason: match decision {
+                GateDecision::Block(reason) => Some(reason),
+                GateDecision::Allow(_) => None,
+            },
+        })
+    }
+
+    pub fn list(&self, l: &ListEpisodes) -> Result<Vec<Episode>> {
+        self.store.recent(l.session_id.as_deref(), l.limit)
+    }
+}
+
+fn turn_event(e: &Episode) -> TurnEvent {
+    match e.kind.as_str() {
+        "edit" if e.outcome == "ok" => TurnEvent::CodeEdit,
+        "verify" => TurnEvent::Verification {
+            ok: e.outcome == "ok",
+        },
+        _ => TurnEvent::Other,
+    }
+}
+
+/// The command for Bash, the path for edits, bounded JSON otherwise. Edit
+/// contents are never stored.
+fn summarize(tool: &str, input: &Value) -> String {
+    let field = |k: &str| input.get(k).and_then(Value::as_str);
+    let s = match tool {
+        "Bash" => field("command").map(str::to_string),
+        _ => field("file_path")
+            .or_else(|| field("notebook_path"))
+            .map(str::to_string),
+    };
+    truncate(&s.unwrap_or_else(|| input.to_string()), SUMMARY_CHARS)
+}
+
+/// First word of a Bash command, as the class for non-verification calls.
+fn program_of(input: &Value) -> String {
+    input
+        .get("command")
+        .and_then(Value::as_str)
+        .and_then(|c| c.split_whitespace().next())
+        .unwrap_or("?")
+        .to_string()
+}
+
+fn tail_chars(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    s.chars().skip(n - max).collect()
+}
+
+fn read_tail(path: &Path, max_bytes: u64) -> Result<String> {
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(max_bytes)))?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::Write;
+
+    fn service(cfg: PredictionConfig) -> (tempfile::TempDir, EpisodeService) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EpisodeStore::open(&dir.path().join("state.db")).unwrap();
+        (dir, EpisodeService::new(store, cfg))
+    }
+
+    fn ended(id: &str, tool: &str, input: Value, outcome: &str, output: &str) -> ToolEnded {
+        ToolEnded {
+            session_id: "s1".into(),
+            prompt_id: Some("p1".into()),
+            tool_use_id: id.into(),
+            tool_name: tool.into(),
+            tool_input: input,
+            outcome: outcome.into(),
+            exit_code: (outcome == "fail").then_some(1),
+            output_tail: output.into(),
+            duration_ms: Some(3),
+            cwd: None,
+            transcript_path: None,
+        }
+    }
+
+    fn stop(s: &EpisodeService, active: bool) -> Option<String> {
+        s.stop(&StopRequested {
+            session_id: "s1".into(),
+            prompt_id: Some("p1".into()),
+            stop_hook_active: active,
+        })
+        .unwrap()
+        .block_reason
+    }
+
+    #[test]
+    fn gate_blocks_until_a_check_passes_after_the_last_edit() {
+        let (_d, s) = service(PredictionConfig::default());
+        s.tool_ended(ended("a", "Edit", json!({"file_path": "x.rs"}), "ok", ""))
+            .unwrap();
+        assert!(stop(&s, false).is_some());
+        assert!(stop(&s, true).is_none(), "loop guard");
+        s.tool_ended(ended(
+            "b",
+            "Bash",
+            json!({"command": "cargo test"}),
+            "fail",
+            "1 failed",
+        ))
+        .unwrap();
+        assert!(stop(&s, false).is_some(), "failed check is not evidence");
+        s.tool_ended(ended(
+            "c",
+            "Bash",
+            json!({"command": "rtk cargo test"}),
+            "ok",
+            "3 passed",
+        ))
+        .unwrap();
+        assert!(stop(&s, false).is_none());
+    }
+
+    #[test]
+    fn gate_and_episodes_respect_their_flags() {
+        let (_d, s) = service(PredictionConfig {
+            evidence_gate: false,
+            ..PredictionConfig::default()
+        });
+        s.tool_ended(ended("a", "Edit", json!({"file_path": "x.rs"}), "ok", ""))
+            .unwrap();
+        assert!(stop(&s, false).is_none());
+
+        let (_d, s) = service(PredictionConfig {
+            episodes: false,
+            ..PredictionConfig::default()
+        });
+        s.tool_ended(ended("a", "Edit", json!({"file_path": "x.rs"}), "ok", ""))
+            .unwrap();
+        assert!(s
+            .list(&ListEpisodes {
+                session_id: None,
+                limit: 10
+            })
+            .unwrap()
+            .is_empty());
+        assert!(s
+            .session_start(&SessionStarted {
+                session_id: "s1".into(),
+                cwd: None
+            })
+            .context
+            .is_none());
+    }
+
+    fn transcript_with(dir: &Path, lines: &[Value]) -> String {
+        let p = dir.join("t.jsonl");
+        let mut f = File::create(&p).unwrap();
+        for l in lines {
+            writeln!(f, "{l}").unwrap();
+        }
+        p.display().to_string()
+    }
+
+    #[test]
+    fn wrong_predictions_produce_context_then_investigation_mode() {
+        let (d, s) = service(PredictionConfig::default());
+        let mut lines = Vec::new();
+        for i in 0..3 {
+            lines.push(json!({"type": "assistant", "message": {"content": [
+                {"type": "text", "text": "predict: all tests pass"},
+                {"type": "tool_use", "id": format!("t{i}"), "name": "Bash"}]}}));
+        }
+        let path = transcript_with(d.path(), &lines);
+        let mut contexts = Vec::new();
+        for i in 0..3 {
+            let mut t = ended(
+                &format!("t{i}"),
+                "Bash",
+                json!({"command": "cargo test"}),
+                "fail",
+                "2 failed",
+            );
+            t.transcript_path = Some(path.clone());
+            contexts.push(s.tool_ended(t).unwrap().context.unwrap());
+        }
+        assert!(
+            contexts[0].starts_with("noesis prediction error: predicted success, observed exit 1")
+        );
+        assert!(contexts[2].contains("3 prediction errors in a row on `cargo test`"));
+        let eps = s
+            .list(&ListEpisodes {
+                session_id: Some("s1".into()),
+                limit: 1,
+            })
+            .unwrap();
+        assert_eq!(eps[0].prediction.as_deref(), Some("all tests pass"));
+        assert_eq!(eps[0].verdict.as_deref(), Some("mismatch"));
+    }
+
+    #[test]
+    fn correct_or_missing_predictions_add_no_context() {
+        let (d, s) = service(PredictionConfig::default());
+        let path = transcript_with(
+            d.path(),
+            &[
+                json!({"type": "assistant", "message": {"content": [
+                    {"type": "text", "text": "predict: 1 failed"},
+                    {"type": "tool_use", "id": "t1", "name": "Bash"}]}}),
+                json!({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "t2", "name": "Bash"}]}}),
+            ],
+        );
+        for id in ["t1", "t2"] {
+            let mut t = ended(id, "Bash", json!({"command": "pytest"}), "fail", "1 failed");
+            t.transcript_path = Some(path.clone());
+            assert_eq!(s.tool_ended(t).unwrap().context, None, "{id}");
+        }
+        // A call that never shows up in the transcript gives up after retries.
+        let mut t = ended("t3", "Bash", json!({"command": "pytest"}), "ok", "");
+        t.transcript_path = Some(path);
+        assert_eq!(s.tool_ended(t).unwrap().context, None);
+    }
+
+    #[test]
+    fn edits_store_the_path_not_the_contents() {
+        let (_d, s) = service(PredictionConfig::default());
+        s.tool_ended(ended(
+            "a",
+            "Write",
+            json!({"file_path": "/r/secret.rs", "content": "let key = 1;"}),
+            "ok",
+            "",
+        ))
+        .unwrap();
+        let e = &s
+            .list(&ListEpisodes {
+                session_id: None,
+                limit: 1,
+            })
+            .unwrap()[0];
+        assert_eq!(e.summary, "/r/secret.rs");
+        assert_eq!(e.kind, "edit");
+    }
+}
