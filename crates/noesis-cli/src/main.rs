@@ -1,0 +1,248 @@
+//! `noesis`: CliEntry, HookEntry and (later) McpToolEntry.
+
+mod hook;
+mod transcript;
+
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use noesis_client::{ClientError, DaemonClient};
+use noesis_contracts::{
+    paths, rpc, CreateFeedbackResult, FeedbackAnchor, FeedbackNote, FeedbackSource, FeedbackStatus,
+    GetFeedback, ListFeedback, NewFeedback, Pong, StatusUpdate,
+};
+
+#[derive(Parser)]
+#[command(name = "noesis", version, about = "Noesis coding agent harness")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Host hook entry points (wired into Claude Code settings).
+    Hook {
+        #[command(subcommand)]
+        event: HookEvent,
+    },
+    /// Leave feedback on what the harness just did, or manage notes.
+    Fb(FbArgs),
+    /// Check whether noesisd is running.
+    Status,
+}
+
+#[derive(Subcommand)]
+enum HookEvent {
+    /// Claude Code UserPromptSubmit: captures `fb: ...` prompts.
+    PromptSubmit,
+}
+
+#[derive(Args)]
+#[command(args_conflicts_with_subcommands = true)]
+struct FbArgs {
+    #[command(subcommand)]
+    action: Option<FbAction>,
+    /// The feedback comment.
+    comment: Vec<String>,
+    /// Anchor to the last N turns of the session.
+    #[arg(long, default_value_t = 1)]
+    last: u32,
+    /// Transcript to anchor to (default: newest Claude Code transcript for this directory).
+    #[arg(long)]
+    transcript: Option<PathBuf>,
+    /// Do not anchor the note to any session events.
+    #[arg(long)]
+    no_anchor: bool,
+}
+
+#[derive(Subcommand)]
+enum FbAction {
+    /// List open notes (or all with --all).
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show one note, including the fixer's reply.
+    Show { id: String },
+    /// Set a note's status (e.g. `new` to retry).
+    Set {
+        id: String,
+        status: String,
+        #[arg(long)]
+        reply: Option<String>,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let res = match cli.cmd {
+        Cmd::Hook {
+            event: HookEvent::PromptSubmit,
+        } => run_prompt_submit(),
+        Cmd::Fb(args) => run_fb(args),
+        Cmd::Status => run_status(),
+    };
+    match res {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("noesis: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn client() -> Result<DaemonClient> {
+    Ok(DaemonClient::new(
+        paths::socket_path(&paths::noesis_home()?),
+    ))
+}
+
+fn run_prompt_submit() -> Result<ExitCode> {
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .context("read hook input")?;
+    let home = paths::noesis_home()?;
+    if let Some(out) = hook::prompt_submit(&input, &home, &client()?)? {
+        println!("{out}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_status() -> Result<ExitCode> {
+    let c = client()?;
+    match c.call::<_, Pong>(rpc::PING, &serde_json::json!({})) {
+        Ok(p) => {
+            println!("noesisd {} running on {}", p.version, c.socket().display());
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(ClientError::Unreachable { path, .. }) => {
+            println!("noesisd not running (no socket at {path})");
+            Ok(ExitCode::FAILURE)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn run_fb(args: FbArgs) -> Result<ExitCode> {
+    let c = client()?;
+    match args.action {
+        Some(FbAction::List { all }) => {
+            let notes: Vec<FeedbackNote> = c.call(
+                rpc::FEEDBACK_LIST,
+                &ListFeedback {
+                    include_closed: all,
+                },
+            )?;
+            if notes.is_empty() {
+                println!("no {}notes", if all { "" } else { "open " });
+            }
+            for n in notes {
+                println!("{}", one_line(&n));
+            }
+        }
+        Some(FbAction::Show { id }) => {
+            let n: FeedbackNote = c.call(rpc::FEEDBACK_GET, &GetFeedback { id })?;
+            print_note(&n);
+        }
+        Some(FbAction::Set { id, status, reply }) => {
+            let Some(status) = FeedbackStatus::parse(&status) else {
+                bail!("unknown status {status:?} (new, working, resolved, wontfix, needs-human)");
+            };
+            let n: FeedbackNote = c.call(
+                rpc::FEEDBACK_SET_STATUS,
+                &StatusUpdate {
+                    id,
+                    status,
+                    reply,
+                    branch: None,
+                },
+            )?;
+            println!("{}", one_line(&n));
+        }
+        None => {
+            let comment = args.comment.join(" ");
+            if comment.trim().is_empty() {
+                bail!("usage: noesis fb <comment> [--last N] [--transcript PATH] [--no-anchor]");
+            }
+            let cwd = std::env::current_dir()?;
+            let anchor = if args.no_anchor {
+                FeedbackAnchor::Unanchored
+            } else {
+                let path = match args.transcript {
+                    Some(p) => Some(p),
+                    None => transcript::latest_for_dir(&cwd)?,
+                };
+                match path {
+                    Some(p) => FeedbackAnchor::ClaudeTranscript {
+                        session_id: p
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        transcript_path: p.display().to_string(),
+                        turns_back: args.last,
+                    },
+                    None => {
+                        eprintln!(
+                            "noesis: no Claude Code transcript found for {}; note is unanchored",
+                            cwd.display()
+                        );
+                        FeedbackAnchor::Unanchored
+                    }
+                }
+            };
+            let res: CreateFeedbackResult = c.call(
+                rpc::FEEDBACK_CREATE,
+                &NewFeedback {
+                    comment,
+                    anchor,
+                    cwd: Some(cwd.display().to_string()),
+                    source: FeedbackSource::Cli,
+                },
+            )?;
+            println!(
+                "{} recorded ({} events anchored)",
+                res.note.id, res.note.anchored_entries
+            );
+            for w in res.warnings {
+                eprintln!("noesis: warning: {w}");
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn one_line(n: &FeedbackNote) -> String {
+    let comment: String = n.comment.chars().take(60).collect();
+    format!(
+        "{}  {:<11}  {}  {:?}",
+        n.id,
+        n.status.as_str(),
+        n.branch.as_deref().unwrap_or("-"),
+        comment
+    )
+}
+
+fn print_note(n: &FeedbackNote) {
+    println!("id:       {}", n.id);
+    println!("status:   {}", n.status.as_str());
+    println!("comment:  {}", n.comment);
+    println!(
+        "source:   {} ({} events anchored)",
+        n.source.as_str(),
+        n.anchored_entries
+    );
+    if let Some(b) = &n.branch {
+        println!("branch:   {b}");
+    }
+    if let Some(u) = &n.pr_url {
+        println!("pr:       {u}");
+    }
+    if let Some(r) = &n.reply {
+        println!("reply:\n{r}");
+    }
+}

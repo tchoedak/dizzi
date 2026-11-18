@@ -1,0 +1,71 @@
+//! The real `noesis hook prompt-submit` binary, with no daemon running.
+
+use std::fs;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn run_hook(home: &std::path::Path, prompt: &str) -> (bool, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_noesis"))
+        .args(["hook", "prompt-submit"])
+        .env("NOESIS_HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = serde_json::json!({
+        "prompt": prompt,
+        "session_id": "s1",
+        "transcript_path": "/nonexistent.jsonl",
+        "cwd": "/work",
+        "hook_event_name": "UserPromptSubmit"
+    });
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    (out.status.success(), String::from_utf8(out.stdout).unwrap())
+}
+
+#[test]
+fn normal_prompts_pass_through_silently() {
+    let home = tempfile::tempdir().unwrap();
+    let (ok, stdout) = run_hook(home.path(), "refactor the parser");
+    assert!(ok);
+    assert!(stdout.is_empty(), "{stdout}");
+}
+
+#[test]
+fn feedback_without_daemon_is_blocked_and_saved_to_outbox() {
+    let home = tempfile::tempdir().unwrap();
+    let (ok, stdout) = run_hook(home.path(), "fb:^2 asked too many questions");
+    assert!(ok);
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(v["decision"], "block");
+    assert!(v["reason"]
+        .as_str()
+        .unwrap()
+        .contains("noesisd is not running"));
+
+    let files: Vec<_> = fs::read_dir(home.path().join("outbox"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1);
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&files[0]).unwrap()).unwrap();
+    assert_eq!(saved["comment"], "asked too many questions");
+    assert_eq!(saved["anchor"]["turns_back"], 2);
+    assert_eq!(saved["source"], "hook");
+}
+
+#[test]
+fn empty_feedback_is_blocked_with_usage() {
+    let home = tempfile::tempdir().unwrap();
+    let (_, stdout) = run_hook(home.path(), "fb:");
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(v["decision"], "block");
+    assert!(v["reason"].as_str().unwrap().contains("usage: fb:"));
+}

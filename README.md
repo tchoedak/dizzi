@@ -23,6 +23,27 @@ Noesis moves cognition out of the context window and into those systems:
 
 Every mechanism is a hypothesis behind an ablation flag. It stays only if it measurably helps.
 
+## Try the feedback loop
+
+Build item 0 works today on top of Claude Code.
+
+```sh
+cargo install --path crates/noesis-cli --locked   # the `noesis` binary
+cargo install --path crates/noesisd --locked      # the daemon
+noesisd &                                          # or run it under launchd
+noesis status
+```
+
+Wire the hook into Claude Code (`settings.json`):
+
+```json
+{"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "noesis hook prompt-submit"}]}]}}
+```
+
+Then, in any session, type `fb: <what was wrong>` (or `fb:^3 ...` to point three turns back). The note is recorded without reaching the model. A fixer agent works on it in `~/.noesis/worktrees/<id>` on a `feedback/<id>-<slug>` branch, pushes it, and opens a draft PR. Track it with `noesis fb list` and `noesis fb show <id>`.
+
+Configuration lives in `~/.noesis/config.toml`; see [feedback-loop.md](docs/feedback-loop.md#configuration).
+
 ## Docs
 
 - [Inspiration](docs/inspiration.md) - the ideas, numbered, with the science behind each and the metric that decides it.

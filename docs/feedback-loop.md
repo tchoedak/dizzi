@@ -37,7 +37,11 @@ The trace viewer is the "something visual to annotate":
 - It is a separate process that serves `127.0.0.1` with a token, like vizeng. noesisd itself still opens no network listener (D2).
 - **Spike:** check whether annotate-anything can be embedded in the trace viewer as-is. Each card would carry `data-episode-id`. That only works if its captured "element" includes those attributes; otherwise we build the small annotation layer ourselves.
 
-The in-session prefix (`fb:`) is a candidate. Open item O5 (the hook-surface spike) confirms that a prompt hook can intercept and block it cleanly.
+**Verified 2026-11-17** with a `UserPromptSubmit` hook under `claude -p`:
+- **Blocking works.** Returning `{"decision":"block"}` for an `fb:` prompt stops it before the model: 0 turns, $0 cost, and the reason is shown to the user.
+- **Pass-through works.** A normal prompt still runs (1 turn, correct reply).
+- **The hook receives** `session_id`, `transcript_path`, `prompt_id` and `cwd`. `transcript_path` exists, so the last-turn anchors are read straight from the transcript.
+- **Not yet checked:** how the block message renders in the interactive TUI.
 
 ## 3. Dispatch
 
@@ -87,6 +91,29 @@ Fixer sessions are episodes themselves, tagged `origin=feedback/<id>`, so the fi
 ## 6. Later: consolidating feedback
 
 The sleep job (3.4 recombination) also clusters resolved and open notes into themes, such as "five notes this week about over-asking in low-stakes repos". It proposes a mechanism change or a new ablation, the same way it treats episodes.
+
+## Configuration
+
+`~/.noesis/config.toml`. Every key is optional; unknown keys are an error.
+
+```toml
+repo = "/Users/you/projects/noesis"   # repo the fixer works on
+base_branch = "main"
+debounce_secs = 120                   # group notes left close together
+push = true                           # push to `origin` (needs the remote)
+draft_pr = true                       # open a draft PR with `gh`
+fixer_timeout_secs = 1800
+# worktrees_dir = "~/.noesis/worktrees"
+
+[fixer]
+kind = "codex"        # "codex" (default), "claude", or "command"
+# model = "..."
+# argv = ["/path/to/script"]   # kind = "command": gets NOESIS_BRIEF, NOESIS_RESULT, NOESIS_NOTE_ID
+```
+
+The fixer reports back by writing `.noesis-fixer/result.json` in its worktree: `{"status": "resolved" | "wontfix" | "needs-human", "reply": "..."}`. Dispatch then checks the result:
+- `resolved` must come with commits.
+- Uncommitted changes, a missing result, a timeout or a leak-gate hit all become `needs-human`.
 
 ## Decided
 
