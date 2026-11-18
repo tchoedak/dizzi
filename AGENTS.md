@@ -1,0 +1,36 @@
+# AGENTS.md
+
+Guidance for coding agents (including Noesis's own feedback fixers) working in this repo.
+
+## Map
+
+- `docs/inspiration.md`: the numbered ideas (`N.M`). Reference them in commits and PRs.
+- `docs/decisions.md`: system decisions D1-D13. `docs/feedback-loop.md`: the feedback loop design.
+- `.vizeng/internals.model.md`: one card per abstraction (role, contract, effects, failures). Read the card before changing a module; keep names and roles consistent with it. If a change alters roles or relationships, update `.vizeng/internals.json` (vizeng) in the same change.
+- Crates:
+  - `noesis-contracts`: shared data types and the JSON-RPC framing. Data only.
+  - `noesis-client`: the only client of the noesisd Unix socket.
+  - `noesis-cli`: the `noesis` binary (hook entry points, `noesis fb`, `noesis status`).
+  - `noesisd`: the daemon. Composition root in `src/main.rs`; feedback loop in `src/feedback/`.
+
+## Commands
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+- `crates/noesisd/tests/feedback_e2e.rs` starts a real `noesisd` and binds a Unix socket. Sandboxes that forbid binding sockets fail it with `Operation not permitted`; that is the sandbox, not a regression. In that case run `cargo test --workspace --lib --bins` plus `cargo test -p noesis-cli --test hook`, and say in your report that the e2e tests could not run.
+- Cargo may be offline in sandboxes (`CARGO_NET_OFFLINE=true`). Do not add dependencies there; if a change needs one, say so in your report instead.
+
+## Rules
+
+- **No silent failures.** No swallowed errors, no defaults that hide a failure. Safety paths fail closed; everything else fails loudly.
+- **Effects at the edges.** Gates, Transforms, Routers and Policies are pure. IO lives in Sources, Stores, Adapters, Sinks.
+- **Tests first** for behavior changes. Every new mechanism gets an ablation flag (inspiration 15).
+- **No literal secrets**, even fake ones, anywhere in the repo. Build test secrets at runtime (see `crates/noesisd/src/redact.rs` tests). The leak gate blocks pushes that contain them.
+- **Never copy private session content** from a feedback brief into the repo, commit messages or replies. Synthesize minimal fixtures.
+- **Do not weaken safety code** (`noesis-reflex`, ratchet floors) to satisfy feedback. Flag it instead.
+- Docs: no em dashes; use a plain `-`.
+- Commit messages: imperative subject, body explains why. No co-author trailers.

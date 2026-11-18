@@ -1,0 +1,177 @@
+//! JSON-RPC request handling for NoesisdEntry. Parses, validates, delegates.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+
+use anyhow::Result;
+use noesis_contracts::rpc::{self, Request, Response, RpcError};
+use noesis_contracts::{
+    CreateFeedbackResult, FeedbackAnchor, FeedbackStatus, GetFeedback, ListFeedback, NewFeedback,
+    Pong, StatusUpdate,
+};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::feedback::dispatch::snapshot_path;
+use crate::log;
+use crate::sources::claude_transcript::{read_last_turns, render};
+use crate::store::feedback::FeedbackStore;
+use crate::util::write_private;
+
+#[derive(Clone)]
+pub struct Ctx {
+    pub store: Arc<FeedbackStore>,
+    pub wake: Sender<()>,
+}
+
+pub fn handle_conn(stream: UnixStream, ctx: &Ctx) {
+    let mut writer = match stream.try_clone() {
+        Ok(w) => w,
+        Err(e) => {
+            log!("connection clone failed: {e}");
+            return;
+        }
+    };
+    for line in BufReader::new(stream).lines() {
+        let line = match line {
+            Ok(l) => l,
+            Err(e) => {
+                log!("connection read error: {e}");
+                return;
+            }
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let resp = handle_line(&line, ctx);
+        let mut out = match serde_json::to_string(&resp) {
+            Ok(s) => s,
+            Err(e) => {
+                log!("encode response failed: {e}");
+                return;
+            }
+        };
+        out.push('\n');
+        if let Err(e) = writer.write_all(out.as_bytes()) {
+            log!("connection write error: {e}");
+            return;
+        }
+    }
+}
+
+pub fn handle_line(line: &str, ctx: &Ctx) -> Response {
+    let req: Request = match serde_json::from_str(line) {
+        Ok(r) => r,
+        Err(e) => return error(0, rpc::PARSE_ERROR, format!("invalid request: {e}")),
+    };
+    let id = req.id;
+    let result = match req.method.as_str() {
+        rpc::PING => to_value(Pong {
+            version: env!("CARGO_PKG_VERSION").into(),
+        }),
+        rpc::FEEDBACK_CREATE => params::<NewFeedback>(&req.params)
+            .and_then(|p| create_feedback(ctx, p).map_err(internal))
+            .and_then(to_value),
+        rpc::FEEDBACK_LIST => params::<ListFeedback>(&req.params)
+            .and_then(|p| ctx.store.list(p.include_closed).map_err(internal))
+            .and_then(to_value),
+        rpc::FEEDBACK_GET => params::<GetFeedback>(&req.params).and_then(|p| {
+            match ctx.store.get(&p.id).map_err(internal)? {
+                Some(n) => to_value(n),
+                None => Err((rpc::NOT_FOUND, format!("no feedback note with id {}", p.id))),
+            }
+        }),
+        rpc::FEEDBACK_SET_STATUS => params::<StatusUpdate>(&req.params)
+            .and_then(|u| set_status(ctx, &u).map_err(internal))
+            .and_then(to_value),
+        other => Err((rpc::METHOD_NOT_FOUND, format!("unknown method {other}"))),
+    };
+    match result {
+        Ok(v) => Response {
+            jsonrpc: rpc::VERSION.into(),
+            id,
+            result: Some(v),
+            error: None,
+        },
+        Err((code, message)) => error(id, code, message),
+    }
+}
+
+type RpcResult<T> = std::result::Result<T, (i64, String)>;
+
+fn params<T: DeserializeOwned>(v: &Value) -> RpcResult<T> {
+    serde_json::from_value(v.clone()).map_err(|e| (rpc::INVALID_PARAMS, e.to_string()))
+}
+
+fn to_value<T: serde::Serialize>(t: T) -> RpcResult<Value> {
+    serde_json::to_value(t).map_err(|e| (rpc::INTERNAL_ERROR, e.to_string()))
+}
+
+fn internal(e: anyhow::Error) -> (i64, String) {
+    (rpc::INTERNAL_ERROR, format!("{e:#}"))
+}
+
+fn error(id: u64, code: i64, message: String) -> Response {
+    Response {
+        jsonrpc: rpc::VERSION.into(),
+        id,
+        result: None,
+        error: Some(RpcError { code, message }),
+    }
+}
+
+/// Records a note, snapshotting anchored events now (later turns must not
+/// leak into "what just happened").
+pub fn create_feedback(ctx: &Ctx, mut new: NewFeedback) -> Result<CreateFeedbackResult> {
+    new.comment = new.comment.trim().to_string();
+    anyhow::ensure!(!new.comment.is_empty(), "feedback comment is empty");
+    let id = FeedbackStore::generate_id();
+    let mut warnings = Vec::new();
+    let anchored = match &new.anchor {
+        FeedbackAnchor::ClaudeTranscript {
+            transcript_path,
+            turns_back,
+            ..
+        } => match read_last_turns(Path::new(transcript_path), *turns_back) {
+            Ok(slice) => {
+                if slice.unparsable_lines > 0 {
+                    warnings.push(format!(
+                        "{} transcript line(s) were not valid JSON",
+                        slice.unparsable_lines
+                    ));
+                }
+                if slice.entries.is_empty() {
+                    warnings.push("no events found in the transcript".into());
+                }
+                write_private(&snapshot_path(&ctx.store, &id)?, &render(&slice.entries))?;
+                slice.entries.len() as u32
+            }
+            Err(e) => {
+                warnings.push(format!("could not read transcript: {e:#}"));
+                0
+            }
+        },
+        FeedbackAnchor::Unanchored => {
+            warnings.push("note is unanchored (no session events attached)".into());
+            0
+        }
+    };
+    let note = ctx.store.insert(&id, &new, anchored)?;
+    if ctx.wake.send(()).is_err() {
+        warnings.push("dispatcher is not running; note will wait".into());
+        log!("dispatcher wake failed for {id}");
+    }
+    log!("recorded {id} ({anchored} events)");
+    Ok(CreateFeedbackResult { note, warnings })
+}
+
+fn set_status(ctx: &Ctx, u: &StatusUpdate) -> Result<noesis_contracts::FeedbackNote> {
+    let note = ctx.store.update(u, None)?;
+    if u.status == FeedbackStatus::New {
+        ctx.wake.send(()).ok();
+    }
+    Ok(note)
+}
