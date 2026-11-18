@@ -110,7 +110,7 @@ The one false route found, `. ./.env`, was excluded.
 ### Hand-labeled sample, 2026-11-18
 
 30 turns from three Claude Code profiles (124 turns with edits), drawn with `--sample 30`: 12 the rule called false-done, 12 verified, 6 declared unverified.
-**Labeled by an agent (Claude), not yet reviewed by a human.** Each turn was read in its transcript: the tool calls, their results and the final message.
+**Labeled by an agent (Claude), then reviewed by a human, who agreed with every label (2026-11-18).** Each turn was read in its transcript: the tool calls, their results and the final message.
 
 Labels, fixed before reading any turn:
 - **verified:** a check or run that exercises the changed code passed after the last change. A change after it that cannot alter behavior (a comment, a version string) does not undo it.
