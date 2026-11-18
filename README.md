@@ -4,7 +4,7 @@ A coding agent harness modeled on how human minds plan, remember, react and anti
 
 Published as **noesis-agent**; the binaries are `noesis` and `noesisd`.
 
-> **Status: design phase.** No code yet. Start with [docs/inspiration.md](docs/inspiration.md).
+> **Status: early.** Build item 0 (the feedback loop) works; item 1 is in design. Start with [docs/inspiration.md](docs/inspiration.md).
 
 ## Why
 
@@ -48,6 +48,7 @@ Configuration lives in `~/.noesis/config.toml`; see [feedback-loop.md](docs/feed
 
 - [Inspiration](docs/inspiration.md) - the ideas, numbered, with the science behind each and the metric that decides it.
 - [System decisions](docs/decisions.md) - language, process shape, storage, phasing.
+- [Feedback loop](docs/feedback-loop.md) and [prediction loop](docs/prediction-loop.md) - designs for build items 0 and 1.
 - [Architecture diagram](.vizeng/system.json) - editable with vizeng; text view in [system.model.md](.vizeng/system.model.md).
 - [Internal design](.vizeng/internals.json) - one card per abstraction (role, contract, effects, failures); text view in [internals.model.md](.vizeng/internals.model.md).
 

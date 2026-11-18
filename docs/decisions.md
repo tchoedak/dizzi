@@ -154,4 +154,4 @@ Full design: [feedback-loop.md](feedback-loop.md).
 - **O2. Distribution.** `cargo install`, Homebrew tap, prebuilt release binaries - pick once there is something to ship.
 - **O3. Scope of "user".** Single-user, local-first is assumed. Team-shared memory/intentions is out of scope until decided.
 - **O4. Security contact and Code of Conduct.** Resolved by D12.
-- **O5. Hook-surface spike.** Confirm exactly which Phase 1 mechanisms the Claude Code and Codex hook surfaces can support (D3).
+- **O5. Hook-surface spike.** Resolved for Claude Code by [spike O5](spikes/o5-hook-surface.md): hooks can carry 2.1-2.6, not output rewriting (8.2, 8.3). Codex has the same hook events but is unverified.
