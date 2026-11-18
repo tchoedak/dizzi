@@ -13,7 +13,8 @@ use anyhow::{anyhow, Result};
 use noesis_contracts::{
     Episode, HookContext, ListEpisodes, SessionStarted, StopDecision, StopRequested, ToolEnded,
 };
-use noesis_episodes::evidence::{classify, CallKind};
+use noesis_episodes::codex;
+use noesis_episodes::evidence::{classify, CallKind, PATCH_TOOL};
 use noesis_episodes::gate::{evaluate, GateDecision, TurnEvent};
 use noesis_episodes::observe::{Observation, Outcome};
 use noesis_episodes::predict::{diff, find_prediction, parse_prediction, Lookup, Verdict};
@@ -68,7 +69,7 @@ impl EpisodeService {
         let prediction = if self.cfg.predictions && t.tool_name == "Bash" {
             t.transcript_path
                 .as_deref()
-                .and_then(|p| self.prediction_for(Path::new(p), &t.tool_use_id))
+                .and_then(|p| self.prediction_for(Path::new(p), &t.tool_use_id, t.host.as_deref()))
         } else {
             None
         };
@@ -150,7 +151,17 @@ impl EpisodeService {
     /// The `predict:` line written before this call, waiting briefly for the
     /// transcript to catch up. Read errors are logged, not fatal: a missing
     /// prediction must not break the session.
-    fn prediction_for(&self, transcript: &Path, tool_use_id: &str) -> Option<String> {
+    fn prediction_for(
+        &self,
+        transcript: &Path,
+        tool_use_id: &str,
+        host: Option<&str>,
+    ) -> Option<String> {
+        let find = if host == Some("codex") {
+            codex::find_prediction
+        } else {
+            find_prediction
+        };
         for attempt in 0..=PREDICTION_RETRIES {
             let tail = match read_tail(transcript, TRANSCRIPT_TAIL_BYTES) {
                 Ok(t) => t,
@@ -159,7 +170,7 @@ impl EpisodeService {
                     return None;
                 }
             };
-            match find_prediction(&tail, tool_use_id) {
+            match find(&tail, tool_use_id) {
                 Lookup::Found(p) => return Some(p),
                 Lookup::NoPrediction => return None,
                 Lookup::NotYetWritten if attempt < PREDICTION_RETRIES => {
@@ -204,7 +215,9 @@ impl EpisodeService {
 
 fn turn_event(e: &Episode) -> TurnEvent {
     match e.kind.as_str() {
-        "edit" if e.outcome == "ok" => TurnEvent::CodeEdit,
+        // An edit whose outcome is unknown may have landed: it still needs
+        // evidence.
+        "edit" if e.outcome == "ok" || e.outcome == "unknown" => TurnEvent::CodeEdit,
         "verify" => TurnEvent::Verification {
             ok: e.outcome == "ok",
         },
@@ -218,6 +231,7 @@ fn summarize(tool: &str, input: &Value) -> String {
     let field = |k: &str| input.get(k).and_then(Value::as_str);
     let s = match tool {
         "Bash" => field("command").map(str::to_string),
+        PATCH_TOOL => field("command").map(|p| codex::patch_paths(p).join(" ")),
         _ => field("file_path")
             .or_else(|| field("notebook_path"))
             .map(str::to_string),
@@ -277,6 +291,7 @@ mod tests {
             duration_ms: Some(3),
             cwd: None,
             transcript_path: None,
+            host: None,
         }
     }
 
@@ -437,5 +452,63 @@ mod tests {
             .unwrap()[0];
         assert_eq!(e.summary, "/r/secret.rs");
         assert_eq!(e.kind, "edit");
+    }
+
+    #[test]
+    fn codex_patches_gate_and_rollout_predictions_score() {
+        let (d, s) = service(PredictionConfig::default());
+        let rollout = transcript_with(
+            d.path(),
+            &[
+                json!({"type": "response_item", "payload": {"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "predict: passes"}]}}),
+                json!({"type": "event_msg", "payload": {"type": "item_completed",
+                    "item": {"type": "CommandExecution", "id": "exec-2", "status": "failed", "exit_code": 1}}}),
+            ],
+        );
+        let codex = |mut t: ToolEnded| {
+            t.host = Some("codex".into());
+            t.transcript_path = Some(rollout.clone());
+            t
+        };
+        let patch = json!({"command": "*** Begin Patch\n*** Update File: calc.py\n@@\n-a\n+b\n*** End Patch"});
+        s.tool_ended(codex(ended("exec-1", "apply_patch", patch, "unknown", "")))
+            .unwrap();
+        assert!(
+            stop(&s, false).is_some(),
+            "a patch of unknown outcome needs evidence"
+        );
+        let ctx = s
+            .tool_ended(codex(ended(
+                "exec-2",
+                "Bash",
+                json!({"command": "rtk python3 -m pytest -q"}),
+                "fail",
+                "1 failed",
+            )))
+            .unwrap();
+        assert!(ctx
+            .context
+            .unwrap()
+            .contains("predicted success, observed exit 1"));
+        s.tool_ended(codex(ended(
+            "exec-3",
+            "Bash",
+            json!({"command": "rtk python3 -m pytest -q"}),
+            "unknown",
+            "",
+        )))
+        .unwrap();
+        assert!(
+            stop(&s, false).is_some(),
+            "an unknown result is not evidence"
+        );
+        let eps = s
+            .list(&ListEpisodes {
+                session_id: Some("s1".into()),
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(eps.last().unwrap().summary, "calc.py");
     }
 }

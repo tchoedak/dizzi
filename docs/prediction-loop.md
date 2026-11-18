@@ -30,6 +30,14 @@ Hooks:
 | `PostToolUse`, `PostToolUseFailure` | `noesis hook post-tool` | `episode.end` |
 | `Stop` | `noesis hook stop` | `session.stop` |
 
+**Codex** (verified 2026-11-18, codex-cli 0.162.1, see [spike O5](spikes/o5-hook-surface.md#findings-codex)) uses the same commands for `SessionStart`, `PostToolUse` and `Stop`. The hook entry adapts its payload:
+- the turn key is `turn_id`
+- `apply_patch` is an edit of the paths in its patch
+- the result of a call comes from the rollout file, because Codex fires `PostToolUse` even for failing commands and sends no exit code; if the rollout has no result after a short wait, the episode is recorded as `unknown`, which is never evidence
+- predictions are read from the rollout
+
+Verified end to end with `codex exec`: a failing `pytest` was recorded as `verify fail`, and an `apply_patch` fix was gated at `Stop`, after which the model said the change was unverified.
+
 - **No `PreToolUse` hook.** The Post payload carries the ID, input, outcome and duration, so a Pre hook would only add a process launch per call. Commands are classified after stripping known wrappers such as `rtk`.
 - **Failure policy (D2):** these are not safety paths. If `noesisd` is unreachable, the hook shows one warning per session and lets everything through.
 - **Inspect:** `noesis episodes [--session ID] [--limit N]`.
@@ -104,5 +112,6 @@ evidence_gate = true       # 2.6
 
 - **Edits made through Bash** (`sed -i`, heredoc scripts) are not seen as edits. A `git status` check at `Stop` would close this.
 - **Subagent (sidechain) tool calls** are not part of the parent turn.
-- **Codex adapter:** Codex uses the same event names, but it is unverified (spike O5).
+- **Edits made through Bash count as runs.** Seen live on Codex: it fixed a file with `python3 -c '...write_text...'`, which the gate recorded as a passing run and no edit. A working-tree fingerprint (git) at verification and at `Stop` would close this and the gap above.
+- **The baseline (`noesis eval`) reads Claude Code transcripts only**, not Codex rollouts.
 - **Test counts** are summed over every `N passed` / `N failed` in the output, so runners that print both suite and test totals (jest) double count.

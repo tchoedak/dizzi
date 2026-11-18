@@ -85,7 +85,7 @@ pub fn diff(p: &Prediction, o: &Observation) -> Verdict {
     let Some(expected) = p.outcome else {
         return Verdict::Unscored;
     };
-    if o.outcome == Outcome::Interrupted {
+    if matches!(o.outcome, Outcome::Interrupted | Outcome::Unknown) {
         return Verdict::Unscored;
     }
     if expected != o.outcome {
@@ -216,6 +216,8 @@ mod tests {
         assert_eq!(diff(&parse_prediction("hmm"), &ok), Verdict::Unscored);
         let cut = Observation::new(Outcome::Interrupted, None, "");
         assert_eq!(diff(&parse_prediction("pass"), &cut), Verdict::Unscored);
+        let unknown = Observation::new(Outcome::Unknown, None, "");
+        assert_eq!(diff(&parse_prediction("pass"), &unknown), Verdict::Unscored);
     }
 
     #[test]

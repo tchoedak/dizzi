@@ -57,6 +57,8 @@ Add these hooks next to the one above:
 }}
 ```
 
+For Codex, put the `SessionStart`, `PostToolUse` and `Stop` entries in `$CODEX_HOME/hooks.json` (no `PostToolUseFailure`; Codex never fires it), then start `codex` once and trust them when it asks.
+
 Every tool call becomes an episode (`noesis episodes`). The model is asked to write `predict: ...` before consequential commands and is told when it was wrong. A turn that edited code cannot end until a check or run succeeds after the last edit, or the model says the change is unverified. Measure the rate on your own past sessions with `noesis eval false-done`. Design and baseline: [prediction-loop.md](docs/prediction-loop.md).
 
 ## Docs

@@ -11,6 +11,9 @@ pub enum Outcome {
     Ok,
     Fail,
     Interrupted,
+    /// The host reported the call but not how it ended (Codex, when the
+    /// rollout has no result for it yet). Never evidence, never scored.
+    Unknown,
 }
 
 impl Outcome {
@@ -19,13 +22,19 @@ impl Outcome {
             Outcome::Ok => "ok",
             Outcome::Fail => "fail",
             Outcome::Interrupted => "interrupted",
+            Outcome::Unknown => "unknown",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        [Outcome::Ok, Outcome::Fail, Outcome::Interrupted]
-            .into_iter()
-            .find(|o| o.as_str() == s)
+        [
+            Outcome::Ok,
+            Outcome::Fail,
+            Outcome::Interrupted,
+            Outcome::Unknown,
+        ]
+        .into_iter()
+        .find(|o| o.as_str() == s)
     }
 }
 
@@ -52,6 +61,7 @@ impl Observation {
             (Outcome::Fail, Some(c)) => format!("exit {c}"),
             (Outcome::Fail, None) => "failure".to_string(),
             (Outcome::Interrupted, _) => "interrupted".to_string(),
+            (Outcome::Unknown, _) => "unknown outcome".to_string(),
         };
         match self.counts.describe() {
             Some(c) => format!("{head} ({c})"),
