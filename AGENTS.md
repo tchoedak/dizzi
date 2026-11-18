@@ -5,7 +5,7 @@ Guidance for coding agents (including Noesis's own feedback fixers) working in t
 ## Map
 
 - `docs/inspiration.md`: the numbered ideas (`N.M`). Reference them in commits and PRs.
-- `docs/decisions.md`: system decisions D1-D13. `docs/feedback-loop.md`: the feedback loop design.
+- `docs/decisions.md`: system decisions D1-D13. `docs/feedback-loop.md`, `docs/prediction-loop.md`: designs for build items 0 and 1. `docs/spikes/`: what host hook surfaces were verified to do.
 - `.vizeng/internals.model.md`: one card per abstraction (role, contract, effects, failures). Read the card before changing a module; keep names and roles consistent with it. If a change alters roles or relationships, update `.vizeng/internals.json` (vizeng) in the same change.
 - Crates:
   - `noesis-contracts`: shared data types and the JSON-RPC framing. Data only.
