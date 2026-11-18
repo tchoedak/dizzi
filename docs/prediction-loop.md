@@ -64,6 +64,13 @@ At `Stop`, over the current turn's episodes (same `prompt_id`):
    These never count: commands that only inspect, move files or talk to git; heredoc bodies; sourcing `.env` files.
 4. Otherwise, block: either run the check that proves the change, or say explicitly that it is unverified and why.
 
+**Edits however they were made.** Edit tools are not the only way files change: `sed -i`, a `python3 -c` that rewrites a file, a codegen script. After each tool call, `noesisd` takes a fingerprint of the repo's changed source files:
+- **How:** `git status` run with `GIT_OPTIONAL_LOCKS=0`, plus the contents of the changed files. It is read-only and takes about 20 ms on the repos measured.
+- **Excluded:** prose, and untracked build or tool output (`__pycache__`, `node_modules`, `target`, `*.pyc`, ...).
+- **Read-only tools** (`Read`, `Grep`, ...) are fingerprinted only when they are the turn's first call, to set its baseline.
+
+A call after which the fingerprint differs from the previous one counts as an edit, placed after the call's own event. So a verification that itself changed files is not evidence for those changes. The first fingerprint of a turn is the baseline: the user's own changes between turns are not attributed to the agent. Outside a git repo, only the edit tools count.
+
 **Verified in a real session (2026-11-17)**, a `claude -p` run with the hooks installed through `--settings`:
 - The session-start instruction made the model write a prediction.
 - A wrong `predict: passes` was scored as a mismatch, and the prediction-error message reached the model, which explained what it had misunderstood.
@@ -106,12 +113,14 @@ predictions = true         # session-start instruction + Post-time scoring
 surprise_context = true    # 2.3 mismatch message
 investigate_after = 3      # 2.5 threshold; 0 disables
 evidence_gate = true       # 2.6
+tree_changes = true        # count working-tree changes as edits (git fingerprint)
 ```
 
 ## Known gaps
 
-- **Edits made through Bash** (`sed -i`, heredoc scripts) are not seen as edits. A `git status` check at `Stop` would close this.
 - **Subagent (sidechain) tool calls** are not part of the parent turn.
-- **Edits made through Bash count as runs.** Seen live on Codex: it fixed a file with `python3 -c '...write_text...'`, which the gate recorded as a passing run and no edit. A working-tree fingerprint (git) at verification and at `Stop` would close this and the gap above.
+- **Tree changes are per repo, not per session.** Two agents working in the same checkout see each other's edits; one may be gated for the other's change (once per turn, by the loop guard). Separate worktrees avoid this.
+- **An edit made by the first call of a turn** is part of that turn's baseline, so it is not seen unless it went through an edit tool.
+- **The baseline (`noesis eval`) cannot replay tree changes**: transcripts do not record the working tree, so it applies the tool-based rule only.
 - **The baseline (`noesis eval`) reads Claude Code transcripts only**, not Codex rollouts.
 - **Test counts** are summed over every `N passed` / `N failed` in the output, so runners that print both suite and test totals (jest) double count.

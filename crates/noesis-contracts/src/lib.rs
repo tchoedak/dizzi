@@ -216,6 +216,10 @@ pub struct Episode {
     pub verdict: Option<String>,
     pub verdict_detail: Option<String>,
     pub ended_at: i64,
+    /// Fingerprint of the repo's changed source files after this call;
+    /// `None` outside git, for read-only tools, or with the flag off.
+    #[serde(default)]
+    pub tree_fp: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

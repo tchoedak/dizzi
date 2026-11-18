@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS episodes (
     prediction     TEXT,
     verdict        TEXT,
     verdict_detail TEXT,
-    ended_at       INTEGER NOT NULL
+    ended_at       INTEGER NOT NULL,
+    tree_fp        TEXT
 );
 CREATE INDEX IF NOT EXISTS episodes_turn ON episodes(session_id, prompt_id, seq);
 CREATE TABLE IF NOT EXISTS session_state (
@@ -41,7 +42,7 @@ CREATE TABLE IF NOT EXISTS session_state (
 ";
 
 const COLUMNS: &str = "id, seq, session_id, prompt_id, tool, summary, kind, verify_class, \
-                       outcome, exit_code, duration_ms, prediction, verdict, verdict_detail, ended_at";
+                       outcome, exit_code, duration_ms, prediction, verdict, verdict_detail, ended_at, tree_fp";
 
 /// What the store needs to record one episode.
 #[derive(Debug, Clone)]
@@ -61,6 +62,7 @@ pub struct NewEpisode {
     pub prediction: Option<String>,
     pub verdict: Option<String>,
     pub verdict_detail: Option<String>,
+    pub tree_fp: Option<String>,
 }
 
 pub struct EpisodeStore {
@@ -74,6 +76,7 @@ impl EpisodeStore {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA).context("migrate episodes")?;
+        add_column_if_missing(&conn, "episodes", "tree_fp", "TEXT")?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -93,8 +96,8 @@ impl EpisodeStore {
             .execute(
                 "INSERT INTO episodes (id, session_id, prompt_id, cwd, tool, summary, kind, \
                  verify_class, outcome, exit_code, output_tail, duration_ms, prediction, verdict, \
-                 verdict_detail, ended_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
+                 verdict_detail, ended_at, tree_fp) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) \
                  ON CONFLICT(id) DO NOTHING",
                 params![
                     e.id,
@@ -112,7 +115,8 @@ impl EpisodeStore {
                     e.prediction,
                     e.verdict,
                     e.verdict_detail,
-                    now_secs()
+                    now_secs(),
+                    e.tree_fp
                 ],
             )
             .with_context(|| format!("insert episode {}", e.id))?;
@@ -190,7 +194,21 @@ fn row_to_episode(r: &Row) -> rusqlite::Result<Episode> {
         verdict: r.get(12)?,
         verdict_detail: r.get(13)?,
         ended_at: r.get(14)?,
+        tree_fp: r.get(15)?,
     })
+}
+
+/// Adds a column to a table created by an older noesisd.
+fn add_column_if_missing(conn: &Connection, table: &str, column: &str, ty: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !names.iter().any(|n| n == column) {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"))
+            .with_context(|| format!("add {table}.{column}"))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -214,7 +232,27 @@ mod tests {
             prediction: None,
             verdict: None,
             verdict_detail: None,
+            tree_fp: None,
         }
+    }
+
+    #[test]
+    fn databases_from_before_tree_fp_are_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let old = SCHEMA.replace(",\n    tree_fp        TEXT", "");
+        assert_ne!(old, SCHEMA);
+        Connection::open(&db).unwrap().execute_batch(&old).unwrap();
+        let s = EpisodeStore::open(&db).unwrap();
+        let mut e = ep("t1", "p1", "edit");
+        e.tree_fp = Some("f1".into());
+        s.insert(&e).unwrap();
+        assert_eq!(
+            s.turn("s1", Some("p1")).unwrap()[0].tree_fp.as_deref(),
+            Some("f1")
+        );
+        drop(s);
+        EpisodeStore::open(&db).expect("reopening is idempotent");
     }
 
     fn open() -> (tempfile::TempDir, EpisodeStore) {
