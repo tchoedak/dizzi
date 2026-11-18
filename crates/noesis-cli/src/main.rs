@@ -58,11 +58,19 @@ enum EvalWhat {
     /// Baseline for the evidence gate: how often turns end after code edits
     /// with no passing check and no admission that the change is unverified.
     FalseDone {
-        /// Transcript root (default: Claude Code's projects directory).
-        dir: Option<PathBuf>,
-        /// Print N false-done turns (location and excerpt) for hand-labeling.
+        /// Transcript roots (default: Claude Code's projects directory).
+        dirs: Vec<PathBuf>,
+        /// Print N turns with edits (location, class, excerpt) for
+        /// hand-labeling, stratified across the rule's classes and projects.
         #[arg(long, default_value_t = 0)]
         sample: usize,
+        /// Also write the sample as a label sheet (JSON lines) to this path.
+        /// It holds local paths: keep it outside any repo.
+        #[arg(long, requires = "sample")]
+        sheet: Option<PathBuf>,
+        /// Score a filled label sheet against the rule.
+        #[arg(long, conflicts_with = "sheet")]
+        labels: Option<PathBuf>,
         /// Projects to list, by number of turns with edits.
         #[arg(long, default_value_t = 15)]
         top: usize,
@@ -136,8 +144,15 @@ fn main() -> ExitCode {
         Cmd::Status => run_status(),
         Cmd::Episodes { session, limit } => run_episodes(session, limit),
         Cmd::Eval {
-            what: EvalWhat::FalseDone { dir, sample, top },
-        } => run_eval_false_done(dir, sample, top),
+            what:
+                EvalWhat::FalseDone {
+                    dirs,
+                    sample,
+                    sheet,
+                    labels,
+                    top,
+                },
+        } => run_eval_false_done(dirs, sample, sheet, labels, top),
     };
     match res {
         Ok(code) => code,
@@ -205,13 +220,30 @@ fn run_episodes(session: Option<String>, limit: u32) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_eval_false_done(dir: Option<PathBuf>, sample: usize, top: usize) -> Result<ExitCode> {
-    let root = match dir {
-        Some(d) => d,
-        None => transcript::claude_config_dir()?.join("projects"),
-    };
-    let report = eval::false_done(&root, sample)?;
+fn run_eval_false_done(
+    mut dirs: Vec<PathBuf>,
+    sample: usize,
+    sheet: Option<PathBuf>,
+    labels: Option<PathBuf>,
+    top: usize,
+) -> Result<ExitCode> {
+    if dirs.is_empty() {
+        dirs.push(transcript::claude_config_dir()?.join("projects"));
+    }
+    let report = eval::false_done(&dirs)?;
     eval::print(&report, top);
+    let picked = eval::sample(&report.edit_turns, sample);
+    eval::print_sample(&picked);
+    if let Some(path) = sheet {
+        eval::write_sheet(&path, &picked)?;
+        println!("\nwrote {} turns to {}", picked.len(), path.display());
+    }
+    if let Some(path) = labels {
+        let text =
+            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        println!();
+        eval::print_score(&eval::score(&report, &text)?);
+    }
     Ok(ExitCode::SUCCESS)
 }
 

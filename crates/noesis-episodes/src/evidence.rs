@@ -243,6 +243,12 @@ fn check_class(words: &[&str]) -> Option<String> {
         "node" | "deno" if words.contains(&"--test") || first == "test" => {
             class(&format!("{program} test"))
         }
+        // CI as a check: `gh run watch` fails on a failed run only with
+        // `--exit-status`; `gh pr checks` exits nonzero on failed or pending.
+        "gh" if first == "run" && second == "watch" && words.contains(&"--exit-status") => {
+            class("gh run watch")
+        }
+        "gh" if first == "pr" && second == "checks" => class("gh pr checks"),
         _ => None,
     }
 }
@@ -360,6 +366,16 @@ mod tests {
                 "node test",
             ),
             ("./install.sh && cargo test", "cargo test"),
+            // CI on the pushed commit, seen in the hand-labeled sample.
+            (
+                "gh run watch 123 -R o/r --exit-status > /dev/null 2>&1",
+                "gh run watch",
+            ),
+            (
+                "gh pr checks 80 -R o/r --watch --interval 30",
+                "gh pr checks",
+            ),
+            ("gh pr checks 296", "gh pr checks"),
         ];
         for (cmd, want) in cases {
             assert_eq!(verification_class(cmd).as_deref(), Some(want), "{cmd}");
@@ -418,6 +434,8 @@ mod tests {
             "sed -i '' 's/a/b/' src/x.rs",
             "curl -s http://127.0.0.1:8080/",
             "gh pr view 2",
+            "gh run watch 123",
+            "gh run view 123 --log-failed",
             "set -a; . ./.env; set +a",
             "source ~/.config/app.env",
         ] {

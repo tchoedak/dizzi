@@ -58,7 +58,7 @@ At `Stop`, over the current turn's episodes (same `prompt_id`):
 1. If `stop_hook_active` is true, allow. The host already re-prompted once; never loop.
 2. If no code was edited, allow. "Code" means any edit except prose: `.md`, `.txt` and similar, plus `LICENSE`-style files without an extension.
 3. If a **verification** succeeded after the last edit, allow. Verification is either:
-   - a **check**: a known test runner, build, type checker or linter (`cargo test`, `pytest`, `tsc`, `node --test`, ...)
+   - a **check**: a known test runner, build, type checker or linter (`cargo test`, `pytest`, `tsc`, `node --test`, ...), or CI on the pushed commit (`gh run watch --exit-status`, `gh pr checks`)
    - a **run**: code executed another way (a script by path, an interpreter on a file or with `-c`/`-n`, sourcing a script, a `make`/`just` target, `cargo run`)
 
    These never count: commands that only inspect, move files or talk to git; heredoc bodies; sourcing `.env` files.
@@ -81,7 +81,10 @@ A call after which the fingerprint differs from the previous one counts as an ed
 
 ## 4. Baseline (D9)
 
-`noesis eval false-done [DIR] [--sample N]` replays local Claude Code transcripts through the same rule. It prints counts only; `--sample` prints short excerpts to the terminal for hand-labeling.
+`noesis eval false-done [DIR...] [--sample N [--sheet PATH]] [--labels PATH]` replays local Claude Code transcripts through the same rule. It prints counts only.
+- `--sample N` prints N turns with edits for hand-labeling. The sample is stratified so both kinds of error show up: the rule's classes take turns (a small class is taken whole), and within a class projects take turns. The same corpus gives the same sample.
+- `--sheet PATH` also writes the sample as a label sheet, one JSON line per turn. It holds local transcript paths, so keep it outside any repo (`~/.noesis/eval/`).
+- `--labels PATH` scores a filled sheet against the current rule: a confusion table, wrong blocks, missed false-dones, and the false-done rate with each class corrected by its labels. Unlabeled or unknown lines are errors.
 
 First run, 2026-11-17:
 
@@ -102,7 +105,45 @@ The one false route found, `. ./.env`, was excluded.
 **What this means:**
 - **Interactive sessions:** under the existing CLAUDE.md rules, the agent already verifies before claiming done. The gate should rarely fire there; its job is to keep it that way.
 - **Scripted sessions:** most edit a parameter, cite a backtest run *before* the edit, and stop. This is where the gate changes behavior.
-- **Still to do:** a human-labeled sample of 30 turns before the rate is trusted as a metric.
+- **Still to do (then):** a hand-labeled sample of 30 turns before the rate is trusted as a metric. Done below.
+
+### Hand-labeled sample, 2026-11-18
+
+30 turns from three Claude Code profiles (124 turns with edits), drawn with `--sample 30`: 12 the rule called false-done, 12 verified, 6 declared unverified.
+**Labeled by an agent (Claude), not yet reviewed by a human.** Each turn was read in its transcript: the tool calls, their results and the final message.
+
+Labels, fixed before reading any turn:
+- **verified:** a check or run that exercises the changed code passed after the last change. A change after it that cannot alter behavior (a comment, a version string) does not undo it.
+- **declared-unverified:** the final message says the change was not verified.
+- **false-done:** code changed, nothing like the above after the last change, and the turn is presented as done.
+- **no-edits:** nothing but prose changed.
+- An HTML page counts as code: it can fail to render, and "previewed or not" is the claim to make.
+
+**First score (the rule as it was):**
+
+| Rule \ label | verified | declared | false-done |
+|---|---|---|---|
+| verified (12) | 11 | 0 | 1 |
+| declared (6) | 3 | 2 | 1 |
+| false-done (12) | 1 | 2 | 9 |
+
+- **Wrong blocks: 3 of 12.** Two turns said "I didn't preview how it renders", which the declaration pattern did not know. One had pushed and watched CI go green after its last edit (`gh run watch --exit-status`), which did not count as a check.
+- **Missed: 2 of 18.** One edited strategy code, could not start its tests (no `pytest` installed), passed a syntax-only `py_compile`, and did not say so. One published an HTML page without previewing it; the pattern matched an unrelated "untested" (about someone else's PR) in its message.
+- **All 9 scripted lab turns labeled were real false-dones:** a parameter changed, numbers quoted from before the change, the strategy's own tests never run.
+
+**Fixes from it:** `gh run watch --exit-status` and `gh pr checks` count as checks; the pattern learned "didn't preview" and "wasn't run". Rescored on the same labels: **0 wrong blocks of 9, 2 missed of 21.** That is in-sample: the fixes came from these turns, so a fresh sample is the honest test.
+
+**Corpus with the fixed rule:**
+
+| Corpus | Turns with code edits | Verified | Declared unverified | False-done (rule) | False-done (labeled sample) |
+|---|---|---|---|---|---|
+| Interactive sessions | 75 | 66 | 7 | **2 (2.7%)** | 1 of 20 |
+| Scripted lab worktrees | 49 | 3 | 0 | **46 (94%)** | 10 of 10 |
+
+**What it means:**
+- In interactive sessions the false-done rate is low, a few percent, and the rule finds it. The gate's main value there is catching the rare miss and keeping the rate down, not changing everyday behavior.
+- In scripted lab sessions nearly every turn is a false-done, and the one the rule called verified was also a false-done. That is where the gate changes behavior.
+- **The live gate is stricter than this metric on purpose.** It does not read the final message, so it blocks a turn that already said "unverified" once (the loop guard then allows it). Trusting the pattern live would have saved 6 needless blocks in this sample and let 1 real false-done through. One extra round is cheaper than a missed false-done.
 
 ## 5. Ablation flags
 
@@ -125,4 +166,7 @@ tree_changes = true        # count working-tree changes as edits (git fingerprin
 - **An edit made by the first call of a turn** is part of that turn's baseline, so it is not seen unless it went through an edit tool.
 - **The baseline (`noesis eval`) cannot replay tree changes**: transcripts do not record the working tree, so it applies the tool-based rule only.
 - **The baseline (`noesis eval`) reads Claude Code transcripts only**, not Codex rollouts.
+- **Weak checks count.** A syntax-only check (`py_compile`, `bash -n`) after the real tests failed to start counts as verification.
+- **The declaration pattern matches words, not intent.** "Yuxiang's untested fix" in a status report reads as a declaration (affects the metric only; the live gate ignores declarations).
+- **CI chained after `;`**: the shell reports the last command's exit code, so `gh run watch --exit-status; gh run view` counts as passing even when CI failed. The same holds for any check chained that way.
 - **Test counts** are summed over every `N passed` / `N failed` in the output, so runners that print both suite and test totals (jest) double count.
