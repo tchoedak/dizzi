@@ -1,0 +1,157 @@
+# System-Level Decisions
+
+Open and proposed decisions for Noesis's system shape.
+Each entry has a status: **Proposed** (recommendation, awaiting sign-off), **Accepted**, or **Open** (no recommendation yet).
+Once accepted, each decision moves into its own ADR under `docs/adr/`.
+
+Idea references like `(2.6)` point to [inspiration.md](inspiration.md).
+
+---
+
+## D1. Implementation language - Accepted: Rust
+
+**Recommendation:** Rust for the daemon, CLI and hook adapter.
+
+**Why:**
+- **Hook latency.** In Phase 1 (D3) a Noesis binary runs on every tool call. A static binary that starts in milliseconds fits there; a runtime with a slow cold start adds cost to every action.
+- **Correctness for a long-running safety component.** The daemon gates destructive actions (6.1) and owns memory. Exhaustive enums for event and state machines, no null, and explicit error types make silent failures harder to write.
+- **Sandboxing.** Phase 2 needs OS sandbox primitives (Seatbelt on macOS, Landlock/seccomp on Linux). Rust has a good story here, and Codex is precedent.
+- **Tooling fits.** SQLite (`rusqlite`), TUI (`ratatui`), async I/O (`tokio`) are mature.
+
+**Costs:** slower compiles; thinner LLM SDK coverage. We write our own thin provider layer, which multi-model routing (11.x) needs anyway.
+
+**Alternatives considered:**
+- **Go** - close second. Fast startup, simple concurrency, excellent TUI (Bubble Tea). Loses on type-level guarantees (nil, non-exhaustive switches) for the safety-critical core.
+- **TypeScript** - largest agent ecosystem and closest to Claude Code. Runtime startup on every hook and weaker guarantees for the daemon.
+- **Python** - allowed only for offline eval analysis (`eval/analysis/`), never in the runtime path.
+
+---
+
+## D2. Process shape - Accepted: local daemon + thin clients
+
+Visual: [`.vizeng/system.json`](../.vizeng/system.json) (model view: [`.vizeng/system.model.md`](../.vizeng/system.model.md)).
+
+```
+ ┌──────────────┐  ┌───────────────┐  ┌──────────────────────┐
+ │ noesis (CLI) │  │ noesis tui    │  │ noesis hook <event>  │  clients
+ └──────┬───────┘  └──────┬────────┘  └──────────┬───────────┘
+        └─────────────────┼──────────────────────┘
+                JSON-RPC 2.0 over Unix socket (+ NDJSON event stream)
+                          │
+                 ┌────────┴─────────┐
+                 │     noesisd      │  per-user daemon
+                 │ salience, threat,│
+                 │ predictions,     │
+                 │ intentions, sleep│
+                 │ scheduler, memory│
+                 └────────┬─────────┘
+                          │
+            SQLite (WAL) + append-only episode logs
+```
+
+**Why a daemon:** several mechanisms run when no session is active: sleep (3.2), intention triggers on file/git/CI events (5.1, 5.2), default-mode background work (8.4). They need a persistent process with watchers and a scheduler.
+
+**Why thin clients:** the CLI must be first-class for agents as well as humans (compact output, stable exit codes, composable with pipes). The TUI and hook adapter are just other clients of the same API.
+
+**Transport:** Unix domain socket; access control by file permissions. No network listener.
+
+**Failure policy (important):** if a client cannot reach the daemon:
+- **Safety paths fail closed.** The fast threat path (6.1) is also compiled into the hook adapter so it works with no daemon. Unreachable daemon + risky action = deny, with a loud message.
+- **Everything else fails open, loudly.** Predictions, memory, intentions degrade with a visible warning, never silently.
+
+---
+
+## D3. Phasing: host inside existing harnesses first - Accepted
+
+**Phase 1 - parasitic.** Run inside Claude Code through its hooks (pre/post tool use, user prompt, stop, session start/end, pre-compact) plus an MCP server exposing memory and intention tools. Codex adapters where its extension points allow.
+Covers: 2.x (predictions, evidence-gated done via the stop hook), 3.x/4.x (memory, sleep), 5.x (intentions), 6.x (threat), 7.x (habits as scripts).
+
+**Phase 2 - own agent loop.** Build when Phase 1 metrics justify it and the host becomes the limit. Expected limits, to be confirmed in a spike:
+- Rendering the workspace header (1.1) instead of an accumulating transcript.
+- Gating and rewriting tool output before it reaches the model (8.2, 8.3).
+- Forced naps that replace compaction (13.3).
+- Running an asymmetric model pair in one loop (11.1).
+
+**Why:** we get ablation data on real work within weeks, and Phase 2 is designed against measured needs rather than guesses.
+
+---
+
+## D4. Storage - Proposed: SQLite + append-only episode logs
+
+- **Episode logs (3.1):** append-only JSONL, one file per session, compressed on rotation. Source of truth for replay and eval (D9).
+- **SQLite (WAL):** memories, location index, verifiers, intentions, open loops, caution markers, habit registry, model scoreboard.
+- **Location index (4.1):** memories keyed by `(repo_id, path glob | symbol | command pattern)`. `repo_id` derived from the normalized remote URL, falling back to the root path.
+- **Cue retrieval (4.2):** SQLite FTS5 first. Embeddings deferred until memory-precision metrics show FTS is the bottleneck.
+- **Location on disk:** `~/.noesis/` by default, so repo knowledge is never accidentally committed. An opt-in, committed `.noesis/` for team-shared intentions is a later decision.
+
+---
+
+## D5. Model providers - Proposed: provider-agnostic from day one
+
+- Our own thin provider trait: messages, tools, streaming, token accounting, cost.
+- First providers: Anthropic and OpenAI (needed for the asymmetric pair, 11.1).
+- Routing is config plus the scoreboard (11.2), never hardcoded model names in logic.
+
+---
+
+## D6. Sandbox and isolation - Proposed
+
+- **Phase 1:** inherit the host harness's sandbox; Noesis adds the threat layer on top (6.x).
+- **Phase 2:** own OS-level sandbox (Seatbelt / Landlock + seccomp) and one git worktree per deliberative thread (9.2).
+
+---
+
+## D7. Configuration - Proposed: one TOML file
+
+- `~/.noesis/config.toml` plus an optional per-repo override.
+- Every mechanism in inspiration.md has an ablation flag (`[mechanisms] predictions = true`, ...), required for D9.
+- Caution ratchet (6.6): settings that lower protections for capital or production can only be changed by a human through the CLI with confirmation, never via tools the agent can call.
+
+---
+
+## D8. Telemetry and privacy - Proposed: local only
+
+- No network telemetry. Metrics are computed and stored locally.
+- Episode logs may contain secrets from tool output; they are stored with `0600` permissions and run through redaction before any export.
+
+---
+
+## D9. Evaluation harness - Proposed
+
+- **Replay corpus:** past real sessions with known outcomes, converted to Noesis episodes.
+- **Ablation runner:** same task set, one mechanism toggled at a time, results compared on the metric listed for that idea in inspiration.md.
+- Lives in-repo under `eval/`; Python allowed for analysis only (D1).
+
+---
+
+## D10. License - Accepted: Apache-2.0
+
+Permissive with an explicit patent grant, the norm for infrastructure tooling.
+
+---
+
+## D11. Naming - Accepted
+
+- Project and binaries: **noesis** (`noesis`, `noesisd`).
+- Public repositories and package registries: **noesis-agent** (GitHub repo, crates, Homebrew formula).
+
+## D12. Maintainer contact - Accepted
+
+Maintainer contact for security reports and Code of Conduct enforcement: tchoedak@gmail.com. See [SECURITY.md](../SECURITY.md) and [CODE_OF_CONDUCT.md](../CODE_OF_CONDUCT.md).
+
+## D13. Feedback loop - Accepted
+
+Remote: private GitHub repo `noesis-agent`, made public at first release.
+Sequencing: built first, as build item 0. It initially runs over Claude Code transcripts, so every later feature is developed under the loop.
+
+The human annotates episodes (in-session `fb:` prefix, the `noesis trace` web timeline, the CLI). Each note goes to a headless fixer agent (`codex exec` by default) in its own worktree on branch `feedback/<id>-<slug>`. The agent pushes the branch and replies on the note.
+The fixer runs under the installed release, never its own build. Session content stays local, and a leak gate checks every push.
+Full design: [feedback-loop.md](feedback-loop.md).
+
+## Open items
+
+- **O1. Name availability.** Resolved by D11.
+- **O2. Distribution.** `cargo install`, Homebrew tap, prebuilt release binaries - pick once there is something to ship.
+- **O3. Scope of "user".** Single-user, local-first is assumed. Team-shared memory/intentions is out of scope until decided.
+- **O4. Security contact and Code of Conduct.** Resolved by D12.
+- **O5. Hook-surface spike.** Confirm exactly which Phase 1 mechanisms the Claude Code and Codex hook surfaces can support (D3).

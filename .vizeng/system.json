@@ -1,0 +1,576 @@
+{
+  "vizeng": 1,
+  "kind": "system",
+  "title": "Noesis system architecture",
+  "summary": "Per-user daemon (noesisd) with thin clients over JSON-RPC on a Unix socket. Phase 1 runs inside Claude Code via hooks + an MCP server; Phase 2 adds Noesis's own agent loop. Status convention: solid = Phase 1 scope, dashed (proposed) = Phase 2. Nothing is implemented yet. Numbers like (2.6) reference docs/inspiration.md.",
+  "technique": {
+    "name": "The log as the backbone (Jay Kreps) + Everything fails (Werner Vogels)",
+    "why": "Noesis's learning is offline replay: the append-only episode log is the system of record, and memory, caution markers, habits and the model scoreboard are all derived state rebuilt by the sleep job and by the eval harness (3.x, D9). Making the log primary keeps derived state disposable and ablations replayable. Vogels's lens covers the one hard failure rule from D2: when the daemon is unreachable, safety paths fail closed (threat veto is embedded in the hook adapter) and every other path fails open loudly. Research was offline, from the method catalog and known Claude Code / Codex designs."
+  },
+  "nodes": [
+    {
+      "id": "claude-code",
+      "shape": "box",
+      "label": "Claude Code (host)",
+      "color": "gray",
+      "group": "external",
+      "card": {
+        "purpose": "Phase 1 host agent loop; Noesis rides on its hooks and MCP.",
+        "tech": "Claude Code hooks + MCP",
+        "notes": "Codex adapters where its extension points allow. Exact hook coverage is open item O5."
+      },
+      "w": 170,
+      "h": 70,
+      "x": 0,
+      "y": 171
+    },
+    {
+      "id": "llm-providers",
+      "shape": "box",
+      "label": "LLM providers",
+      "color": "gray",
+      "group": "external",
+      "card": {
+        "purpose": "Models used by sleep, premortem, salience and (Phase 2) the agent loop.",
+        "tech": "Anthropic + OpenAI behind our own provider trait (D5)"
+      },
+      "w": 170,
+      "h": 70,
+      "x": 1574,
+      "y": 633
+    },
+    {
+      "id": "repo-git-ci",
+      "shape": "box",
+      "label": "Repo / git / CI",
+      "color": "gray",
+      "group": "external",
+      "card": {
+        "purpose": "The world the agent acts on and senses: working tree, git state, CI results.",
+        "notes": "Extended mind (12.2); source of proprioception (12.3)."
+      },
+      "w": 170,
+      "h": 70,
+      "x": 315,
+      "y": 0
+    },
+    {
+      "id": "hook-adapter",
+      "shape": "box",
+      "label": "noesis hook <event>",
+      "color": "blue",
+      "group": "clients",
+      "card": {
+        "purpose": "Per-tool-call entry from the host; forwards events, applies verdicts.",
+        "tech": "Rust static binary, ms startup",
+        "notes": "Embeds the fast threat path (6.1) so risky actions are denied when noesisd is unreachable (fail closed). Other features degrade with a visible warning."
+      },
+      "w": 170,
+      "h": 70,
+      "x": 315,
+      "y": 114
+    },
+    {
+      "id": "mcp-server",
+      "shape": "box",
+      "label": "noesis mcp",
+      "color": "blue",
+      "group": "clients",
+      "card": {
+        "purpose": "Exposes memory, intentions and predictions as tools to the host model.",
+        "tech": "stdio MCP server, thin client of noesisd"
+      },
+      "w": 170,
+      "h": 70,
+      "x": 315,
+      "y": 228
+    },
+    {
+      "id": "cli",
+      "shape": "box",
+      "label": "noesis CLI",
+      "color": "blue",
+      "group": "clients",
+      "card": {
+        "purpose": "Human- and agent-facing control: inspect memory, review sleep diffs, set caution.",
+        "tech": "Rust; compact output, stable exit codes",
+        "notes": "Only path that can lower capital/production protections, with human confirmation (6.6)."
+      },
+      "w": 170,
+      "h": 70,
+      "x": 315,
+      "y": 502
+    },
+    {
+      "id": "tui",
+      "shape": "box",
+      "label": "noesis tui",
+      "color": "blue",
+      "status": "proposed",
+      "group": "clients",
+      "card": {
+        "purpose": "Interactive front end for the Phase 2 agent loop.",
+        "tech": "ratatui"
+      },
+      "w": 170,
+      "h": 70,
+      "x": 315,
+      "y": 616
+    },
+    {
+      "id": "rpc-api",
+      "shape": "box",
+      "label": "JSON-RPC API",
+      "color": "purple",
+      "group": "daemon-core",
+      "card": {
+        "purpose": "Single entry into noesisd for all clients.",
+        "tech": "JSON-RPC 2.0 over Unix socket + NDJSON event stream; 0600 socket, no network listener"
+      },
+      "w": 170,
+      "h": 70,
+      "x": 611,
+      "y": 321
+    },
+    {
+      "id": "salience-router",
+      "shape": "box",
+      "label": "Salience router",
+      "color": "purple",
+      "group": "daemon-core",
+      "card": {
+        "purpose": "Classifies every event: continue, interrupt, escalate effort, ping human; fans out to subsystems.",
+        "notes": "8.1, 8.2, 8.3 (gating, habituation). Rules first, small model second."
+      },
+      "w": 170,
+      "h": 70,
+      "x": 914,
+      "y": 250
+    },
+    {
+      "id": "budget-monitor",
+      "shape": "box",
+      "label": "Budget + fatigue",
+      "color": "purple",
+      "group": "daemon-core",
+      "card": {
+        "purpose": "Tracks tokens, time, money and attention per goal; detects fatigue and forces naps.",
+        "notes": "13.1-13.3."
+      },
+      "w": 170,
+      "h": 70,
+      "x": 1574,
+      "y": 203
+    },
+    {
+      "id": "prediction-monitor",
+      "shape": "box",
+      "label": "Prediction monitor",
+      "color": "amber",
+      "group": "reflexes",
+      "card": {
+        "purpose": "Diffs predictions vs observations; raises effort, tags episodes, blocks done without evidence.",
+        "notes": "2.1-2.7. Build item 1."
+      },
+      "w": 170,
+      "h": 70,
+      "x": 1244,
+      "y": 250
+    },
+    {
+      "id": "threat-appraisal",
+      "shape": "box",
+      "label": "Threat appraisal",
+      "color": "red",
+      "group": "reflexes",
+      "card": {
+        "purpose": "Fast deterministic veto on every action; premortem for risky plans; learned caution per location.",
+        "notes": "6.1-6.6. Fast path is shared code with hook-adapter."
+      },
+      "w": 170,
+      "h": 70,
+      "x": 1244,
+      "y": 364
+    },
+    {
+      "id": "habit-runner",
+      "shape": "box",
+      "label": "Habit runner",
+      "color": "amber",
+      "group": "reflexes",
+      "card": {
+        "purpose": "Runs compiled zero-token scripts; devalues habits whose postconditions fail.",
+        "notes": "7.1-7.4."
+      },
+      "w": 170,
+      "h": 70,
+      "x": 1574,
+      "y": 457
+    },
+    {
+      "id": "memory-retriever",
+      "shape": "box",
+      "label": "Place-indexed memory",
+      "color": "green",
+      "group": "memory",
+      "card": {
+        "purpose": "Surfaces memories when the agent touches their location; re-verifies on recall.",
+        "notes": "4.1-4.2, 3.6. FTS5 cue match first."
+      },
+      "w": 170,
+      "h": 70,
+      "x": 1244,
+      "y": 136
+    },
+    {
+      "id": "intention-engine",
+      "shape": "box",
+      "label": "Intentions + open loops",
+      "color": "green",
+      "group": "memory",
+      "card": {
+        "purpose": "Fires when-then intentions on cue events; tracks open loops that block done.",
+        "notes": "5.1-5.4."
+      },
+      "w": 170,
+      "h": 70,
+      "x": 1244,
+      "y": 22
+    },
+    {
+      "id": "sleep-job",
+      "shape": "box",
+      "label": "Sleep job",
+      "color": "green",
+      "group": "memory",
+      "card": {
+        "purpose": "Offline replay of episodes into derived state: consolidate, decay, recombine, run verifiers.",
+        "notes": "3.2-3.5, 4.4. Emits a reviewable memory diff."
+      },
+      "w": 170,
+      "h": 70,
+      "x": 914,
+      "y": 498
+    },
+    {
+      "id": "event-watchers",
+      "shape": "box",
+      "label": "Event watchers",
+      "color": "purple",
+      "group": "background",
+      "card": {
+        "purpose": "Turns file, git and CI changes into events while no session runs.",
+        "notes": "Cue source for 5.2."
+      },
+      "w": 170,
+      "h": 70,
+      "x": 611,
+      "y": 127
+    },
+    {
+      "id": "default-mode",
+      "shape": "box",
+      "label": "Default-mode worker",
+      "color": "purple",
+      "status": "proposed",
+      "group": "background",
+      "card": {
+        "purpose": "Idle-time pre-reading and analysis; outputs suggestions, never actions.",
+        "notes": "8.4."
+      },
+      "w": 170,
+      "h": 70,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "episode-log",
+      "shape": "circle",
+      "label": "Episode log",
+      "color": "default",
+      "group": "storage",
+      "card": {
+        "purpose": "System of record: append-only per-session episodes.",
+        "tech": "JSONL, compressed on rotation, 0600",
+        "paths": [
+          "~/.noesis/episodes/"
+        ]
+      },
+      "w": 96,
+      "h": 96,
+      "x": 1281,
+      "y": 488
+    },
+    {
+      "id": "state-db",
+      "shape": "circle",
+      "label": "State DB",
+      "color": "default",
+      "group": "storage",
+      "card": {
+        "purpose": "Derived state: memories, location index, intentions, caution markers, habits, scoreboard.",
+        "tech": "SQLite WAL + FTS5",
+        "paths": [
+          "~/.noesis/state.db"
+        ]
+      },
+      "w": 96,
+      "h": 96,
+      "x": 1611,
+      "y": 317
+    },
+    {
+      "id": "agent-loop",
+      "shape": "box",
+      "label": "Noesis agent loop",
+      "color": "blue",
+      "status": "proposed",
+      "group": "phase2",
+      "card": {
+        "purpose": "Own loop: renders capped workspace each turn, runs frame + fine model pair.",
+        "notes": "1.x, 11.x, 13.3. Built when Phase 1 metrics justify it (D3)."
+      },
+      "w": 170,
+      "h": 70,
+      "x": 0,
+      "y": 326
+    },
+    {
+      "id": "sandbox",
+      "shape": "box",
+      "label": "Sandbox + worktrees",
+      "color": "blue",
+      "status": "proposed",
+      "group": "phase2",
+      "card": {
+        "purpose": "OS sandbox and one worktree per deliberative thread.",
+        "tech": "Seatbelt / Landlock + seccomp",
+        "notes": "D6, 9.2."
+      },
+      "w": 170,
+      "h": 70,
+      "x": 315,
+      "y": 388
+    }
+  ],
+  "edges": [
+    {
+      "id": "e-cc-hook",
+      "from": "claude-code",
+      "to": "hook-adapter",
+      "label": "hook events",
+      "weight": "thick",
+      "arrow": "end"
+    },
+    {
+      "id": "e-cc-mcp",
+      "from": "claude-code",
+      "to": "mcp-server",
+      "label": "MCP tool calls",
+      "arrow": "end"
+    },
+    {
+      "id": "e-hook-rpc",
+      "from": "hook-adapter",
+      "to": "rpc-api",
+      "label": "JSON-RPC",
+      "weight": "thick",
+      "arrow": "end"
+    },
+    {
+      "id": "e-mcp-rpc",
+      "from": "mcp-server",
+      "to": "rpc-api",
+      "label": "JSON-RPC",
+      "arrow": "end"
+    },
+    {
+      "id": "e-cli-rpc",
+      "from": "cli",
+      "to": "rpc-api",
+      "label": "JSON-RPC",
+      "arrow": "end"
+    },
+    {
+      "id": "e-tui-rpc",
+      "from": "tui",
+      "to": "rpc-api",
+      "label": "JSON-RPC",
+      "style": "dotted",
+      "arrow": "end"
+    },
+    {
+      "id": "e-loop-rpc",
+      "from": "agent-loop",
+      "to": "rpc-api",
+      "label": "JSON-RPC",
+      "style": "dotted",
+      "arrow": "end"
+    },
+    {
+      "id": "e-loop-llm",
+      "from": "agent-loop",
+      "to": "llm-providers",
+      "label": "frame + fine",
+      "style": "dotted",
+      "arrow": "end"
+    },
+    {
+      "id": "e-loop-sbx",
+      "from": "agent-loop",
+      "to": "sandbox",
+      "label": "tool calls",
+      "style": "dotted",
+      "arrow": "end"
+    },
+    {
+      "id": "e-rpc-sal",
+      "from": "rpc-api",
+      "to": "salience-router",
+      "label": "events",
+      "weight": "thick",
+      "arrow": "end"
+    },
+    {
+      "id": "e-rpc-habit",
+      "from": "rpc-api",
+      "to": "habit-runner",
+      "label": "run habit",
+      "arrow": "end"
+    },
+    {
+      "id": "e-sal-log",
+      "from": "salience-router",
+      "to": "episode-log",
+      "label": "append",
+      "weight": "thick",
+      "arrow": "end"
+    },
+    {
+      "id": "e-sal-pred",
+      "from": "salience-router",
+      "to": "prediction-monitor",
+      "label": "pre/post tool",
+      "arrow": "end"
+    },
+    {
+      "id": "e-sal-threat",
+      "from": "salience-router",
+      "to": "threat-appraisal",
+      "label": "proposed action",
+      "arrow": "end"
+    },
+    {
+      "id": "e-sal-mem",
+      "from": "salience-router",
+      "to": "memory-retriever",
+      "label": "location touched",
+      "arrow": "end"
+    },
+    {
+      "id": "e-sal-int",
+      "from": "salience-router",
+      "to": "intention-engine",
+      "label": "cue events",
+      "arrow": "end"
+    },
+    {
+      "id": "e-pred-budget",
+      "from": "prediction-monitor",
+      "to": "budget-monitor",
+      "label": "surprise rate",
+      "style": "dotted",
+      "arrow": "end"
+    },
+    {
+      "id": "e-pred-habit",
+      "from": "prediction-monitor",
+      "to": "habit-runner",
+      "label": "devalue",
+      "style": "dotted",
+      "arrow": "end"
+    },
+    {
+      "id": "e-watch-sal",
+      "from": "event-watchers",
+      "to": "salience-router",
+      "label": "fs / git / CI",
+      "arrow": "end"
+    },
+    {
+      "id": "e-repo-watch",
+      "from": "repo-git-ci",
+      "to": "event-watchers",
+      "label": "changes",
+      "style": "dotted",
+      "arrow": "end"
+    },
+    {
+      "id": "e-habit-repo",
+      "from": "habit-runner",
+      "to": "repo-git-ci",
+      "label": "scripts",
+      "arrow": "end"
+    },
+    {
+      "id": "e-threat-db",
+      "from": "threat-appraisal",
+      "to": "state-db",
+      "label": "caution markers",
+      "arrow": "both"
+    },
+    {
+      "id": "e-threat-llm",
+      "from": "threat-appraisal",
+      "to": "llm-providers",
+      "label": "premortem",
+      "style": "dotted",
+      "arrow": "end"
+    },
+    {
+      "id": "e-mem-db",
+      "from": "memory-retriever",
+      "to": "state-db",
+      "label": "memories",
+      "arrow": "both"
+    },
+    {
+      "id": "e-int-db",
+      "from": "intention-engine",
+      "to": "state-db",
+      "label": "intentions, loops",
+      "arrow": "both"
+    },
+    {
+      "id": "e-sleep-log",
+      "from": "sleep-job",
+      "to": "episode-log",
+      "label": "replay",
+      "weight": "thick",
+      "arrow": "end"
+    },
+    {
+      "id": "e-sleep-db",
+      "from": "sleep-job",
+      "to": "state-db",
+      "label": "memory diff",
+      "weight": "thick",
+      "arrow": "end"
+    },
+    {
+      "id": "e-sleep-llm",
+      "from": "sleep-job",
+      "to": "llm-providers",
+      "label": "consolidation",
+      "arrow": "end"
+    },
+    {
+      "id": "e-dmn-repo",
+      "from": "default-mode",
+      "to": "repo-git-ci",
+      "label": "pre-read",
+      "style": "dotted",
+      "arrow": "end"
+    }
+  ]
+}

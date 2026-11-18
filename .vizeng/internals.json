@@ -1,0 +1,1634 @@
+{
+  "vizeng": 1,
+  "kind": "model-native",
+  "title": "Noesis internals",
+  "summary": "Internal abstractions of the noesis client binary and the noesisd daemon. Nothing is implemented yet: paths are the planned Rust workspace layout. Solid = Phase 1, dashed (proposed) = Phase 2. One composition root (NoesisdEntry) for the daemon. All IO sits in Sources, Stores, Adapters and Sinks; Gates, Routers, Transforms and Policies are pure. ReflexThreatGate and ThreatRulesPolicy live in a dependency-free crate so the hook binary can enforce them with no daemon. Idea numbers like (2.6) reference docs/inspiration.md.",
+  "technique": {
+    "name": "Model-native architecture over a log-backbone daemon (Kreps)",
+    "why": "Derived from .vizeng/system.json. Each brain-inspired mechanism becomes one deep abstraction with a closed-set role, so an agent can predict behavior and blast radius from one card plus one neighbor."
+  },
+  "nodes": [
+    {
+      "id": "hook-entry",
+      "label": "HookEntry",
+      "color": "blue",
+      "group": "clients",
+      "card": {
+        "role": "Entry",
+        "purpose": "`noesis hook <event>`: per-tool-call bridge from the host harness to noesisd.",
+        "does": [
+          "decode host JSON (codec)",
+          "forward HostEvent to noesisd",
+          "encode Verdict for host",
+          "capture `fb:` prompts as FeedbackNote, block from model"
+        ],
+        "never": [
+          "hold state between invocations",
+          "call model providers"
+        ],
+        "fails": [
+          "daemon unreachable -> local ReflexThreatGate; Deny/Ask -> deny, else allow + warning",
+          "malformed input -> non-zero exit, never silent allow"
+        ],
+        "invariants": [
+          "p99 < 50ms excluding daemon work"
+        ],
+        "paths": [
+          "crates/noesis-cli/src/hook.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 0,
+      "y": 578
+    },
+    {
+      "id": "mcp-entry",
+      "label": "McpToolEntry",
+      "color": "blue",
+      "group": "clients",
+      "card": {
+        "role": "Entry",
+        "purpose": "`noesis mcp`: stdio MCP server exposing predict, recall, intend, premortem, done-check tools to the host model.",
+        "does": [
+          "validate tool args",
+          "forward as RPC requests"
+        ],
+        "never": [
+          "implement tool logic locally"
+        ],
+        "fails": [
+          "daemon unreachable -> MCP tool error with reason"
+        ],
+        "paths": [
+          "crates/noesis-cli/src/mcp.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 0,
+      "y": 742
+    },
+    {
+      "id": "cli-entry",
+      "label": "CliEntry",
+      "color": "blue",
+      "group": "clients",
+      "card": {
+        "role": "Entry",
+        "purpose": "`noesis` commands for humans and agents: status, memory, sleep review, intentions, caution, `noesis fb`.",
+        "does": [
+          "render compact output",
+          "require interactive human confirmation for protection-lowering commands (6.6)"
+        ],
+        "never": [
+          "write stores directly"
+        ],
+        "fails": [
+          "non-zero exit with one-line reason"
+        ],
+        "paths": [
+          "crates/noesis-cli/src/main.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 0,
+      "y": 886
+    },
+    {
+      "id": "rpc-client",
+      "label": "DaemonRpcClientAdapter",
+      "color": "blue",
+      "group": "clients",
+      "card": {
+        "role": "Adapter",
+        "purpose": "Sole client of the noesisd Unix socket.",
+        "does": [
+          "JSON-RPC 2.0 request/response",
+          "subscribe to NDJSON event stream"
+        ],
+        "effects": [
+          "Unix socket ~/.noesis/noesisd.sock"
+        ],
+        "fails": [
+          "connect/timeout -> DaemonUnreachable error, never a default response"
+        ],
+        "paths": [
+          "crates/noesis-client/src/rpc.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 413,
+      "y": 848
+    },
+    {
+      "id": "hook-codec",
+      "label": "ClaudeCodeHookCodecTransform",
+      "color": "blue",
+      "group": "clients",
+      "card": {
+        "role": "Transform",
+        "purpose": "Translate Claude Code hook payloads to/from HostEvent and Verdict.",
+        "in": "hook JSON | Verdict",
+        "out": "HostEventContract | hook JSON",
+        "fails": [
+          "unknown event or field shape -> DecodeError naming the field"
+        ],
+        "notes": "A Codex codec is a sibling Transform, added when O5 confirms its hook surface.",
+        "paths": [
+          "crates/noesis-cli/src/codec/claude_code.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 413,
+      "y": 578
+    },
+    {
+      "id": "noesisd-entry",
+      "label": "NoesisdEntry",
+      "color": "purple",
+      "group": "runtime",
+      "card": {
+        "role": "Entry",
+        "purpose": "noesisd process main and the single composition root; serves JSON-RPC on the socket.",
+        "does": [
+          "construct every Store, Adapter, Source and Orchestrator",
+          "listen on 0600 Unix socket",
+          "dispatch RPC methods to orchestrators",
+          "start Sources"
+        ],
+        "never": [
+          "contain domain rules"
+        ],
+        "effects": [
+          "Unix socket",
+          "process signals"
+        ],
+        "fails": [
+          "store open/migration failure -> refuse to start, exit non-zero"
+        ],
+        "paths": [
+          "crates/noesisd/src/main.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 822,
+      "y": 889
+    },
+    {
+      "id": "pipeline",
+      "label": "EventPipelineOrchestrator",
+      "color": "purple",
+      "group": "runtime",
+      "card": {
+        "role": "Orchestrator",
+        "purpose": "Run every HostEvent or world event through the reflexes and return a Verdict.",
+        "does": [
+          "append Episode",
+          "route, veto, diff predictions",
+          "recall memories, fire cues",
+          "check done + budget gates",
+          "merge into one Verdict"
+        ],
+        "never": [
+          "decide policy itself",
+          "call model providers on the hook path"
+        ],
+        "out": "VerdictContract",
+        "fails": [
+          "sub-step error -> carried in Verdict; threat-step error -> Deny"
+        ],
+        "invariants": [
+          "episode append precedes any decision"
+        ],
+        "paths": [
+          "crates/noesisd/src/pipeline.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 1230,
+      "y": 1127
+    },
+    {
+      "id": "salience-router",
+      "label": "EventSalienceRouter",
+      "color": "purple",
+      "group": "runtime",
+      "card": {
+        "role": "Router",
+        "purpose": "Classify an event as continue, interrupt, escalate effort or ping human (8.1).",
+        "in": "HostEventContract + session stats",
+        "out": "SalienceRoute + reason",
+        "notes": "Phase 1 is rules only; a small-model second stage would move into an Orchestrator.",
+        "paths": [
+          "crates/noesisd/src/salience.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 1629,
+      "y": 1292
+    },
+    {
+      "id": "prediction-diff",
+      "label": "PredictionDiffTransform",
+      "color": "amber",
+      "group": "runtime",
+      "card": {
+        "role": "Transform",
+        "purpose": "Compare a Prediction with the observed tool result (2.2).",
+        "in": "PredictionContract + Observation",
+        "out": "PredictionOutcome {match | mismatch | undecidable, surprise}",
+        "never": [
+          "guess on unstructured fields; returns undecidable instead"
+        ],
+        "paths": [
+          "crates/noesisd/src/prediction.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 1629,
+      "y": 1148
+    },
+    {
+      "id": "done-gate",
+      "label": "DoneEvidenceGate",
+      "color": "amber",
+      "group": "runtime",
+      "card": {
+        "role": "Gate",
+        "purpose": "Allow a done claim only with matched evidence predictions and no unresolved open loops (2.6, 5.3).",
+        "in": "session predictions + open loops",
+        "out": "Allow | Deny + missing evidence list",
+        "paths": [
+          "crates/noesisd/src/gates/done.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 1629,
+      "y": 1004
+    },
+    {
+      "id": "budget-gate",
+      "label": "BudgetFatigueGate",
+      "color": "amber",
+      "group": "runtime",
+      "card": {
+        "role": "Gate",
+        "purpose": "Decide continue, replan or nap from budget use and fatigue signals (13.1-13.3, 2.5).",
+        "in": "goal budget, usage, recent surprise and repetition",
+        "out": "Continue | Replan | Nap | StopAndInvestigate + reason",
+        "paths": [
+          "crates/noesisd/src/gates/budget.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 1629,
+      "y": 860
+    },
+    {
+      "id": "threat-gate",
+      "label": "ReflexThreatGate",
+      "color": "red",
+      "group": "safety",
+      "card": {
+        "role": "Gate",
+        "purpose": "Fast deterministic veto on a proposed action (6.1, 6.3).",
+        "in": "ProposedAction + caution markers + ThreatRulesPolicy",
+        "out": "Allow | Ask | Deny + rule id",
+        "never": [
+          "call a model",
+          "read files or network",
+          "depend on noesisd"
+        ],
+        "invariants": [
+          "unknown action kinds on protected paths -> Ask, never Allow"
+        ],
+        "paths": [
+          "crates/noesis-reflex/src/gate.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 1629,
+      "y": 144
+    },
+    {
+      "id": "threat-policy",
+      "label": "ThreatRulesPolicy",
+      "color": "red",
+      "group": "safety",
+      "card": {
+        "role": "Policy",
+        "purpose": "Destructive patterns, protected paths, risk tiers, caution dial and ratchet floors (6.1, 6.5, 6.6).",
+        "does": [
+          "load built-in rules merged with config"
+        ],
+        "invariants": [
+          "config can raise but never lower ratchet floors without CLI human confirmation"
+        ],
+        "paths": [
+          "crates/noesis-reflex/src/policy.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 1230,
+      "y": 365
+    },
+    {
+      "id": "premortem",
+      "label": "PlanPremortemOrchestrator",
+      "color": "red",
+      "group": "safety",
+      "card": {
+        "role": "Orchestrator",
+        "purpose": "For plans above the risk threshold, ask a model why the plan failed a week later (6.2).",
+        "out": "guard tests + rollback plan, recorded as open loops",
+        "never": [
+          "run on the per-tool-call hook path"
+        ],
+        "fails": [
+          "model error -> premortem marked missing; high-risk plan then requires human ask"
+        ],
+        "paths": [
+          "crates/noesisd/src/premortem.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 1230,
+      "y": 700
+    },
+    {
+      "id": "caution-store",
+      "label": "CautionMarkerStore",
+      "color": "red",
+      "group": "safety",
+      "card": {
+        "role": "Store",
+        "purpose": "Per-location learned caution scores (somatic markers).",
+        "owns": [
+          "caution_markers table"
+        ],
+        "does": [
+          "raise on incidents (reverts, red CI, vetoes)",
+          "decay on safe outcomes (6.4)"
+        ],
+        "effects": [
+          "SQLite"
+        ],
+        "paths": [
+          "crates/noesisd/src/store/caution.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 1629,
+      "y": 1716
+    },
+    {
+      "id": "habit-run",
+      "label": "HabitRunOrchestrator",
+      "color": "amber",
+      "group": "habits",
+      "card": {
+        "role": "Orchestrator",
+        "purpose": "Run a compiled habit when arbitration allows; record its outcome (7.1-7.3).",
+        "does": [
+          "ask HabitArbitrationGate",
+          "execute via SubprocessExecAdapter",
+          "check postconditions",
+          "record outcome"
+        ],
+        "fails": [
+          "postcondition failure -> outcome recorded as failure, returned to caller, never retried silently"
+        ],
+        "paths": [
+          "crates/noesisd/src/habits/run.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 1230,
+      "y": 221
+    },
+    {
+      "id": "habit-gate",
+      "label": "HabitArbitrationGate",
+      "color": "amber",
+      "group": "habits",
+      "card": {
+        "role": "Gate",
+        "purpose": "Choose habit vs deliberation from recent success and prediction match (7.2, 7.3).",
+        "in": "HabitStats + recent surprise",
+        "out": "UseHabit | Deliberate | Devalue + reason",
+        "paths": [
+          "crates/noesisd/src/habits/arbitrate.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 1629,
+      "y": 0
+    },
+    {
+      "id": "habit-store",
+      "label": "HabitStore",
+      "color": "amber",
+      "group": "habits",
+      "card": {
+        "role": "Store",
+        "purpose": "Compiled habits, their postconditions and run stats.",
+        "owns": [
+          "habits table",
+          "habit_runs table"
+        ],
+        "effects": [
+          "SQLite"
+        ],
+        "paths": [
+          "crates/noesisd/src/store/habits.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 1629,
+      "y": 288
+    },
+    {
+      "id": "exec-adapter",
+      "label": "SubprocessExecAdapter",
+      "color": "amber",
+      "group": "habits",
+      "card": {
+        "role": "Adapter",
+        "purpose": "Sole runner of subprocesses: habit scripts and memory verifiers.",
+        "does": [
+          "run in repo cwd with timeout and output cap"
+        ],
+        "effects": [
+          "process spawn",
+          "filesystem via child"
+        ],
+        "fails": [
+          "timeout or non-zero exit -> ExecResult with status; never treated as success"
+        ],
+        "paths": [
+          "crates/noesisd/src/exec.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 1629,
+      "y": 432
+    },
+    {
+      "id": "episode-store",
+      "shape": "circle",
+      "label": "EpisodeLogStore",
+      "color": "default",
+      "group": "state",
+      "card": {
+        "role": "Store",
+        "purpose": "Append-only system of record for every event, prediction, verdict and outcome (3.1).",
+        "owns": [
+          "~/.noesis/episodes/*.jsonl"
+        ],
+        "never": [
+          "rewrite or delete entries except by rotation policy"
+        ],
+        "effects": [
+          "disk append, 0600"
+        ],
+        "fails": [
+          "append failure -> pipeline returns error Verdict; no decision without a record"
+        ],
+        "paths": [
+          "crates/noesisd/src/store/episodes.rs"
+        ]
+      },
+      "w": 96,
+      "h": 96,
+      "x": 1686,
+      "y": 1576
+    },
+    {
+      "id": "memory-store",
+      "shape": "circle",
+      "label": "PlaceMemoryStore",
+      "color": "green",
+      "group": "state",
+      "card": {
+        "role": "Store",
+        "purpose": "Memories keyed by location and cue, with verifiers and strength (4.1-4.4).",
+        "owns": [
+          "memories table",
+          "memory_locations index",
+          "memories_fts"
+        ],
+        "does": [
+          "recall(location, cue) via FTS5, ranked by strength"
+        ],
+        "effects": [
+          "SQLite"
+        ],
+        "paths": [
+          "crates/noesisd/src/store/memory.rs"
+        ]
+      },
+      "w": 96,
+      "h": 96,
+      "x": 1686,
+      "y": 1860
+    },
+    {
+      "id": "intention-store",
+      "shape": "circle",
+      "label": "IntentionStore",
+      "color": "green",
+      "group": "state",
+      "card": {
+        "role": "Store",
+        "purpose": "When-then intentions, open loops and resumption cues (5.1-5.4).",
+        "owns": [
+          "intentions table",
+          "open_loops table",
+          "resumption_cues table"
+        ],
+        "effects": [
+          "SQLite"
+        ],
+        "paths": [
+          "crates/noesisd/src/store/intentions.rs"
+        ]
+      },
+      "w": 96,
+      "h": 96,
+      "x": 1686,
+      "y": 720
+    },
+    {
+      "id": "session-store",
+      "shape": "circle",
+      "label": "SessionLedgerStore",
+      "color": "purple",
+      "group": "state",
+      "card": {
+        "role": "Store",
+        "purpose": "Per-session goal stack, pending predictions and budget usage (1.3, 2.1, 13.1).",
+        "owns": [
+          "sessions table",
+          "predictions table",
+          "budgets table"
+        ],
+        "effects": [
+          "SQLite"
+        ],
+        "paths": [
+          "crates/noesisd/src/store/session.rs"
+        ]
+      },
+      "w": 96,
+      "h": 96,
+      "x": 1686,
+      "y": 1436
+    },
+    {
+      "id": "sleep-cycle",
+      "label": "SleepCycleOrchestrator",
+      "color": "green",
+      "group": "sleep",
+      "card": {
+        "role": "Orchestrator",
+        "purpose": "Offline replay of episodes into derived state (3.2-3.5, 4.4).",
+        "does": [
+          "prioritize episodes",
+          "extract candidates via model",
+          "run due verifiers",
+          "build MemoryDiff",
+          "emit for review",
+          "apply approved diff",
+          "decay caution and compile habits"
+        ],
+        "never": [
+          "run during an active session's hook path",
+          "apply an unreviewed diff when review is required"
+        ],
+        "fails": [
+          "any step error -> whole cycle aborted, no partial diff, status visible in `noesis status`"
+        ],
+        "paths": [
+          "crates/noesisd/src/sleep/cycle.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 413,
+      "y": 1354
+    },
+    {
+      "id": "replay-priority",
+      "label": "ReplayPriorityTransform",
+      "color": "green",
+      "group": "sleep",
+      "card": {
+        "role": "Transform",
+        "purpose": "Order episodes by surprise x likely reuse (3.2).",
+        "in": "EpisodeContract list",
+        "out": "ranked episode ids",
+        "paths": [
+          "crates/noesisd/src/sleep/priority.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 822,
+      "y": 1629
+    },
+    {
+      "id": "memory-diff",
+      "label": "MemoryDiffTransform",
+      "color": "green",
+      "group": "sleep",
+      "card": {
+        "role": "Transform",
+        "purpose": "Combine extracted candidates, verifier results and decay into a reviewable diff (3.3, 3.5).",
+        "in": "candidates + verifier results + current memories",
+        "out": "MemoryDiff {add, strengthen, weaken, delete, conflicts}",
+        "never": [
+          "auto-resolve conflicts; they are listed for review"
+        ],
+        "paths": [
+          "crates/noesisd/src/sleep/diff.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 822,
+      "y": 1773
+    },
+    {
+      "id": "decay-policy",
+      "label": "MemoryDecayPolicy",
+      "color": "green",
+      "group": "sleep",
+      "card": {
+        "role": "Policy",
+        "purpose": "Decay rates, spaced verification intervals and deletion thresholds (3.3, 4.4).",
+        "paths": [
+          "crates/noesisd/src/sleep/policy.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 413,
+      "y": 1773
+    },
+    {
+      "id": "diff-sink",
+      "label": "SleepDiffReviewSink",
+      "color": "green",
+      "group": "sleep",
+      "card": {
+        "role": "Sink",
+        "purpose": "Write each sleep cycle's MemoryDiff for human review.",
+        "effects": [
+          "~/.noesis/sleep/<cycle>.md and .json"
+        ],
+        "fails": [
+          "write failure -> cycle aborted"
+        ],
+        "paths": [
+          "crates/noesisd/src/sleep/sink.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 822,
+      "y": 1485
+    },
+    {
+      "id": "repo-source",
+      "label": "RepoEventSource",
+      "color": "gray",
+      "group": "world",
+      "card": {
+        "role": "Source",
+        "purpose": "File and git changes in watched repos as events (5.2, 12.3).",
+        "owns": [
+          "watch registrations",
+          "last seen HEAD per repo"
+        ],
+        "effects": [
+          "fs watch",
+          "git read"
+        ],
+        "fails": [
+          "watch overflow -> full rescan event, never dropped silently"
+        ],
+        "paths": [
+          "crates/noesisd/src/sources/repo.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 822,
+      "y": 1115
+    },
+    {
+      "id": "ci-source",
+      "label": "GitHubCiSource",
+      "color": "gray",
+      "group": "world",
+      "card": {
+        "role": "Source",
+        "purpose": "CI status and PR merge events from GitHub (5.2, 6.3).",
+        "owns": [
+          "poll cursor per repo"
+        ],
+        "effects": [
+          "HTTPS to GitHub via gh credentials"
+        ],
+        "fails": [
+          "auth or rate limit -> SourceStalled event surfaced in status"
+        ],
+        "paths": [
+          "crates/noesisd/src/sources/github.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 822,
+      "y": 1259
+    },
+    {
+      "id": "clock-source",
+      "label": "ClockTickSource",
+      "color": "gray",
+      "group": "world",
+      "card": {
+        "role": "Source",
+        "purpose": "Scheduled ticks for sleep cycles and time-based intentions.",
+        "owns": [
+          "schedule state"
+        ],
+        "effects": [
+          "clock"
+        ],
+        "paths": [
+          "crates/noesisd/src/sources/clock.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 0,
+      "y": 1288
+    },
+    {
+      "id": "model-adapter",
+      "label": "ModelProviderAdapter",
+      "color": "gray",
+      "group": "world",
+      "card": {
+        "role": "Adapter",
+        "purpose": "Sole caller of LLM APIs behind one provider trait (D5).",
+        "does": [
+          "messages, tools, streaming",
+          "token and cost accounting"
+        ],
+        "effects": [
+          "HTTPS to Anthropic and OpenAI"
+        ],
+        "fails": [
+          "errors mapped to ModelError {rate_limit, auth, overload, invalid}; retries bounded and logged"
+        ],
+        "notes": "Checklist finding: two external systems in one Adapter. Kept as one node with one module per vendor because they share a trait; split if they diverge.",
+        "paths": [
+          "crates/noesisd/src/model/"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 1629,
+      "y": 576
+    },
+    {
+      "id": "c-host-event",
+      "label": "HostEventContract",
+      "color": "default",
+      "group": "contracts",
+      "card": {
+        "role": "Contract",
+        "purpose": "Normalized host event: session, phase (pre/post/prompt/stop), tool, input, output, cwd.",
+        "paths": [
+          "crates/noesis-contracts/src/event.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 0,
+      "y": 2056
+    },
+    {
+      "id": "c-verdict",
+      "label": "VerdictContract",
+      "color": "default",
+      "group": "contracts",
+      "card": {
+        "role": "Contract",
+        "purpose": "Decision back to the host: allow | ask | deny, reason, context to inject, warnings.",
+        "paths": [
+          "crates/noesis-contracts/src/verdict.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 258,
+      "y": 2056
+    },
+    {
+      "id": "c-episode",
+      "label": "EpisodeContract",
+      "color": "default",
+      "group": "contracts",
+      "card": {
+        "role": "Contract",
+        "purpose": "One append-only log record: event, prediction, outcome, verdict, timings. Versioned.",
+        "paths": [
+          "crates/noesis-contracts/src/episode.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 516,
+      "y": 2056
+    },
+    {
+      "id": "c-prediction",
+      "label": "PredictionContract",
+      "color": "default",
+      "group": "contracts",
+      "card": {
+        "role": "Contract",
+        "purpose": "Structured expectation: exit code, failing test ids, files changed, free-text fallback.",
+        "paths": [
+          "crates/noesis-contracts/src/prediction.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 774,
+      "y": 2056
+    },
+    {
+      "id": "c-memory",
+      "label": "MemoryRecordContract",
+      "color": "default",
+      "group": "contracts",
+      "card": {
+        "role": "Contract",
+        "purpose": "Memory: claim, location keys, cue, verifier command, strength, last verified.",
+        "paths": [
+          "crates/noesis-contracts/src/memory.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 1032,
+      "y": 2056
+    },
+    {
+      "id": "agent-loop",
+      "label": "AgentLoopOrchestrator",
+      "color": "blue",
+      "status": "proposed",
+      "group": "phase2",
+      "card": {
+        "role": "Orchestrator",
+        "purpose": "Phase 2 own agent loop: rebuild workspace each turn, run frame and fine models (1.x, 11.x).",
+        "does": [
+          "render WorkspaceHeader",
+          "gate tool output",
+          "call frame and fine models",
+          "send HostEvents to noesisd"
+        ],
+        "paths": [
+          "crates/noesis-agent/src/loop.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 0,
+      "y": 1030
+    },
+    {
+      "id": "workspace-header",
+      "label": "WorkspaceHeaderTransform",
+      "color": "blue",
+      "status": "proposed",
+      "group": "phase2",
+      "card": {
+        "role": "Transform",
+        "purpose": "Render the capped workspace header from session ledger state (1.1, 1.4, 12.3).",
+        "out": "WorkspaceHeader within chunk budget",
+        "paths": [
+          "crates/noesis-agent/src/workspace.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 413,
+      "y": 1146
+    },
+    {
+      "id": "output-habituation",
+      "label": "ToolOutputHabituationTransform",
+      "color": "blue",
+      "status": "proposed",
+      "group": "phase2",
+      "card": {
+        "role": "Transform",
+        "purpose": "Diff tool output against the previous run, drop unchanged parts, collapse traces (8.2, 8.3).",
+        "paths": [
+          "crates/noesis-agent/src/habituation.rs"
+        ]
+      },
+      "shape": "box",
+      "w": 210,
+      "h": 100,
+      "x": 413,
+      "y": 1002
+    },
+    {
+      "id": "trace-entry",
+      "label": "TraceViewerEntry",
+      "color": "blue",
+      "group": "feedback",
+      "card": {
+        "role": "Entry",
+        "purpose": "`noesis trace`: live local web timeline of episodes; right-click an event to annotate (18.1).",
+        "does": [
+          "render episode cards",
+          "capture FeedbackNote anchored to episode ids",
+          "show note status and replies"
+        ],
+        "never": [
+          "write stores directly",
+          "listen on non-loopback addresses"
+        ],
+        "effects": [
+          "HTTP on 127.0.0.1 with token"
+        ],
+        "fails": [
+          "daemon unreachable -> banner, notes kept in page until delivered"
+        ],
+        "paths": [
+          "crates/noesis-trace/src/main.rs",
+          "crates/noesis-trace/web/"
+        ]
+      }
+    },
+    {
+      "id": "feedback-dispatch",
+      "label": "FeedbackDispatchOrchestrator",
+      "color": "green",
+      "group": "feedback",
+      "card": {
+        "role": "Orchestrator",
+        "purpose": "Turn feedback notes into fixer runs on isolated branches and close the loop on the note (18.2, 18.3).",
+        "does": [
+          "debounce and dedupe notes",
+          "build redacted brief",
+          "create worktree + branch",
+          "run fixer agent",
+          "gate and push",
+          "record status and reply"
+        ],
+        "never": [
+          "run the fixer under the worktree's own Noesis build",
+          "merge anything"
+        ],
+        "fails": [
+          "fixer crash, timeout or push failure -> note status needs-human with reason"
+        ],
+        "paths": [
+          "crates/noesisd/src/feedback/dispatch.rs"
+        ]
+      }
+    },
+    {
+      "id": "feedback-store",
+      "shape": "circle",
+      "label": "FeedbackStore",
+      "color": "green",
+      "group": "feedback",
+      "card": {
+        "role": "Store",
+        "purpose": "Feedback notes, anchors, status, replies and branch links.",
+        "owns": [
+          "feedback_notes table",
+          "~/.noesis/feedback/<id>/ briefs"
+        ],
+        "effects": [
+          "SQLite",
+          "disk, 0600"
+        ],
+        "paths": [
+          "crates/noesisd/src/store/feedback.rs"
+        ]
+      }
+    },
+    {
+      "id": "feedback-brief",
+      "label": "FeedbackBriefTransform",
+      "color": "green",
+      "group": "feedback",
+      "card": {
+        "role": "Transform",
+        "purpose": "Assemble the fixer brief: comment, anchored episodes, surrounding window, versions, flags, doc pointers.",
+        "in": "FeedbackNoteContract + EpisodeContract list",
+        "out": "FixerBrief",
+        "paths": [
+          "crates/noesisd/src/feedback/brief.rs"
+        ]
+      }
+    },
+    {
+      "id": "redaction",
+      "label": "SecretRedactionTransform",
+      "color": "red",
+      "group": "feedback",
+      "card": {
+        "role": "Transform",
+        "purpose": "Strip secrets and credentials from episode content before it leaves the log (D8).",
+        "out": "redacted text + redaction count",
+        "invariants": [
+          "used for every export and every fixer brief"
+        ],
+        "paths": [
+          "crates/noesisd/src/redact.rs"
+        ]
+      }
+    },
+    {
+      "id": "leak-gate",
+      "label": "BundleLeakGate",
+      "color": "red",
+      "group": "feedback",
+      "card": {
+        "role": "Gate",
+        "purpose": "Block a push whose diff contains verbatim brief spans over the threshold or secret patterns.",
+        "in": "diff + FixerBrief",
+        "out": "Allow | Deny + offending spans",
+        "paths": [
+          "crates/noesisd/src/feedback/leak.rs"
+        ]
+      }
+    },
+    {
+      "id": "fixer-adapter",
+      "label": "FixerAgentAdapter",
+      "color": "gray",
+      "group": "feedback",
+      "card": {
+        "role": "Adapter",
+        "purpose": "Sole launcher of headless coding agents for fixer runs.",
+        "does": [
+          "run `codex exec` (default) or `claude -p` in a worktree with budget and timeout"
+        ],
+        "effects": [
+          "process spawn",
+          "agent provider network via child"
+        ],
+        "fails": [
+          "non-zero exit or budget breach -> FixerFailed with log path"
+        ],
+        "paths": [
+          "crates/noesisd/src/feedback/fixer.rs"
+        ]
+      }
+    },
+    {
+      "id": "git-adapter",
+      "label": "GitWorktreeAdapter",
+      "color": "gray",
+      "group": "feedback",
+      "card": {
+        "role": "Adapter",
+        "purpose": "Sole writer to the Noesis git repo for fixer runs: worktrees, branches, push, draft PR.",
+        "effects": [
+          "git worktree/branch/push",
+          "GitHub via gh"
+        ],
+        "fails": [
+          "push or auth failure -> GitError surfaced on the note"
+        ],
+        "notes": "RepoEventSource still reads git directly for watched repos; this adapter only writes.",
+        "paths": [
+          "crates/noesisd/src/feedback/git.rs"
+        ]
+      }
+    },
+    {
+      "id": "c-feedback",
+      "label": "FeedbackNoteContract",
+      "color": "default",
+      "group": "contracts",
+      "card": {
+        "role": "Contract",
+        "purpose": "Feedback note: comment, episode anchors, window, session, Noesis version and flags, status, reply.",
+        "paths": [
+          "crates/noesis-contracts/src/feedback.rs"
+        ]
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "from": "hook-entry",
+      "to": "hook-codec",
+      "rel": "calls",
+      "label": "hook JSON",
+      "arrow": "end"
+    },
+    {
+      "id": "e2",
+      "from": "hook-entry",
+      "to": "rpc-client",
+      "rel": "calls",
+      "label": "HostEvent",
+      "weight": "thick",
+      "arrow": "end"
+    },
+    {
+      "id": "e3",
+      "from": "hook-entry",
+      "to": "threat-gate",
+      "rel": "calls",
+      "label": "fallback veto",
+      "style": "dotted",
+      "arrow": "end"
+    },
+    {
+      "id": "e4",
+      "from": "mcp-entry",
+      "to": "rpc-client",
+      "rel": "calls",
+      "label": "tool request",
+      "arrow": "end"
+    },
+    {
+      "id": "e5",
+      "from": "cli-entry",
+      "to": "rpc-client",
+      "rel": "calls",
+      "label": "commands",
+      "arrow": "end"
+    },
+    {
+      "id": "e6",
+      "from": "rpc-client",
+      "to": "noesisd-entry",
+      "rel": "calls",
+      "label": "JSON-RPC",
+      "weight": "thick",
+      "arrow": "end"
+    },
+    {
+      "id": "e7",
+      "from": "noesisd-entry",
+      "to": "pipeline",
+      "rel": "calls",
+      "label": "HostEvent",
+      "weight": "thick",
+      "arrow": "end"
+    },
+    {
+      "id": "e8",
+      "from": "noesisd-entry",
+      "to": "habit-run",
+      "rel": "calls",
+      "label": "run habit",
+      "arrow": "end"
+    },
+    {
+      "id": "e9",
+      "from": "noesisd-entry",
+      "to": "premortem",
+      "rel": "calls",
+      "label": "plan",
+      "arrow": "end"
+    },
+    {
+      "id": "e10",
+      "from": "repo-source",
+      "to": "pipeline",
+      "rel": "emits",
+      "label": "RepoEvent",
+      "arrow": "end"
+    },
+    {
+      "id": "e11",
+      "from": "ci-source",
+      "to": "pipeline",
+      "rel": "emits",
+      "label": "CiEvent",
+      "arrow": "end"
+    },
+    {
+      "id": "e12",
+      "from": "clock-source",
+      "to": "sleep-cycle",
+      "rel": "emits",
+      "label": "tick",
+      "style": "dotted",
+      "arrow": "end"
+    },
+    {
+      "id": "e13",
+      "from": "clock-source",
+      "to": "pipeline",
+      "rel": "emits",
+      "label": "tick",
+      "style": "dotted",
+      "arrow": "end"
+    },
+    {
+      "id": "e14",
+      "from": "pipeline",
+      "to": "episode-store",
+      "rel": "writes",
+      "label": "Episode",
+      "weight": "thick",
+      "arrow": "end"
+    },
+    {
+      "id": "e15",
+      "from": "pipeline",
+      "to": "salience-router",
+      "rel": "calls",
+      "label": "HostEvent",
+      "arrow": "end"
+    },
+    {
+      "id": "e16",
+      "from": "pipeline",
+      "to": "threat-gate",
+      "rel": "calls",
+      "label": "ProposedAction",
+      "weight": "thick",
+      "arrow": "end"
+    },
+    {
+      "id": "e17",
+      "from": "pipeline",
+      "to": "prediction-diff",
+      "rel": "calls",
+      "label": "Prediction",
+      "arrow": "end"
+    },
+    {
+      "id": "e18",
+      "from": "pipeline",
+      "to": "done-gate",
+      "rel": "calls",
+      "label": "done claim",
+      "arrow": "end"
+    },
+    {
+      "id": "e19",
+      "from": "pipeline",
+      "to": "budget-gate",
+      "rel": "calls",
+      "label": "usage",
+      "arrow": "end"
+    },
+    {
+      "id": "e20",
+      "from": "pipeline",
+      "to": "memory-store",
+      "rel": "reads",
+      "label": "recall",
+      "arrow": "end"
+    },
+    {
+      "id": "e21",
+      "from": "pipeline",
+      "to": "intention-store",
+      "rel": "writes",
+      "label": "cues, loops",
+      "arrow": "end"
+    },
+    {
+      "id": "e22",
+      "from": "pipeline",
+      "to": "session-store",
+      "rel": "writes",
+      "label": "predictions, usage",
+      "arrow": "end"
+    },
+    {
+      "id": "e23",
+      "from": "pipeline",
+      "to": "caution-store",
+      "rel": "writes",
+      "label": "incidents",
+      "arrow": "end"
+    },
+    {
+      "id": "e24",
+      "from": "pipeline",
+      "to": "exec-adapter",
+      "rel": "calls",
+      "label": "recall verifier",
+      "style": "dotted",
+      "arrow": "end"
+    },
+    {
+      "id": "e25",
+      "from": "threat-policy",
+      "to": "threat-gate",
+      "rel": "configures",
+      "label": "rules",
+      "arrow": "end"
+    },
+    {
+      "id": "e26",
+      "from": "premortem",
+      "to": "model-adapter",
+      "rel": "calls",
+      "label": "premortem",
+      "arrow": "end"
+    },
+    {
+      "id": "e27",
+      "from": "premortem",
+      "to": "intention-store",
+      "rel": "writes",
+      "label": "open loops",
+      "arrow": "end"
+    },
+    {
+      "id": "e28",
+      "from": "habit-run",
+      "to": "habit-gate",
+      "rel": "calls",
+      "label": "HabitStats",
+      "arrow": "end"
+    },
+    {
+      "id": "e29",
+      "from": "habit-run",
+      "to": "exec-adapter",
+      "rel": "calls",
+      "label": "script",
+      "arrow": "end"
+    },
+    {
+      "id": "e30",
+      "from": "habit-run",
+      "to": "habit-store",
+      "rel": "writes",
+      "label": "outcome",
+      "arrow": "end"
+    },
+    {
+      "id": "e31",
+      "from": "sleep-cycle",
+      "to": "episode-store",
+      "rel": "reads",
+      "label": "Episodes",
+      "weight": "thick",
+      "arrow": "end"
+    },
+    {
+      "id": "e32",
+      "from": "sleep-cycle",
+      "to": "replay-priority",
+      "rel": "calls",
+      "label": "Episodes",
+      "arrow": "end"
+    },
+    {
+      "id": "e33",
+      "from": "sleep-cycle",
+      "to": "model-adapter",
+      "rel": "calls",
+      "label": "consolidation",
+      "arrow": "end"
+    },
+    {
+      "id": "e34",
+      "from": "sleep-cycle",
+      "to": "exec-adapter",
+      "rel": "calls",
+      "label": "verifiers",
+      "arrow": "end"
+    },
+    {
+      "id": "e35",
+      "from": "sleep-cycle",
+      "to": "memory-diff",
+      "rel": "calls",
+      "label": "candidates",
+      "arrow": "end"
+    },
+    {
+      "id": "e36",
+      "from": "decay-policy",
+      "to": "memory-diff",
+      "rel": "configures",
+      "label": "decay rates",
+      "arrow": "end"
+    },
+    {
+      "id": "e37",
+      "from": "sleep-cycle",
+      "to": "diff-sink",
+      "rel": "emits",
+      "label": "MemoryDiff",
+      "weight": "thick",
+      "arrow": "end"
+    },
+    {
+      "id": "e38",
+      "from": "sleep-cycle",
+      "to": "memory-store",
+      "rel": "writes",
+      "label": "approved diff",
+      "weight": "thick",
+      "arrow": "end"
+    },
+    {
+      "id": "e39",
+      "from": "sleep-cycle",
+      "to": "caution-store",
+      "rel": "writes",
+      "label": "extinction",
+      "arrow": "end"
+    },
+    {
+      "id": "e40",
+      "from": "sleep-cycle",
+      "to": "habit-store",
+      "rel": "writes",
+      "label": "compiled habits",
+      "arrow": "end"
+    },
+    {
+      "id": "e41",
+      "from": "agent-loop",
+      "to": "workspace-header",
+      "rel": "calls",
+      "label": "WorkspaceHeader",
+      "style": "dotted",
+      "arrow": "end"
+    },
+    {
+      "id": "e42",
+      "from": "agent-loop",
+      "to": "output-habituation",
+      "rel": "calls",
+      "label": "tool output",
+      "style": "dotted",
+      "arrow": "end"
+    },
+    {
+      "id": "e43",
+      "from": "agent-loop",
+      "to": "model-adapter",
+      "rel": "calls",
+      "label": "frame + fine",
+      "style": "dotted",
+      "arrow": "end"
+    },
+    {
+      "id": "e44",
+      "from": "agent-loop",
+      "to": "rpc-client",
+      "rel": "calls",
+      "label": "HostEvent",
+      "style": "dotted",
+      "arrow": "end"
+    },
+    {
+      "id": "fb1",
+      "from": "trace-entry",
+      "to": "rpc-client",
+      "rel": "calls",
+      "label": "episodes, notes",
+      "arrow": "end"
+    },
+    {
+      "id": "fb2",
+      "from": "noesisd-entry",
+      "to": "feedback-dispatch",
+      "rel": "calls",
+      "label": "FeedbackNote",
+      "arrow": "end"
+    },
+    {
+      "id": "fb3",
+      "from": "feedback-dispatch",
+      "to": "feedback-store",
+      "rel": "writes",
+      "label": "status, reply",
+      "arrow": "end"
+    },
+    {
+      "id": "fb4",
+      "from": "feedback-dispatch",
+      "to": "episode-store",
+      "rel": "reads",
+      "label": "anchored episodes",
+      "arrow": "end"
+    },
+    {
+      "id": "fb5",
+      "from": "feedback-dispatch",
+      "to": "redaction",
+      "rel": "calls",
+      "label": "episodes",
+      "arrow": "end"
+    },
+    {
+      "id": "fb6",
+      "from": "feedback-dispatch",
+      "to": "feedback-brief",
+      "rel": "calls",
+      "label": "note + episodes",
+      "arrow": "end"
+    },
+    {
+      "id": "fb7",
+      "from": "feedback-dispatch",
+      "to": "git-adapter",
+      "rel": "calls",
+      "label": "worktree, push",
+      "arrow": "end",
+      "weight": "thick"
+    },
+    {
+      "id": "fb8",
+      "from": "feedback-dispatch",
+      "to": "fixer-adapter",
+      "rel": "calls",
+      "label": "FixerBrief",
+      "arrow": "end",
+      "weight": "thick"
+    },
+    {
+      "id": "fb9",
+      "from": "feedback-dispatch",
+      "to": "leak-gate",
+      "rel": "calls",
+      "label": "diff",
+      "arrow": "end"
+    }
+  ]
+}

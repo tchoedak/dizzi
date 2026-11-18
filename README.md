@@ -1,0 +1,50 @@
+# Noesis
+
+A coding agent harness modeled on how human minds plan, remember, react and anticipate.
+
+Published as **noesis-agent**; the binaries are `noesis` and `noesisd`.
+
+> **Status: design phase.** No code yet. Start with [docs/inspiration.md](docs/inspiration.md).
+
+## Why
+
+Today's coding agent harnesses are mostly one large context window plus a memory file loaded at session start.
+The brain works the other way around: a tiny conscious workspace surrounded by specialized systems that predict, filter, gate, interrupt, consolidate and delegate.
+
+Noesis moves cognition out of the context window and into those systems:
+
+- **Predict, then observe.** Every consequential action carries a prediction; mismatch drives attention, learning and stopping. "Done" requires observed evidence.
+- **Sleep.** An offline job replays sessions, consolidates what matters, and prunes what doesn't.
+- **Memory with a place.** Memories attach to files, symbols and commands, surface only when relevant, and carry verifiers so they never go silently stale.
+- **Intentions with triggers.** "When X happens, do Y" is held by the harness, not by the model's recall.
+- **Calibrated fear.** Fast deterministic vetoes, premortems for risky plans, and caution learned from past incidents that fades with repeated safe outcomes.
+- **Habits.** Routine sequences compile into zero-token scripts.
+- **Two hands.** One model holds the frame (spec, tests, review) while another does the fine work.
+
+Every mechanism is a hypothesis behind an ablation flag. It stays only if it measurably helps.
+
+## Docs
+
+- [Inspiration](docs/inspiration.md) - the ideas, numbered, with the science behind each and the metric that decides it.
+- [System decisions](docs/decisions.md) - language, process shape, storage, phasing.
+- [Architecture diagram](.vizeng/system.json) - editable with vizeng; text view in [system.model.md](.vizeng/system.model.md).
+- [Internal design](.vizeng/internals.json) - one card per abstraction (role, contract, effects, failures); text view in [internals.model.md](.vizeng/internals.model.md).
+
+## Roadmap
+
+0. Feedback loop: annotate harness behavior, and a fixer agent improves Noesis on a branch ([design](docs/feedback-loop.md))
+1. Prediction-error loop and evidence-gated done
+2. Place-indexed memory with sleep consolidation
+3. Habit compilation
+4. Threat appraisal and learned caution
+5. Asymmetric model pair
+
+Phase 1 runs inside existing harnesses via hooks; Phase 2 is Noesis's own agent loop. See [decisions D3](docs/decisions.md#d3-phasing-host-inside-existing-harnesses-first---proposed).
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[Apache-2.0](LICENSE)
