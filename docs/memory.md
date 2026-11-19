@@ -1,0 +1,229 @@
+# Place-indexed memory and sleep (build item 2)
+
+Status: **Design.** Nothing here is built yet.
+Ideas: [inspiration 3](inspiration.md#3-sleep-offline-consolidation) (sleep) and [4](inspiration.md#4-memory-that-is-cheap-to-carry) (place-indexed memory), under principles P1, P3 and P4.
+Storage follows [D4](decisions.md#d4-storage---proposed-sqlite--append-only-episode-logs). Hooks are the ones [spike O5](spikes/o5-hook-surface.md) verified.
+
+**Deciding metric:** do surfaced memories change outcomes?
+- Measured by withholding a random share of surfacings and comparing the turns that got them with the turns that didn't (section 6).
+- Secondary metrics: memory precision, stale rate, store size, tokens spent on memory, and the share of sleep proposals the human rejects.
+- **Kill criterion:** if, after 200 surfacings, the turns that got memories are no better than the withheld ones, item 2 is turned off and the reason recorded here.
+
+## 0. What the baseline says
+
+Measured 2026-11-19 over 301 past Claude Code sessions in 35 projects (local transcripts, counts only):
+
+| Question | Result |
+|---|---|
+| Sessions that touch (read or edit) a file an earlier session in the same project touched | 142 of 219 with file touches (65%) |
+| File touches that revisit a file from an earlier session | 341 of 970 (35%) |
+| Failing commands whose command class and normalized error line match an earlier session's failure | 30 of 384 (8%) |
+| Sessions with such a recurring failure | 17 of 106 with failures (16%) |
+| Calls from a failure to the next success of the same command class | median 1, first-seen and recurring alike |
+
+What this means for the design:
+- **Places recur; failures mostly don't.** "Last time this exact error happened, the fix was X" has little room to help: repeats are rare, and they are already fixed in about one call.
+- **So the design leads with place-indexed memory (4.1).** Error cues (4.2) narrow which memories at a place surface; they are not a separate retrieval path.
+- **Revisits are common, so surfacing must be tightly budgeted.** One memory per file at 35% of touches would quickly become the session-start dump that P1 exists to remove.
+- **Limits of this baseline:**
+  - Claude Code transcripts only.
+  - The signature is the first error-looking line with paths and numbers stripped, so it may undercount recurrences that are worded differently.
+  - A revisit shows that memory has a place to attach. It doesn't show that the memory would help.
+
+## 1. What a memory is
+
+One short claim, true at the place it is attached to and checkable there.
+
+| Field | Meaning |
+|---|---|
+| `repo_id` | Normalized remote URL, else the repo root path (D4) |
+| `place` | `path:<repo-relative path or glob>` or `cmd:<command class>`, e.g. `path:crates/noesisd/src/store/*.rs`, `cmd:cargo test` |
+| `cue` | Optional error signature that must also match, e.g. a `cmd:` memory that applies only when `database is locked` appears in the output |
+| `text` | At most 280 characters, imperative or factual, e.g. "Schema changes here need a migration in `migrate()`; existing `state.db` files are not recreated." |
+| `verifier` | Optional declarative check (section 4) |
+| `evidence` | The episode ids and session ids it was formed from |
+| `weight`, `state` | Strength in `[0, 1]`; state is `probation`, `active`, `stale`, `archived` or `rejected` |
+
+Not memories:
+- Anything the repo already says in `AGENTS.md`, `CLAUDE.md` or docs. The sleep job is given those files and must not restate them.
+- Session-specific facts ("the user wants a PR").
+- Secrets: text is redacted (D8) before it is stored.
+
+Memories live in `~/.noesis/state.db`, never in the repo (D4).
+
+## 2. Surfacing: walking into a place (4.1, 4.2, 3.6)
+
+**Hook:** none new. `PostToolUse` already sends every call to the daemon as `episode.end`. The reply gains an optional memory block, which the hook returns as `additionalContext`. Spike O5 verified that this reaches the model on both hosts.
+
+**Places a call walks into:**
+- `Read`, `Edit`, `Write`: `file_path`.
+- `apply_patch` (Codex): the paths in the patch.
+- `Bash`: its command class (as `evidence.rs` computes it), plus repo-relative paths found among its arguments. This covers `cat`, `sed -n`, `rg` and similar reads, which is how Codex reads files.
+
+**Why Post is early enough:**
+- Claude Code refuses an `Edit` of a file that wasn't read first, so a memory attached to a file arrives on the `Read`, before any edit.
+- Codex has no such rule. It usually reads before patching, but a memory can arrive after a blind patch. Surfacings record whether they came before or after the first edit to the place, so this gap is measured, not assumed.
+- Adding `PreToolUse` would cost a process launch per call. That isn't worth it until the measurement says Post is too late.
+
+**Selection, all in the daemon, no model:**
+1. Find candidates: memories whose `place` matches and whose `cue`, if any, matches the output.
+2. Skip any already surfaced in this session (habituation).
+3. Re-check on recall (3.6): run the candidate's verifier. If it fails, don't surface it; mark it `stale` for the next sleep.
+4. Rank by weight; take at most `max_per_call` (default 2) and at most `max_chars_per_session` (default 2000).
+5. Withhold step (section 6): each selected surfacing is withheld with probability `withhold_rate` and recorded as `withheld`.
+
+**Format:** one block, tagged so the model and the transcript reader can tell it apart from tool output:
+
+```
+noesis memory (crates/noesisd/src/store/episodes.rs):
+- Schema changes here need a migration in `migrate()`; existing state.db files are not recreated. [m-3f2a, verified]
+```
+
+## 3. Sleep: forming and reshaping memories (3.1-3.5)
+
+**When:** the daemon runs it when no episode has arrived for 30 minutes and none ran in the last 20 hours. `noesis sleep` runs it on demand.
+
+**Input:** a digest of each session since the last sleep, built deterministically by the daemon, not by a model. It holds only the moments that suggest something was worth knowing:
+
+| Moment | Why it matters |
+|---|---|
+| A user prompt that corrects the agent ("no, use X", "that's wrong") | The strongest signal that something was not known |
+| Prediction mismatches (2.4: surprise tags episodes for replay) | The agent's model of the code was wrong |
+| A failure followed by a fix, with the edits between them | A pitfall and its remedy |
+| Evidence-gate blocks | The agent ended unchecked here |
+| Feedback notes (`fb:`, item 0) | The human named the problem |
+| Surfacings and the turn around them | So sleep can judge whether each memory was used |
+
+Each moment carries the place it happened at, plus a bounded transcript excerpt around it.
+
+**Model step:**
+- Runs in a fresh context, read-only, through the same dispatcher kinds as the feedback fixer (`codex`, `claude`, `command`).
+- It is also given the repo's `AGENTS.md` and `CLAUDE.md`, plus the existing memories at the same places.
+- It returns JSON, one entry per proposal: `add`, `rewrite <id>`, `merge <ids>`, `archive <id>`, or `judge <surfacing id> used|ignored|wrong`.
+
+**Validation, in the daemon, before anything is written:**
+- the output matches the schema
+- each place exists in the repo, or the glob matches at least one file
+- each verifier passes now
+- the text is short enough and comes out of redaction unchanged
+- no near-duplicate already exists at the same place
+
+Invalid output fails the run as a whole: nothing is written, the error is logged, and it appears in the sleep report. There are no partial writes.
+
+**Reshaping, deterministic:**
+- *Downscaling (3.3):* every sleep multiplies every weight by `decay` (default 0.85).
+- *Strengthening:* a passing verifier adds 0.05, and a surfacing judged `used` adds 0.3.
+- *Weakening:* a surfacing judged `wrong` sends the memory to `stale`, for a rewrite or archive next sleep.
+- *Archiving:* below 0.1, a memory is `archived`. Archived memories are kept for the eval, never deleted.
+
+**Reviewable output (3.5):**
+- Each run writes a memory diff (added, rewritten, archived, staled, each with its evidence) to `~/.noesis/sleep/<date>.md` and delivers it to agent-inbox.
+- `noesis memory` lists, shows, rejects and adds by hand.
+
+**Out of scope for item 2:**
+- recombination across episodes (3.4)
+- hierarchical summaries (4.5)
+- the JSONL episode log (D4)
+
+They come later, if the metric says memory pays.
+
+## 4. Verifiers (4.3, 4.4)
+
+Declarative only, evaluated by the daemon in-process:
+
+| Verifier | Holds when |
+|---|---|
+| `exists:<path>` | The path exists |
+| `contains:<path>:<regex>` | The file matches the regex |
+| `absent:<path>:<regex>` | The file does not match |
+
+**No shell commands.** A model writing commands that run unattended, again and again, is the kind of action P6 says must not happen without a deterministic guard, and a regex over a file covers most "this is still how the code is" claims.
+
+**Without a verifier:** a memory decays twice as fast. Its truth can only be maintained by being used.
+
+**Spaced verification (4.4):** sleep runs each memory's verifier when its `next_verify_at` is due. A pass doubles the interval, from 1 day up to 64; a failure marks the memory `stale`.
+
+## 5. Store
+
+New tables in `state.db`, with migrations in the existing episode store:
+- `memories`: the fields of section 1, plus `created_at`, `last_surfaced_at`, `next_verify_at`, `verify_interval_days`.
+- `surfacings`: `memory_id`, `session_id`, `prompt_id`, `episode_seq`, `arm` (`shown` or `withheld`), `before_first_edit`, `at`. Sleep later sets `judgment`.
+- `sleep_runs`: `started_at`, `finished_at`, `status`, the proposal counts, `error`, `diff_path`.
+
+The pure parts go in `crates/noesis-memory`:
+- place matching
+- selection
+- reshaping arithmetic
+- digest building
+- proposal validation
+
+They have no IO, so the eval can replay them.
+
+## 6. Measuring it
+
+**Withheld arm:**
+- Every selected surfacing is shown or withheld at random (`withhold_rate`, default 0.3), and both are recorded.
+- This is the item 1 shadow-block idea applied per surfacing. It gives a causal comparison on live work, which no replay of old transcripts can.
+
+**Per-turn outcomes compared between arms:**
+- gate blocks
+- failed checks after the surfacing
+- loop length before success
+- edits to the same place repeated within the turn
+- user corrections in the next prompt
+
+**Other metrics:**
+
+| Metric | Source |
+|---|---|
+| Precision: share of shown memories judged `used` | Sleep judgments; model-judged, so a supporting metric only |
+| Stale rate: share of recall checks that fail, and of memories rejected by the human | `surfacings`, `memories` |
+| Store size and tokens surfaced per session | `memories`, `surfacings` |
+| Proposals rejected by the human | `noesis memory reject` counts |
+| Recall on seeded facts | An eval fixture: memories seeded at known places, a scripted session walking into them |
+
+All of these are printed by `noesis eval memory --days N`.
+
+## 7. Ablation flags
+
+```toml
+[memory]
+surface = true          # 4.1: attach memories to tool calls
+verify_on_recall = true # 3.6: check before surfacing
+sleep = true            # 3.2: form and reshape memories offline
+decay = 0.85            # 3.3: 1.0 turns downscaling off
+withhold_rate = 0.3     # section 6: 0.0 shows everything
+max_per_call = 2
+max_chars_per_session = 2000
+```
+
+## 8. Build order
+
+Each slice ships on its own and can be measured before the next starts:
+
+1. **Store, hand-added memories, surfacing with the withheld arm, recall checks.**
+   - This is a tracer bullet: it measures whether a memory at a place changes the turn, using memories the human wrote with `noesis memory add`, before any model writes one.
+2. **Sleep forming memories.**
+   - Digest, model step, validation, diff to agent-inbox, `noesis memory reject`.
+3. **Reshaping.**
+   - Decay, judgments, spaced verification.
+4. **`noesis eval memory`** and the seeded-recall fixture.
+
+Before slice 1, `noesis eval memory-baseline [DIR...]` becomes the repo version of section 0's measurement, so it can be rerun and extended to Codex rollouts.
+
+## Open decisions
+
+- **Do sleep's new memories surface before the human reviews them?**
+  - Recommended: yes, as `probation` (starting weight 0.3, marked unreviewed in the diff), with `noesis memory reject` as the veto.
+  - If they wait for approval instead, memory only grows as fast as review attention, the scarcest resource, and the withheld arm stays empty.
+- **Which model runs sleep:** `codex` by default, as for the fixer, because it suits non-interactive background work. This is a config value, not a design choice.
+
+## Known risks
+
+- **The agent may ignore a surfaced memory, or obey a wrong one.**
+  - The withheld arm measures the first.
+  - Recall checks and `wrong` judgments limit the second.
+  - Neither prevents it.
+- **Regex verifiers check wording, not meaning.** A memory can pass its verifier and still be wrong.
+- **Precision depends on a model judging "used".** It informs weights, but never decides whether item 2 stays. The withheld arm decides that.
+- **Bash path extraction is heuristic.** A path built from variables or globs is missed, which loses a surfacing; it never surfaces a wrong one.

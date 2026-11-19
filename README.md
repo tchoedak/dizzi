@@ -65,7 +65,7 @@ Every tool call becomes an episode (`noesis episodes`). The model is asked to wr
 
 - [Inspiration](docs/inspiration.md) - the ideas, numbered, with the science behind each and the metric that decides it.
 - [System decisions](docs/decisions.md) - language, process shape, storage, phasing.
-- [Feedback loop](docs/feedback-loop.md) and [prediction loop](docs/prediction-loop.md) - designs for build items 0 and 1.
+- [Feedback loop](docs/feedback-loop.md), [prediction loop](docs/prediction-loop.md) and [memory](docs/memory.md) - designs for build items 0, 1 and 2.
 - [Architecture diagram](.vizeng/system.json) - editable with vizeng; text view in [system.model.md](.vizeng/system.model.md).
 - [Internal design](.vizeng/internals.json) - one card per abstraction (role, contract, effects, failures); text view in [internals.model.md](.vizeng/internals.model.md).
 
