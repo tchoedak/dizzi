@@ -117,7 +117,7 @@ paths: crates/noesis-episodes/src/predict.rs; crates/noesis-episodes/src/observe
 
 ## DoneEvidenceGate [Gate]
 group: runtime
-purpose: Block ending a turn whose code edits have no successful check or run after the last edit (2.6). The block asks for a check or an explicit 'unverified'; the host's loop guard allows the next stop. Edits count however they were made: a working-tree fingerprint change is an edit, and a check that changed files is not evidence for them. Open loops (5.3) not yet.
+purpose: Block ending a turn whose code edits have no successful check or run after the last edit (2.6). The block asks for a check or an explicit 'unverified'; the host's loop guard allows the next stop. Edits count however they were made: a working-tree fingerprint change is an edit, and a check that changed files is not evidence for them. A check's outcome is its own: when a pipe or a later command sets the shell line's exit status, the check is judged by its output's summary lines, else it is unknown and never evidence. Open loops (5.3) not yet.
 in: the turn's episodes (kind, outcome, tree fingerprint) + stop_hook_active; the final message is recorded, never used to allow
 out: Allow | Block + reason
 paths: crates/noesis-episodes/src/gate.rs; crates/noesis-episodes/src/evidence.rs; crates/noesis-episodes/src/tree.rs

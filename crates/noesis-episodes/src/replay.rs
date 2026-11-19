@@ -2,8 +2,10 @@
 //! evidence gate can be applied offline to past sessions (the D9 baseline).
 //!
 //! A turn starts at a human prompt and ends at the next one. Tool calls are
-//! joined to their results by id; a result with `is_error` is a failure.
-//! Sidechain (subagent) entries are skipped.
+//! joined to their results by id; a result with `is_error` is a failure,
+//! except that a check whose exit status was masked (`cargo test | tail`) is
+//! judged by its output, as live (see [`verification_outcome`]). Sidechain
+//! (subagent) entries are skipped.
 
 use std::collections::HashMap;
 
@@ -11,6 +13,7 @@ use serde_json::Value;
 
 use crate::evidence::{classify, CallKind};
 use crate::gate::TurnEvent;
+use crate::observe::{verification_outcome, Outcome};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Turn {
@@ -32,7 +35,8 @@ pub struct Replay {
 pub fn replay(jsonl: &str) -> Replay {
     let mut out = Replay::default();
     let mut current: Option<Turn> = None;
-    let mut calls: HashMap<String, CallKind> = HashMap::new();
+    // Each call's kind and, for Bash, its command.
+    let mut calls: HashMap<String, (CallKind, String)> = HashMap::new();
 
     for (idx, line) in jsonl.lines().enumerate() {
         if line.trim().is_empty() {
@@ -76,8 +80,15 @@ pub fn replay(jsonl: &str) -> Replay {
                     let id = b.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
                     let ok = b.get("is_error").and_then(Value::as_bool) != Some(true);
                     let event = match calls.remove(id) {
-                        Some(CallKind::CodeEdit) if ok => TurnEvent::CodeEdit,
-                        Some(CallKind::Verification(_)) => TurnEvent::Verification { ok },
+                        Some((CallKind::CodeEdit, _)) if ok => TurnEvent::CodeEdit,
+                        Some((CallKind::Verification(_), command)) => {
+                            let reported = if ok { Outcome::Ok } else { Outcome::Fail };
+                            let output = result_text(&b["content"]);
+                            TurnEvent::Verification {
+                                ok: verification_outcome(&command, reported, &output)
+                                    == Outcome::Ok,
+                            }
+                        }
                         _ => TurnEvent::Other,
                     };
                     turn.events.push(event);
@@ -102,7 +113,13 @@ pub fn replay(jsonl: &str) -> Replay {
                         Some("tool_use") => {
                             let id = b.get("id").and_then(Value::as_str).unwrap_or("");
                             let name = b.get("name").and_then(Value::as_str).unwrap_or("");
-                            calls.insert(id.to_string(), classify(name, &b["input"]));
+                            let input = &b["input"];
+                            let command = input
+                                .get("command")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            calls.insert(id.to_string(), (classify(name, input), command));
                         }
                         _ => {}
                     }
@@ -134,6 +151,20 @@ fn prompt_text(content: &Value) -> Option<String> {
     (!text.is_empty()).then(|| text.join("\n"))
 }
 
+/// A tool result's text: a string, or the text blocks of an array.
+fn result_text(content: &Value) -> String {
+    if let Some(s) = content.as_str() {
+        return s.to_string();
+    }
+    content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| b.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Excludes host-generated user entries: slash-command echoes, command output,
 /// stop-hook feedback (a continuation of the same turn), and `fb:` notes,
 /// which a hook blocks before the model sees them.
@@ -162,9 +193,42 @@ mod tests {
         assistant(json!([{"type": "tool_use", "id": id, "name": name, "input": input}]))
     }
     fn result(id: &str, is_error: bool) -> String {
+        result_with(id, is_error, json!("x"))
+    }
+    fn result_with(id: &str, is_error: bool, content: Value) -> String {
         user(
-            json!([{"type": "tool_result", "tool_use_id": id, "is_error": is_error, "content": "x"}]),
+            json!([{"type": "tool_result", "tool_use_id": id, "is_error": is_error, "content": content}]),
         )
+    }
+
+    #[test]
+    fn a_piped_check_counts_by_its_output_not_the_pipes_exit() {
+        let piped = json!({"command": "cargo test 2>&1 | tail -3"});
+        let t = [
+            user(json!("fix it")),
+            tool_use("a", "Edit", json!({"file_path": "a.rs"})),
+            result("a", false),
+            tool_use("b", "Bash", piped.clone()),
+            result_with("b", false, json!("test result: FAILED. 1 passed; 1 failed")),
+            tool_use("c", "Bash", piped.clone()),
+            result_with(
+                "c",
+                false,
+                json!([{"type": "text", "text": "test result: ok. 2 passed"}]),
+            ),
+            tool_use("d", "Bash", piped),
+            result_with("d", false, json!("done")),
+        ]
+        .join("\n");
+        assert_eq!(
+            replay(&t).turns[0].events,
+            [
+                CodeEdit,
+                Verification { ok: false },
+                Verification { ok: true },
+                Verification { ok: false }
+            ]
+        );
     }
 
     #[test]

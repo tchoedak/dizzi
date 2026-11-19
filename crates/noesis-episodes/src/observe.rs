@@ -1,10 +1,17 @@
 //! What a finished tool call showed. Claude Code reports a non-zero Bash exit
 //! by firing `PostToolUseFailure` with `error: "Exit code N\n..."` instead of
 //! `PostToolUse` (spike O5), so the outcome comes from the event name.
+//!
+//! The exit status is the shell line's, not the check's: `cargo test | tail`
+//! exits with `tail`'s status. When something after the check can set it
+//! ([`exit_status_masked`]), the outcome is read from the output's summary
+//! lines instead, and is `Unknown` when they say neither.
 
 use std::sync::OnceLock;
 
 use regex::Regex;
+
+use crate::evidence::exit_status_masked;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -87,6 +94,57 @@ impl TestCounts {
     }
 }
 
+/// The outcome of a verification command. The reported outcome stands
+/// unless the command's exit status may not be its own; then the output
+/// decides, and saying neither pass nor fail is `Unknown`, never evidence.
+pub fn verification_outcome(command: &str, reported: Outcome, output: &str) -> Outcome {
+    if !matches!(reported, Outcome::Ok | Outcome::Fail) || !exit_status_masked(command) {
+        return reported;
+    }
+    outcome_from_output(output).unwrap_or(Outcome::Unknown)
+}
+
+/// What a check's own summary lines say: `Fail` on any failure line, else
+/// `Ok` on a success line, else `None`. Failure wins because filtered
+/// output (`| tail`, `| grep`) may keep a passing binary's line next to a
+/// failing one's.
+pub fn outcome_from_output(output: &str) -> Option<Outcome> {
+    static FAIL: OnceLock<Regex> = OnceLock::new();
+    static PASS: OnceLock<Regex> = OnceLock::new();
+    let fail = FAIL.get_or_init(|| {
+        Regex::new(
+            r"(?mx)
+            \bFAILED\b                                   # cargo, pytest
+          | ^\s*(FAIL\b|---\ FAIL:)                     # go, jest, vitest
+          | ^error(\[E\d+\])?:                          # cargo, rustc, clippy
+          | \berror\ TS\d+                               # tsc
+          | (^|[^=\w.])[1-9]\d*\ (failed|failures?|errors?)\b  # pytest, rspec, mypy, jest
+          | ^Traceback\ \(most\ recent\ call\ last\)
+          | ^npm\ ERR!",
+        )
+        .expect("valid regex")
+    });
+    let pass = PASS.get_or_init(|| {
+        Regex::new(
+            r"(?mix)
+            test\ result:\ ok\.                         # cargo test
+          | (^|[^=\w.])[1-9]\d*\ (passed|passing)\b    # pytest, jest, mocha
+          | ^(ok\s+\S+|PASS\b)                          # go
+          | ^\s*Finished\b.*\btarget                     # cargo build, check, clippy
+          | \bno\ issues\ found\b                       # mypy
+          | \ball\ checks\ passed\b                     # ruff",
+        )
+        .expect("valid regex")
+    });
+    if fail.is_match(output) {
+        Some(Outcome::Fail)
+    } else if pass.is_match(output) {
+        Some(Outcome::Ok)
+    } else {
+        None
+    }
+}
+
 /// `N` from `Exit code N` at the start of a failure message.
 pub fn exit_code_from_error(error: &str) -> Option<i32> {
     error
@@ -160,6 +218,85 @@ mod tests {
             }
         );
         assert_eq!(test_counts("Compiling x"), TestCounts::default());
+    }
+
+    #[test]
+    fn a_masked_check_is_judged_by_its_output() {
+        let piped = "cargo test 2>&1 | tail -5";
+        let failed =
+            "test result: FAILED. 2 passed; 1 failed\nerror: test failed, to rerun pass `--lib`";
+        assert_eq!(
+            verification_outcome(piped, Outcome::Ok, failed),
+            Outcome::Fail
+        );
+        assert_eq!(
+            verification_outcome(piped, Outcome::Ok, "test result: ok. 5 passed; 0 failed"),
+            Outcome::Ok
+        );
+        // `| grep FAILED` exits 1 when nothing failed.
+        assert_eq!(
+            verification_outcome("cargo test | grep FAILED", Outcome::Fail, ""),
+            Outcome::Unknown
+        );
+        assert_eq!(
+            verification_outcome("./install.sh | grep done", Outcome::Ok, "done"),
+            Outcome::Unknown
+        );
+        // Unmasked: the exit status is the check's own and stands.
+        assert_eq!(
+            verification_outcome("cargo test", Outcome::Ok, "1 failed"),
+            Outcome::Ok
+        );
+        assert_eq!(
+            verification_outcome(piped, Outcome::Interrupted, "1 passed"),
+            Outcome::Interrupted
+        );
+    }
+
+    #[test]
+    fn summary_lines_of_common_checks_are_read() {
+        let fails = [
+            "test result: FAILED. 4 passed; 1 failed; 0 ignored",
+            "error: could not compile `x` (lib) due to 2 previous errors",
+            "error[E0425]: cannot find value `y` in this scope",
+            "FAILED tests/test_a.py::test_b - assert 1 == 2\n=== 1 failed, 3 passed in 0.1s ===",
+            "=== 2 errors in 0.3s ===",
+            "--- FAIL: TestX (0.00s)\nFAIL\tpkg/x\t0.01s",
+            "Tests:       1 failed, 9 passed, 10 total",
+            "src/a.ts(3,5): error TS2322: Type 'string' is not assignable",
+            "Found 3 errors in 2 files (checked 9 source files)",
+            "3 examples, 1 failure",
+            "Traceback (most recent call last):\n  File \"x.py\", line 1",
+            "Pytest: 1 failed, 2 passed",
+        ];
+        for out in fails {
+            assert_eq!(outcome_from_output(out), Some(Outcome::Fail), "{out}");
+        }
+        let passes = [
+            "test result: ok. 41 passed; 0 failed; 0 ignored",
+            "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.2s",
+            "=== 12 passed in 0.40s ===",
+            "ok  \tgithub.com/x/y\t0.012s",
+            "Tests:       10 passed, 10 total",
+            "  5 passing (12ms)",
+            "Success: no issues found in 4 source files",
+            "All checks passed!",
+            "Pytest: 1 passed",
+            // A pipeline's own tally: `96` belongs to `passed=`.
+            "test result: ok. 96 passed; 0 failed\nTOTAL passed=96 failed=0",
+        ];
+        for out in passes {
+            assert_eq!(outcome_from_output(out), Some(Outcome::Ok), "{out}");
+        }
+        for out in [
+            "",
+            "done",
+            "Compiling x v0.1.0",
+            "0 failed",
+            "warning: unused import",
+        ] {
+            assert_eq!(outcome_from_output(out), None, "{out}");
+        }
     }
 
     #[test]

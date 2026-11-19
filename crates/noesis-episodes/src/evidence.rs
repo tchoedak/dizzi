@@ -124,29 +124,176 @@ pub fn is_prose(path: &str) -> bool {
     prose_ext || prose_name
 }
 
-/// The verification class of a shell line: the first check in any segment,
-/// else the first run, else `None`. Segments are split on `&&`, `||`, `;`,
-/// `|` and newlines; heredoc bodies are data, not commands.
+/// The verification class of a shell line: the first check in any command,
+/// else the first run, else `None`. Commands are split on `&&`, `||`, `;`,
+/// `|`, `&` and newlines outside quotes; heredoc bodies are data, not
+/// commands.
 pub fn verification_class(command: &str) -> Option<String> {
     let body = strip_heredocs(command);
-    let segments: Vec<Vec<&str>> = body
-        .split(['\n', ';', '|', '&'])
-        .filter_map(command_words)
-        .collect();
-    segments
-        .iter()
-        .find_map(|w| check_class(w))
-        .or_else(|| segments.iter().find_map(|w| run_class(w)))
+    let list = command_list(&body);
+    verifying_index(&list).map(|(_, class)| class)
 }
 
 /// Each command in a shell line, as its words with assignments, wrappers and
 /// subshell parens removed, split the same way as `verification_class`.
 pub fn commands(command: &str) -> Vec<Vec<String>> {
     let body = strip_heredocs(command);
-    body.split(['\n', ';', '|', '&'])
-        .filter_map(command_words)
-        .map(|w| w.into_iter().map(str::to_string).collect())
+    command_list(&body)
+        .into_iter()
+        .map(|(w, _)| w.into_iter().map(str::to_string).collect())
         .collect()
+}
+
+/// Whether the shell line's exit status may belong to something other than
+/// its verification command, so the status cannot say whether the check
+/// passed. `cargo test | tail` exits with `tail`'s status, `cargo test; echo`
+/// with `echo`'s and `cargo test || true` always succeeds. A pipe is fine
+/// under `set -o pipefail` and `;` under `set -e`; `&&` passes a failure on.
+pub fn exit_status_masked(command: &str) -> bool {
+    let body = strip_heredocs(command);
+    let list = command_list(&body);
+    let Some((start, _)) = verifying_index(&list) else {
+        return false;
+    };
+    let before = &list[..start];
+    let pipefail = before.iter().any(|(w, _)| sets_option(w, "pipefail", None));
+    let errexit = before
+        .iter()
+        .any(|(w, _)| sets_option(w, "errexit", Some('e')));
+    list[start..].iter().any(|(words, sep)| match sep {
+        Sep::Pipe => !pipefail && (check_class(words).is_some() || run_class(words).is_some()),
+        Sep::Seq => !errexit,
+        Sep::Or | Sep::Background => true,
+        Sep::And | Sep::End => false,
+    })
+}
+
+/// The index and class of the command that makes a line a verification:
+/// the first check, else the first run.
+fn verifying_index(list: &[(Vec<&str>, Sep)]) -> Option<(usize, String)> {
+    list.iter()
+        .enumerate()
+        .find_map(|(i, (w, _))| check_class(w).map(|c| (i, c)))
+        .or_else(|| {
+            list.iter()
+                .enumerate()
+                .find_map(|(i, (w, _))| run_class(w).map(|c| (i, c)))
+        })
+}
+
+/// `set -o <name>`, or a short flag group with `flag` (`set -euo pipefail`).
+fn sets_option(words: &[&str], name: &str, flag: Option<char>) -> bool {
+    words.first() == Some(&"set")
+        && (words.contains(&name)
+            || flag.is_some_and(|f| {
+                words[1..]
+                    .iter()
+                    .any(|w| w.starts_with('-') && !w.starts_with("--") && w.contains(f))
+            }))
+}
+
+/// What follows a command in a shell list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sep {
+    /// `|` or `|&`.
+    Pipe,
+    And,
+    Or,
+    /// `;`, `;;` or a newline.
+    Seq,
+    Background,
+    /// The last command.
+    End,
+}
+
+/// The non-empty commands of a shell list with the separator after each.
+fn command_list(body: &str) -> Vec<(Vec<&str>, Sep)> {
+    let mut out: Vec<(Vec<&str>, Sep)> = split_list(body)
+        .into_iter()
+        .filter_map(|(seg, sep)| command_words(seg).map(|w| (w, sep)))
+        .collect();
+    if let Some(last) = out.last_mut() {
+        last.1 = Sep::End;
+    }
+    out
+}
+
+/// Splits a shell list at its separators, outside quotes and `$(...)`.
+/// Redirections (`2>&1`, `&>f`, `>|f`) are not separators.
+fn split_list(body: &str) -> Vec<(&str, Sep)> {
+    let b = body.as_bytes();
+    let mut out = Vec::new();
+    let (mut start, mut i) = (0, 0);
+    let (mut single, mut double, mut backtick) = (false, false, false);
+    let mut subst = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if single {
+            single = c != b'\'';
+            i += 1;
+            continue;
+        }
+        if c == b'\\' {
+            i += 2;
+            continue;
+        }
+        if double || backtick {
+            if (double && c == b'"') || (backtick && c == b'`') {
+                (double, backtick) = (false, false);
+            }
+            i += 1;
+            continue;
+        }
+        let next = b.get(i + 1).copied();
+        let prev = i.checked_sub(1).map(|p| b[p]);
+        let sep = match c {
+            b'\'' => {
+                single = true;
+                None
+            }
+            b'"' => {
+                double = true;
+                None
+            }
+            b'`' => {
+                backtick = true;
+                None
+            }
+            b'$' if next == Some(b'(') => {
+                subst += 1;
+                i += 2;
+                continue;
+            }
+            b'(' if subst > 0 => {
+                subst += 1;
+                None
+            }
+            b')' if subst > 0 => {
+                subst -= 1;
+                None
+            }
+            _ if subst > 0 => None,
+            b'|' if prev == Some(b'>') => None,
+            b'|' if next == Some(b'|') => Some((Sep::Or, 2)),
+            b'|' if next == Some(b'&') => Some((Sep::Pipe, 2)),
+            b'|' => Some((Sep::Pipe, 1)),
+            b'&' if next == Some(b'&') => Some((Sep::And, 2)),
+            b'&' if next == Some(b'>') || matches!(prev, Some(b'>' | b'<')) => None,
+            b'&' => Some((Sep::Background, 1)),
+            b';' if next == Some(b';') => Some((Sep::Seq, 2)),
+            b';' | b'\n' => Some((Sep::Seq, 1)),
+            _ => None,
+        };
+        if let Some((sep, len)) = sep {
+            out.push((&body[start..i], sep));
+            start = i + len;
+            i += len;
+        } else {
+            i += 1;
+        }
+    }
+    out.push((&body[start.min(b.len())..], Sep::End));
+    out
 }
 
 /// Drops the lines of `<<WORD` heredoc bodies, keeping the command line.
@@ -180,15 +327,14 @@ fn strip_heredocs(command: &str) -> String {
 /// A segment's words with assignments, wrappers and subshell parens removed;
 /// the first word is the program. `None` for an empty segment.
 fn command_words(segment: &str) -> Option<Vec<&str>> {
+    // Closing parens are trimmed last: `drop_assignments` counts them.
     let mut words: Vec<&str> = segment
         .split_whitespace()
-        .map(|w| w.trim_start_matches('(').trim_end_matches(')'))
+        .map(|w| w.trim_start_matches('('))
         .filter(|w| !w.is_empty())
         .collect();
-    // Leading `VAR=value` assignments and `cd x` are not the command.
-    while words.first().is_some_and(|w| is_assignment(w)) {
-        words.remove(0);
-    }
+    // Leading `VAR=value` assignments are not the command.
+    drop_assignments(&mut words);
     loop {
         let before = words.len();
         for wrapper in WRAPPERS {
@@ -196,13 +342,16 @@ fn command_words(segment: &str) -> Option<Vec<&str>> {
                 words.drain(..wrapper.len());
             }
         }
-        while words.first().is_some_and(|w| is_assignment(w)) {
-            words.remove(0);
-        }
+        drop_assignments(&mut words);
         if words.len() == before {
             break;
         }
     }
+    let words: Vec<&str> = words
+        .into_iter()
+        .map(|w| w.trim_end_matches(')'))
+        .filter(|w| !w.is_empty())
+        .collect();
     (!words.is_empty()).then_some(words)
 }
 
@@ -296,6 +445,28 @@ fn run_class(words: &[&str]) -> Option<String> {
     }
 }
 
+/// Removes leading `VAR=value` words, including a `$(...)` value that
+/// whitespace split into several words.
+fn drop_assignments(words: &mut Vec<&str>) {
+    while words.first().is_some_and(|w| is_assignment(w)) {
+        let mut depth = parens(words.remove(0));
+        while depth > 0 && !words.is_empty() {
+            depth += parens(words.remove(0));
+        }
+    }
+}
+
+/// Open minus closed parentheses in a word.
+fn parens(word: &str) -> i32 {
+    word.chars()
+        .map(|c| match c {
+            '(' => 1,
+            ')' => -1,
+            _ => 0,
+        })
+        .sum()
+}
+
 fn is_assignment(word: &str) -> bool {
     match word.split_once('=') {
         Some((name, _)) => {
@@ -321,6 +492,60 @@ mod tests {
                 vec!["cat", "<<EOF"],
             ]
         );
+    }
+
+    #[test]
+    fn separators_inside_quotes_substitutions_and_redirections_do_not_split() {
+        assert_eq!(
+            commands("cargo test 2>&1 | grep -E 'ok|FAILED' &>/dev/null"),
+            vec![
+                vec!["cargo", "test", "2>&1"],
+                vec!["grep", "-E", "'ok|FAILED'", "&>/dev/null"],
+            ]
+        );
+        assert_eq!(
+            commands("f=$(ls | head -1); echo \"a;b\" >| out"),
+            vec![vec!["echo", "\"a;b\"", ">|", "out"]]
+        );
+    }
+
+    #[test]
+    fn exit_status_is_masked_when_something_after_the_check_sets_it() {
+        for cmd in [
+            "cargo test 2>&1 | tail -20",
+            "cd r && cargo test --workspace 2>&1 | grep -E '^test result|FAILED'",
+            "cargo test |& tee log",
+            "cargo clippy -- -D warnings 2>&1 | head -5 && cargo test",
+            "cargo test; echo exit=$?",
+            "pytest -q || true",
+            "cargo test && echo ok || echo bad",
+            "cargo test\ngit status",
+            "./install.sh 2>&1 | grep done",
+            "set -e; cargo test | tail",
+            "set -o pipefail; cargo test; echo done",
+        ] {
+            assert!(exit_status_masked(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn exit_status_is_the_checks_own_otherwise() {
+        for cmd in [
+            "cargo test",
+            "cd r && cargo test 2>&1",
+            "cargo fmt --check && cargo clippy && cargo test",
+            "cargo build && git log | head -3",
+            "git diff | head; cargo test",
+            "set -o pipefail; cargo test 2>&1 | tail -20",
+            "set -euo pipefail\ncargo test | tail\ncargo clippy",
+            "set -e; cargo test; cargo clippy",
+            "cargo test 2>&1\n",
+            "python3 - <<'EOF'\nprint(1) | x; y\nEOF\npytest -q",
+            "echo 'a | b'; ls",
+            "ls | grep x; git status",
+        ] {
+            assert!(!exit_status_masked(cmd), "{cmd}");
+        }
     }
 
     #[test]
@@ -389,6 +614,8 @@ mod tests {
                 "node test",
             ),
             ("./install.sh && cargo test", "cargo test"),
+            ("X=$(pwd) cargo test", "cargo test"),
+            ("V=$(git rev-parse --short HEAD) pytest -q", "pytest"),
             // CI on the pushed commit, seen in the hand-labeled sample.
             (
                 "gh run watch 123 -R o/r --exit-status > /dev/null 2>&1",
