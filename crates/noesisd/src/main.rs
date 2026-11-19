@@ -14,9 +14,11 @@ use noesisd::config::Config;
 use noesisd::episodes::EpisodeService;
 use noesisd::feedback::dispatch;
 use noesisd::log;
+use noesisd::memory::MemoryService;
 use noesisd::server::{create_feedback, handle_conn, Ctx};
 use noesisd::store::episodes::EpisodeStore;
 use noesisd::store::feedback::FeedbackStore;
+use noesisd::store::memory::MemoryStore;
 use noesisd::util::private_dir;
 
 fn main() -> ExitCode {
@@ -41,14 +43,22 @@ fn run() -> Result<()> {
         log!("marked {recovered} interrupted note(s) needs-human");
     }
     let (wake, _dispatcher) = dispatch::spawn(store.clone(), cfg.clone());
+    let db = home.join("state.db");
+    let episode_store = Arc::new(EpisodeStore::open(&db)?);
     let episodes = Arc::new(EpisodeService::new(
-        EpisodeStore::open(&home.join("state.db"))?,
+        episode_store.clone(),
         cfg.prediction.clone(),
+    ));
+    let memory = Arc::new(MemoryService::new(
+        MemoryStore::open(&db)?,
+        episode_store,
+        cfg.memory.clone(),
     ));
     let ctx = Ctx {
         store: store.clone(),
         wake: wake.clone(),
         episodes,
+        memory,
     };
 
     let ingested = ingest_outbox(&home, &ctx)?;
@@ -72,11 +82,12 @@ fn run() -> Result<()> {
     let listener = UnixListener::bind(&sock).with_context(|| format!("bind {}", sock.display()))?;
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
     log!(
-        "listening on {} (repo {}, fixer {:?}, prediction {:?})",
+        "listening on {} (repo {}, fixer {:?}, prediction {:?}, memory {:?})",
         sock.display(),
         cfg.repo.display(),
         cfg.fixer,
-        cfg.prediction
+        cfg.prediction,
+        cfg.memory
     );
 
     for conn in listener.incoming() {

@@ -16,7 +16,7 @@ use noesis_client::{ClientError, DaemonClient};
 use noesis_contracts::{
     paths, rpc, CreateFeedbackResult, Episode, FeedbackAnchor, FeedbackNote, FeedbackSource,
     FeedbackStatus, GateReport, GateReportRequest, GetFeedback, ListEpisodes, ListFeedback,
-    NewFeedback, Pong, StatusUpdate,
+    ListMemories, Memory, MemoryRef, NewFeedback, NewMemory, Pong, StatusUpdate,
 };
 
 use crate::episode_hooks::HookKind;
@@ -46,6 +46,11 @@ enum Cmd {
         session: Option<String>,
         #[arg(long, default_value_t = 20)]
         limit: u32,
+    },
+    /// Place-indexed memories: add by hand, list, show, reject.
+    Memory {
+        #[command(subcommand)]
+        action: MemoryAction,
     },
     /// Offline evaluations over local session transcripts.
     Eval {
@@ -83,6 +88,40 @@ enum EvalWhat {
         #[arg(long, default_value_t = 14)]
         days: u32,
     },
+}
+
+#[derive(Subcommand)]
+enum MemoryAction {
+    /// Attach a memory to a place in the current repo. It surfaces when an
+    /// agent reads, edits or runs something there.
+    Add {
+        /// `path:<repo-relative path or glob>` or `cmd:<command prefix>`,
+        /// e.g. `path:src/store/*.rs` or `cmd:cargo test`.
+        #[arg(long)]
+        place: String,
+        /// Only surface when the tool output matches this regex
+        /// (case-insensitive), e.g. `database is locked`.
+        #[arg(long)]
+        cue: Option<String>,
+        /// A check that the memory still holds: `exists:<path>`,
+        /// `contains:<path>:<regex>` or `absent:<path>:<regex>`.
+        #[arg(long)]
+        verify: Option<String>,
+        /// The memory, at most 280 characters.
+        text: Vec<String>,
+    },
+    /// Memories of the current repo (or of every repo with --all-repos).
+    List {
+        #[arg(long)]
+        all_repos: bool,
+        /// Include rejected memories.
+        #[arg(long)]
+        rejected: bool,
+    },
+    /// One memory in full, with how often it was shown and withheld.
+    Show { id: String },
+    /// Veto a memory: it never surfaces again.
+    Reject { id: String },
 }
 
 #[derive(Subcommand)]
@@ -151,6 +190,7 @@ fn main() -> ExitCode {
         Cmd::Fb(args) => run_fb(args),
         Cmd::Status => run_status(),
         Cmd::Episodes { session, limit } => run_episodes(session, limit),
+        Cmd::Memory { action } => run_memory(action),
         Cmd::Eval {
             what:
                 EvalWhat::FalseDone {
@@ -271,6 +311,86 @@ fn run_eval_gate(days: u32) -> Result<ExitCode> {
     )?;
     eval::print_gate(&r, days);
     Ok(ExitCode::SUCCESS)
+}
+
+fn run_memory(action: MemoryAction) -> Result<ExitCode> {
+    let c = client()?;
+    let cwd = || -> Result<String> { Ok(std::env::current_dir()?.display().to_string()) };
+    match action {
+        MemoryAction::Add {
+            place,
+            cue,
+            verify,
+            text,
+        } => {
+            let text = text.join(" ");
+            if text.trim().is_empty() {
+                bail!(
+                    "usage: noesis memory add --place <place> [--cue RE] [--verify CHECK] <text>"
+                );
+            }
+            let m: Memory = c.call(
+                rpc::MEMORY_ADD,
+                &NewMemory {
+                    cwd: cwd()?,
+                    place,
+                    cue,
+                    text,
+                    verifier: verify,
+                },
+            )?;
+            println!("{} added at {} in {}", m.id, m.place, m.repo_id);
+        }
+        MemoryAction::List {
+            all_repos,
+            rejected,
+        } => {
+            let ms: Vec<Memory> = c.call(
+                rpc::MEMORY_LIST,
+                &ListMemories {
+                    cwd: if all_repos { None } else { Some(cwd()?) },
+                    include_rejected: rejected,
+                },
+            )?;
+            if ms.is_empty() {
+                println!("no memories");
+            }
+            for m in ms {
+                let text: String = m.text.chars().take(70).collect();
+                println!(
+                    "{}  {:<8} shown {:>3} withheld {:>3}  {}  {text}",
+                    m.id, m.state, m.shown, m.withheld, m.place
+                );
+            }
+        }
+        MemoryAction::Show { id } => {
+            let m: Memory = c.call(rpc::MEMORY_GET, &MemoryRef { id })?;
+            print_memory(&m);
+        }
+        MemoryAction::Reject { id } => {
+            let m: Memory = c.call(rpc::MEMORY_REJECT, &MemoryRef { id })?;
+            println!("{} rejected", m.id);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_memory(m: &Memory) {
+    println!("id:        {}", m.id);
+    println!("repo:      {}", m.repo_id);
+    println!("place:     {}", m.place);
+    if let Some(c) = &m.cue {
+        println!("cue:       {c}");
+    }
+    if let Some(v) = &m.verifier {
+        println!("verifier:  {v}");
+    }
+    println!(
+        "state:     {} (weight {:.2}, from {})",
+        m.state, m.weight, m.source
+    );
+    println!("surfaced:  shown {}, withheld {}", m.shown, m.withheld);
+    println!("text:      {}", m.text);
 }
 
 fn run_status() -> Result<ExitCode> {

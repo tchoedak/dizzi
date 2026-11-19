@@ -201,6 +201,17 @@ impl EpisodeStore {
         rows.collect::<rusqlite::Result<_>>().context("read stops")
     }
 
+    /// Summaries of a session's edit episodes (their paths), oldest first.
+    pub fn edit_summaries(&self, session_id: &str) -> Result<Vec<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT summary FROM episodes WHERE session_id = ?1 AND kind = 'edit' ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .context("read edit summaries")
+    }
+
     /// Most recent episodes, newest first, optionally for one session.
     pub fn recent(&self, session_id: Option<&str>, limit: u32) -> Result<Vec<Episode>> {
         let conn = self.lock()?;

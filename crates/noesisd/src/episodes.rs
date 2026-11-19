@@ -6,6 +6,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -65,12 +66,12 @@ struct Snapshot {
 }
 
 pub struct EpisodeService {
-    store: EpisodeStore,
+    store: Arc<EpisodeStore>,
     cfg: PredictionConfig,
 }
 
 impl EpisodeService {
-    pub fn new(store: EpisodeStore, cfg: PredictionConfig) -> Self {
+    pub fn new(store: Arc<EpisodeStore>, cfg: PredictionConfig) -> Self {
         Self { store, cfg }
     }
 
@@ -397,7 +398,7 @@ mod tests {
     fn service(cfg: PredictionConfig) -> (tempfile::TempDir, EpisodeService) {
         let dir = tempfile::tempdir().unwrap();
         let store = EpisodeStore::open(&dir.path().join("state.db")).unwrap();
-        (dir, EpisodeService::new(store, cfg))
+        (dir, EpisodeService::new(Arc::new(store), cfg))
     }
 
     fn ended(id: &str, tool: &str, input: Value, outcome: &str, output: &str) -> ToolEnded {

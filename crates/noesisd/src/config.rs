@@ -26,6 +26,8 @@ struct RawConfig {
     fixer: FixerConfig,
     #[serde(default)]
     prediction: PredictionConfig,
+    #[serde(default)]
+    memory: MemoryConfig,
 }
 
 fn default_base_branch() -> String {
@@ -96,6 +98,36 @@ impl Default for PredictionConfig {
     }
 }
 
+/// Build item 2 mechanisms, each an ablation flag (inspiration 15).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MemoryConfig {
+    /// Attach memories to the tool calls that walk into their place (4.1).
+    pub surface: bool,
+    /// Check a memory's verifier before surfacing it; a failure marks it
+    /// stale (3.6).
+    pub verify_on_recall: bool,
+    /// Share of selected memories withheld, to measure whether surfacing
+    /// helps (memory.md section 6). 0 shows everything.
+    pub withhold_rate: f64,
+    /// Memories surfaced (or withheld) per tool call.
+    pub max_per_call: u32,
+    /// Characters of memory text per session, both arms counted.
+    pub max_chars_per_session: u32,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            surface: true,
+            verify_on_recall: true,
+            withhold_rate: 0.3,
+            max_per_call: 2,
+            max_chars_per_session: 2000,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// The Noesis repository fixers work on.
@@ -108,6 +140,7 @@ pub struct Config {
     pub worktrees_dir: PathBuf,
     pub fixer: FixerConfig,
     pub prediction: PredictionConfig,
+    pub memory: MemoryConfig,
 }
 
 impl Config {
@@ -129,6 +162,12 @@ impl Config {
                 bail!("fixer.kind = \"command\" requires a non-empty argv");
             }
         }
+        if !(0.0..=1.0).contains(&raw.memory.withhold_rate) {
+            bail!(
+                "memory.withhold_rate must be between 0 and 1, got {}",
+                raw.memory.withhold_rate
+            );
+        }
         Ok(Config {
             repo,
             base_branch: raw.base_branch,
@@ -139,6 +178,7 @@ impl Config {
             worktrees_dir: raw.worktrees_dir.unwrap_or_else(|| home.join("worktrees")),
             fixer: raw.fixer,
             prediction: raw.prediction,
+            memory: raw.memory,
         })
     }
 
@@ -168,6 +208,33 @@ mod tests {
         assert_eq!(c.fixer, FixerConfig::Codex { model: None });
         assert_eq!(c.worktrees_dir, home.path().join("worktrees"));
         assert_eq!(c.prediction, PredictionConfig::default());
+        assert_eq!(c.memory, MemoryConfig::default());
+    }
+
+    #[test]
+    fn memory_flags_parse_and_the_rate_is_bounded() {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(
+            home.path().join("config.toml"),
+            "[memory]\nwithhold_rate = 0.0\nmax_per_call = 1\n",
+        )
+        .unwrap();
+        let m = Config::load(home.path()).unwrap().memory;
+        assert_eq!(m.withhold_rate, 0.0);
+        assert_eq!(m.max_per_call, 1);
+        assert!(m.surface && m.verify_on_recall);
+        for bad in [
+            "withhold_rate = 1.5",
+            "withhold_rate = -0.1",
+            "surfaces = false",
+        ] {
+            fs::write(
+                home.path().join("config.toml"),
+                format!("[memory]\n{bad}\n"),
+            )
+            .unwrap();
+            assert!(Config::load(home.path()).is_err(), "{bad}");
+        }
     }
 
     #[test]

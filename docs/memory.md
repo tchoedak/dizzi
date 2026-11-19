@@ -1,8 +1,26 @@
 # Place-indexed memory and sleep (build item 2)
 
-Status: **Design.** Nothing here is built yet.
+Status: **Slice 1 built** (section 8): hand-added memories surface on Claude Code and Codex, with the withheld arm and recall checks. Sleep (slices 2-3) and the report (slice 4) are design only.
 Ideas: [inspiration 3](inspiration.md#3-sleep-offline-consolidation) (sleep) and [4](inspiration.md#4-memory-that-is-cheap-to-carry) (place-indexed memory), under principles P1, P3 and P4.
 Storage follows [D4](decisions.md#d4-storage---proposed-sqlite--append-only-episode-logs). Hooks are the ones [spike O5](spikes/o5-hook-surface.md) verified.
+
+## Where the code is
+
+| Part | Path |
+|---|---|
+| Pure rules: places, globs, verifiers, remote normalization, ranking, the withheld draw, rendering | `crates/noesis-memory` |
+| Memory store (`memories`, `surfacings`) | `crates/noesisd/src/store/memory.rs` |
+| Orchestration: repo resolution, recall checks, recording, `noesis memory add` validation | `crates/noesisd/src/memory.rs` |
+| Hook path: the `episode.end` reply carries the episode's message, then the memory block | `crates/noesisd/src/server.rs` |
+| CLI | `noesis memory add / list / show / reject` |
+
+```sh
+noesis memory add --place 'path:crates/noesisd/src/store/*.rs' \
+  --verify 'contains:crates/noesisd/src/store/episodes.rs:fn add_column_if_missing' \
+  "Existing state.db files are never recreated: a new column needs add_column_if_missing() in open(), not just a SCHEMA edit."
+```
+
+`add` checks everything up front: the place must match a file in the repo, the cue must compile, the text must be at most 280 characters and contain no secret, and the verifier must hold now.
 
 **Deciding metric:** do surfaced memories change outcomes?
 - Measured by withholding a random share of surfacings and comparing the turns that got them with the turns that didn't (section 6).
@@ -58,7 +76,7 @@ Memories live in `~/.noesis/state.db`, never in the repo (D4).
 **Places a call walks into:**
 - `Read`, `Edit`, `Write`: `file_path`.
 - `apply_patch` (Codex): the paths in the patch.
-- `Bash`: its command class (as `evidence.rs` computes it), plus repo-relative paths found among its arguments. This covers `cat`, `sed -n`, `rg` and similar reads, which is how Codex reads files.
+- `Bash`: each command in the line (split and stripped of wrappers like `rtk` the same way `evidence.rs` does), plus repo-relative paths found among its arguments. A `cmd:` place matches a command that starts with its words. This covers `cat`, `sed -n`, `rg` and similar reads, which is how Codex reads files.
 
 **Why Post is early enough:**
 - Claude Code refuses an `Edit` of a file that wasn't read first, so a memory attached to a file arrives on the `Read`, before any edit.
@@ -70,14 +88,18 @@ Memories live in `~/.noesis/state.db`, never in the repo (D4).
 2. Skip any already surfaced in this session (habituation).
 3. Re-check on recall (3.6): run the candidate's verifier. If it fails, don't surface it; mark it `stale` for the next sleep.
 4. Rank by weight; take at most `max_per_call` (default 2) and at most `max_chars_per_session` (default 2000).
-5. Withhold step (section 6): each selected surfacing is withheld with probability `withhold_rate` and recorded as `withheld`.
+5. Withhold step (section 6): each selected surfacing is withheld with probability `withhold_rate` and recorded as `withheld`. The draw is a hash of the session and memory ids, so it is independent of the turn and stable when a hook is retried. Both arms count against the budgets, so selection is identical in each.
 
 **Format:** one block, tagged so the model and the transcript reader can tell it apart from tool output:
 
 ```
-noesis memory (crates/noesisd/src/store/episodes.rs):
-- Schema changes here need a migration in `migrate()`; existing state.db files are not recreated. [m-3f2a, verified]
+noesis memory (from earlier work in this repo):
+- Existing state.db files are never recreated: a new column needs add_column_if_missing() in open(), not just a SCHEMA edit. [m-dbc71c, path:crates/noesisd/src/store/*.rs]
 ```
+
+When the episode loop also has a message for the call (a prediction error), that message comes first and the memory block follows.
+
+**Failure policy:** not a safety path. If memory lookup fails, the error is logged and the call gets no memory; the episode is still recorded. A surfacing that cannot be recorded is not shown, so nothing reaches the model outside the measurement.
 
 ## 3. Sleep: forming and reshaping memories (3.1-3.5)
 
@@ -145,17 +167,14 @@ Declarative only, evaluated by the daemon in-process:
 
 ## 5. Store
 
-New tables in `state.db`, with migrations in the existing episode store:
-- `memories`: the fields of section 1, plus `created_at`, `last_surfaced_at`, `next_verify_at`, `verify_interval_days`.
-- `surfacings`: `memory_id`, `session_id`, `prompt_id`, `episode_seq`, `arm` (`shown` or `withheld`), `before_first_edit`, `at`. Sleep later sets `judgment`.
-- `sleep_runs`: `started_at`, `finished_at`, `status`, the proposal counts, `error`, `diff_path`.
+Tables in `state.db`, owned by `MemoryStore`:
+- `memories` (built): the fields of section 1, plus `created_at` and `updated_at`. Slice 3 adds `last_surfaced_at`, `next_verify_at` and `verify_interval_days`.
+- `surfacings` (built): `memory_id`, `session_id`, `prompt_id`, `tool_use_id`, `arm` (`shown` or `withheld`), `before_first_edit` (null for `cmd:` places), `chars`, `at`, and `judgment`, which sleep will set. At most one per memory per session.
+- `sleep_runs` (slice 2): `started_at`, `finished_at`, `status`, the proposal counts, `error`, `diff_path`.
 
-The pure parts go in `crates/noesis-memory`:
-- place matching
-- selection
-- reshaping arithmetic
-- digest building
-- proposal validation
+The pure parts live in `crates/noesis-memory`:
+- place matching and selection (built)
+- reshaping arithmetic, digest building and proposal validation (slices 2-3)
 
 They have no IO, so the eval can replay them.
 
@@ -186,22 +205,24 @@ All of these are printed by `noesis eval memory --days N`.
 
 ## 7. Ablation flags
 
+Built, in `~/.noesis/config.toml`:
+
 ```toml
 [memory]
 surface = true          # 4.1: attach memories to tool calls
 verify_on_recall = true # 3.6: check before surfacing
-sleep = true            # 3.2: form and reshape memories offline
-decay = 0.85            # 3.3: 1.0 turns downscaling off
-withhold_rate = 0.3     # section 6: 0.0 shows everything
+withhold_rate = 0.3     # section 6: 0.0 shows everything; must be in [0, 1]
 max_per_call = 2
 max_chars_per_session = 2000
 ```
+
+Added with their slices: `sleep = true` (3.2, slice 2) and `decay = 0.85` (3.3, slice 3; 1.0 turns downscaling off).
 
 ## 8. Build order
 
 Each slice ships on its own and can be measured before the next starts:
 
-1. **Store, hand-added memories, surfacing with the withheld arm, recall checks.**
+1. **Store, hand-added memories, surfacing with the withheld arm, recall checks.** Built 2026-11-19.
    - This is a tracer bullet: it measures whether a memory at a place changes the turn, using memories the human wrote with `noesis memory add`, before any model writes one.
 2. **Sleep forming memories.**
    - Digest, model step, validation, diff to agent-inbox, `noesis memory reject`.
@@ -209,13 +230,15 @@ Each slice ships on its own and can be measured before the next starts:
    - Decay, judgments, spaced verification.
 4. **`noesis eval memory`** and the seeded-recall fixture.
 
-Before slice 1, `noesis eval memory-baseline [DIR...]` becomes the repo version of section 0's measurement, so it can be rerun and extended to Codex rollouts.
+Still to do: `noesis eval memory-baseline [DIR...]`, the repo version of section 0's measurement, so it can be rerun and extended to Codex rollouts. It was planned before slice 1 but blocks nothing, so it ships separately.
 
-## Open decisions
+## Decided
 
-- **Do sleep's new memories surface before the human reviews them?**
-  - Recommended: yes, as `probation` (starting weight 0.3, marked unreviewed in the diff), with `noesis memory reject` as the veto.
-  - If they wait for approval instead, memory only grows as fast as review attention, the scarcest resource, and the withheld arm stays empty.
+- **Sleep's new memories surface before the human reviews them** (2026-11-19).
+  - They start as `probation` with weight 0.3, marked unreviewed in the diff.
+  - They become `active` once a surfacing is judged `used` or a verifier passes on a later sleep.
+  - `noesis memory reject` is the veto. A rejected memory never surfaces again, and its place and text are passed to later sleeps as an example of what not to propose.
+  - Why: waiting for approval would make memory grow only as fast as review attention, the scarcest resource, and leave the withheld arm empty.
 - **Which model runs sleep:** `codex` by default, as for the fixer, because it suits non-interactive background work. This is a config value, not a design choice.
 
 ## Known risks

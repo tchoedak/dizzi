@@ -363,6 +363,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "noesis-memory"
+version = "0.0.1"
+dependencies = [
+ "noesis-contracts",
+ "noesis-episodes",
+ "regex",
+ "serde_json",
+]
+
+[[package]]
 name = "noesisd"
 version = "0.0.1"
 dependencies = [
@@ -370,6 +380,7 @@ dependencies = [
  "noesis-client",
  "noesis-contracts",
  "noesis-episodes",
+ "noesis-memory",
  "regex",
  "rusqlite",
  "serde",
