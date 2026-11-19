@@ -19,6 +19,25 @@ pub struct Prediction {
     pub counts: TestCounts,
 }
 
+/// The claim the outcome is read from: the text up to the first `;` or `,`.
+/// What follows is detail, and a word like "failures" there is not a
+/// prediction that the command fails. A clause opening with a contrast
+/// ("but 2 tests fail") still belongs to the claim.
+fn leading_claim(text: &str) -> String {
+    const CONTRAST: [&str; 6] = ["but", "though", "although", "except", "yet", "however"];
+    let mut clauses = text.split([';', ',']);
+    let mut lead = clauses.next().unwrap_or_default().to_string();
+    for c in clauses {
+        let first = c.split_whitespace().next().unwrap_or_default();
+        if !CONTRAST.iter().any(|w| first.eq_ignore_ascii_case(w)) {
+            break;
+        }
+        lead.push(' ');
+        lead.push_str(c);
+    }
+    lead
+}
+
 pub fn parse_prediction(text: &str) -> Prediction {
     static OK: OnceLock<Regex> = OnceLock::new();
     static FAIL: OnceLock<Regex> = OnceLock::new();
@@ -45,12 +64,13 @@ pub fn parse_prediction(text: &str) -> Prediction {
         (Some(f), _) if f > 0 => Some(Outcome::Fail),
         (Some(0), _) | (None, Some(_)) => Some(Outcome::Ok),
         _ => {
-            let cleaned = negated.replace_all(text, " ");
+            let lead = leading_claim(text);
+            let cleaned = negated.replace_all(&lead, " ");
             match (ok.is_match(&cleaned), fail.is_match(&cleaned)) {
                 (true, false) => Some(Outcome::Ok),
                 (false, true) => Some(Outcome::Fail),
                 // A clean negation like "no errors" with nothing else is a pass.
-                (false, false) if negated.is_match(text) => Some(Outcome::Ok),
+                (false, false) if negated.is_match(&lead) => Some(Outcome::Ok),
                 _ => None,
             }
         }
@@ -197,6 +217,31 @@ mod tests {
         assert_eq!(outcome("2 failed, 10 passed"), Some(Outcome::Fail));
         assert_eq!(outcome("lists the files"), None);
         assert_eq!(outcome("passes or fails, not sure"), None);
+    }
+
+    #[test]
+    fn the_outcome_comes_from_the_leading_claim_not_the_detail() {
+        // A prediction about what the output will say mentions failures
+        // without predicting the command fails.
+        assert_eq!(
+            outcome("prints the counts; recurring failures are a minority"),
+            None
+        );
+        assert_eq!(
+            outcome("passes; the old failure is gone"),
+            Some(Outcome::Ok)
+        );
+        assert_eq!(
+            outcome("exit 0, warnings about errors.rs"),
+            Some(Outcome::Ok)
+        );
+        // A contrast stays part of the claim; this one says both, so no score.
+        assert_eq!(outcome("builds, but 2 tests fail"), None);
+        assert_eq!(outcome("fails, except on retry"), Some(Outcome::Fail));
+        // Test counts are still read from the whole text.
+        assert_eq!(outcome("builds; 2 failed in test_api"), Some(Outcome::Fail));
+        // A claim split by a comma loses its score rather than guessing.
+        assert_eq!(outcome("all tests, both suites, pass"), None);
     }
 
     #[test]
