@@ -15,7 +15,8 @@ use clap::{Args, Parser, Subcommand};
 use noesis_client::{ClientError, DaemonClient};
 use noesis_contracts::{
     paths, rpc, CreateFeedbackResult, Episode, FeedbackAnchor, FeedbackNote, FeedbackSource,
-    FeedbackStatus, GetFeedback, ListEpisodes, ListFeedback, NewFeedback, Pong, StatusUpdate,
+    FeedbackStatus, GateReport, GateReportRequest, GetFeedback, ListEpisodes, ListFeedback,
+    NewFeedback, Pong, StatusUpdate,
 };
 
 use crate::episode_hooks::HookKind;
@@ -74,6 +75,13 @@ enum EvalWhat {
         /// Projects to list, by number of turns with edits.
         #[arg(long, default_value_t = 15)]
         top: usize,
+    },
+    /// How the evidence gate behaved live: blocks, what blocked turns did
+    /// next, prediction accuracy and loop length. Reads noesisd's records.
+    Gate {
+        /// Look back this many days.
+        #[arg(long, default_value_t = 14)]
+        days: u32,
     },
 }
 
@@ -153,6 +161,9 @@ fn main() -> ExitCode {
                     top,
                 },
         } => run_eval_false_done(dirs, sample, sheet, labels, top),
+        Cmd::Eval {
+            what: EvalWhat::Gate { days },
+        } => run_eval_gate(days),
     };
     match res {
         Ok(code) => code,
@@ -244,6 +255,21 @@ fn run_eval_false_done(
         println!();
         eval::print_score(&eval::score(&report, &text)?);
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_eval_gate(days: u32) -> Result<ExitCode> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("system clock before 1970")?
+        .as_secs() as i64;
+    let r: GateReport = client()?.call(
+        rpc::GATE_REPORT,
+        &GateReportRequest {
+            since: now - i64::from(days) * 86_400,
+        },
+    )?;
+    eval::print_gate(&r, days);
     Ok(ExitCode::SUCCESS)
 }
 

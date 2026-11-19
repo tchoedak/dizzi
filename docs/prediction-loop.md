@@ -159,6 +159,21 @@ evidence_gate = true       # 2.6
 tree_changes = true        # count working-tree changes as edits (git fingerprint)
 ```
 
+## 6. Live record
+
+The baseline replays old transcripts; the live record measures the gate on the turns it actually runs on.
+- **What is stored:** every `Stop` writes a row to `stops` in `state.db`: the decision (`allow`, `block`, or `shadow-block`), its reason, whether the turn's edits were still unverified, whether the final message declared them unverified (from `last_assistant_message`, when the host sends it), and the turn's last episode at that moment, so later episodes are known to come after the decision.
+- **The ablation arm:** with `evidence_gate = false` the gate still evaluates the turn and records `shadow-block` where it would have blocked, then allows. Comparing what shadow-blocked turns did with what blocked turns did is the gate's effect.
+- **The final message is recorded, never trusted:** it is used only to count blocks that the message had already answered (see the sample above).
+
+`noesis eval gate [--days N]` (default 14) reports, over turns that reached `Stop` in the window:
+- **Blocks:** turns blocked, as a share of turns, and what they did next: ran a check and ended verified, ran checks but still ended unverified, said the change was unverified, or did nothing.
+- **Blocked although already declared:** the cost of not trusting declarations.
+- **Prediction accuracy (2.2):** checks that carried a `predict:` line, and how many of the scored ones were right.
+- **Loop length before success:** for turns with a failing check, the number of checks from the first failure to the first pass, as a median, and how many turns never passed.
+
+It reads `noesisd`'s records over the socket, so the daemon must be running. Only turns that reached `Stop` count; a session killed mid-turn leaves no stop row.
+
 ## Known gaps
 
 - **Subagent (sidechain) tool calls** are not part of the parent turn.

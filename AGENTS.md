@@ -9,9 +9,9 @@ Guidance for coding agents (including Noesis's own feedback fixers) working in t
 - `.vizeng/internals.model.md`: one card per abstraction (role, contract, effects, failures). Read the card before changing a module; keep names and roles consistent with it. If a change alters roles or relationships, update `.vizeng/internals.json` (vizeng) in the same change.
 - Crates:
   - `noesis-contracts`: shared data types and the JSON-RPC framing. Data only.
-  - `noesis-episodes`: pure episode rules (classification, predictions, the evidence gate, transcript replay, Codex rollout shapes), shared by noesisd and `noesis eval`. No IO.
+  - `noesis-episodes`: pure episode rules (classification, predictions, the evidence gate, the live gate report, transcript replay, Codex rollout shapes), shared by noesisd and `noesis eval`. No IO.
   - `noesis-client`: the only client of the noesisd Unix socket.
-  - `noesis-cli`: the `noesis` binary (hook entry points, `noesis fb`, `noesis episodes`, `noesis eval`, `noesis status`).
+  - `noesis-cli`: the `noesis` binary (hook entry points, `noesis fb`, `noesis episodes`, `noesis eval false-done`, `noesis eval gate`, `noesis status`).
   - `noesisd`: the daemon. Composition root in `src/main.rs`; feedback loop in `src/feedback/`.
 
 ## Commands

@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+noesis-contracts.workspace = true
 regex.workspace = true
 serde_json.workspace = true
 

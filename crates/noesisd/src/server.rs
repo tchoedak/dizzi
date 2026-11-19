@@ -9,8 +9,9 @@ use std::sync::Arc;
 use anyhow::Result;
 use noesis_contracts::rpc::{self, Request, Response, RpcError};
 use noesis_contracts::{
-    CreateFeedbackResult, FeedbackAnchor, FeedbackStatus, GetFeedback, ListEpisodes, ListFeedback,
-    NewFeedback, Pong, SessionStarted, StatusUpdate, StopRequested, ToolEnded,
+    CreateFeedbackResult, FeedbackAnchor, FeedbackStatus, GateReportRequest, GetFeedback,
+    ListEpisodes, ListFeedback, NewFeedback, Pong, SessionStarted, StatusUpdate, StopRequested,
+    ToolEnded,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -100,6 +101,9 @@ pub fn handle_line(line: &str, ctx: &Ctx) -> Response {
             .and_then(to_value),
         rpc::EPISODE_LIST => params::<ListEpisodes>(&req.params)
             .and_then(|p| ctx.episodes.list(&p).map_err(internal))
+            .and_then(to_value),
+        rpc::GATE_REPORT => params::<GateReportRequest>(&req.params)
+            .and_then(|p| ctx.episodes.report(&p).map_err(internal))
             .and_then(to_value),
         other => Err((rpc::METHOD_NOT_FOUND, format!("unknown method {other}"))),
     };

@@ -1,12 +1,13 @@
-//! EpisodeLogStore: sole owner of the `episodes` and `session_state` tables
-//! (inspiration 3.1, decision D4). One row per finished tool call, keyed by
-//! the host's tool_use_id.
+//! EpisodeLogStore: sole owner of the `episodes`, `stops` and
+//! `session_state` tables (inspiration 3.1, decision D4). One row per
+//! finished tool call, keyed by the host's tool_use_id, and one per evidence
+//! gate decision at `Stop`.
 
 use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use noesis_contracts::Episode;
+use noesis_contracts::{Episode, StopRecord};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::util::now_secs;
@@ -35,6 +36,18 @@ CREATE TABLE IF NOT EXISTS episodes (
     tree_base      TEXT
 );
 CREATE INDEX IF NOT EXISTS episodes_turn ON episodes(session_id, prompt_id, seq);
+CREATE TABLE IF NOT EXISTS stops (
+    seq            INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id     TEXT NOT NULL,
+    prompt_id      TEXT,
+    after_seq      INTEGER NOT NULL,
+    decision       TEXT NOT NULL,
+    reason         TEXT NOT NULL,
+    unverified     INTEGER NOT NULL,
+    declared       INTEGER,
+    at             INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS stops_at ON stops(at);
 CREATE TABLE IF NOT EXISTS session_state (
     session_id      TEXT PRIMARY KEY,
     mismatch_class  TEXT,
@@ -142,6 +155,50 @@ impl EpisodeStore {
         let rows = stmt.query_map(params![session_id, prompt_id], row_to_episode)?;
         rows.collect::<rusqlite::Result<_>>()
             .context("read turn episodes")
+    }
+
+    /// Records one gate decision. `at` and `after_seq` are filled in here.
+    pub fn insert_stop(&self, s: &StopRecord) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO stops (session_id, prompt_id, after_seq, decision, reason, unverified, \
+             declared, at) VALUES (?1, ?2, \
+             (SELECT COALESCE(MAX(seq), 0) FROM episodes WHERE session_id = ?1 AND prompt_id IS ?2), \
+             ?3, ?4, ?5, ?6, ?7)",
+            params![
+                s.session_id,
+                s.prompt_id,
+                s.decision,
+                s.reason,
+                s.unverified,
+                s.declared,
+                now_secs()
+            ],
+        )
+        .with_context(|| format!("insert stop for {}", s.session_id))?;
+        Ok(())
+    }
+
+    /// Gate decisions at or after `since` (unix seconds), oldest first.
+    pub fn stops_since(&self, since: i64) -> Result<Vec<StopRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT session_id, prompt_id, after_seq, decision, reason, unverified, declared, at \
+             FROM stops WHERE at >= ?1 ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![since], |r| {
+            Ok(StopRecord {
+                session_id: r.get(0)?,
+                prompt_id: r.get(1)?,
+                after_seq: r.get(2)?,
+                decision: r.get(3)?,
+                reason: r.get(4)?,
+                unverified: r.get(5)?,
+                declared: r.get(6)?,
+                at: r.get(7)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<_>>().context("read stops")
     }
 
     /// Most recent episodes, newest first, optionally for one session.
@@ -276,6 +333,35 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = EpisodeStore::open(&dir.path().join("state.db")).unwrap();
         (dir, s)
+    }
+
+    #[test]
+    fn stops_record_where_in_the_turn_they_came() {
+        let (_d, s) = open();
+        let stop = |prompt: &str| StopRecord {
+            session_id: "s1".into(),
+            prompt_id: Some(prompt.into()),
+            after_seq: -1,
+            decision: "block".into(),
+            reason: "unverified-edits".into(),
+            unverified: true,
+            declared: Some(false),
+            at: 0,
+        };
+        s.insert_stop(&stop("p1")).unwrap();
+        s.insert(&ep("t1", "p1", "edit")).unwrap();
+        s.insert(&ep("t2", "p2", "edit")).unwrap();
+        s.insert(&ep("t3", "p1", "verify")).unwrap();
+        s.insert_stop(&stop("p1")).unwrap();
+        let got = s.stops_since(0).unwrap();
+        assert_eq!(
+            got.iter().map(|r| r.after_seq).collect::<Vec<_>>(),
+            [0, 3],
+            "after_seq is the turn's last episode, ignoring other turns"
+        );
+        assert_eq!(got[1].declared, Some(false));
+        assert!(got[1].at > 0);
+        assert!(s.stops_since(i64::MAX).unwrap().is_empty());
     }
 
     #[test]

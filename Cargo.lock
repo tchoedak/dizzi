@@ -357,6 +357,7 @@ dependencies = [
 name = "noesis-episodes"
 version = "0.0.1"
 dependencies = [
+ "noesis-contracts",
  "regex",
  "serde_json",
 ]

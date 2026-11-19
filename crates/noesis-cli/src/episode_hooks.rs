@@ -72,6 +72,8 @@ struct HookInput {
     duration_ms: Option<u64>,
     #[serde(default)]
     stop_hook_active: bool,
+    /// `Stop` only: the message the turn ends on (spike O5).
+    last_assistant_message: Option<String>,
 }
 
 /// Returns the hook's stdout, or `None` for no output.
@@ -114,14 +116,7 @@ fn call(
             Ok(r.context.map(|c| add_context(event, &c)))
         }
         HookKind::Stop => {
-            let r: StopDecision = client.call(
-                rpc::SESSION_STOP,
-                &StopRequested {
-                    session_id: h.session_id.clone(),
-                    prompt_id: h.turn(),
-                    stop_hook_active: h.stop_hook_active,
-                },
-            )?;
+            let r: StopDecision = client.call(rpc::SESSION_STOP, &stop_requested(h))?;
             Ok(r.block_reason
                 .map(|reason| json!({"decision": "block", "reason": reason}).to_string()))
         }
@@ -212,6 +207,15 @@ fn tool_ended(
         cwd: h.cwd.clone(),
         transcript_path: h.transcript_path.clone(),
         host: h.is_codex().then(|| "codex".to_string()),
+    }
+}
+
+fn stop_requested(h: &HookInput) -> StopRequested {
+    StopRequested {
+        session_id: h.session_id.clone(),
+        prompt_id: h.turn(),
+        stop_hook_active: h.stop_hook_active,
+        last_message: h.last_assistant_message.clone(),
     }
 }
 
@@ -322,6 +326,19 @@ mod tests {
         let h = payload("exec-2");
         let t = tool_ended(&h, "PostToolUse", Some(codex_tool_result(&h)));
         assert_eq!((t.outcome.as_str(), t.exit_code), ("unknown", None));
+    }
+
+    #[test]
+    fn stop_carries_the_final_message_when_the_host_sends_one() {
+        let r = stop_requested(&input(json!({
+            "session_id": "s", "prompt_id": "p", "hook_event_name": "Stop",
+            "stop_hook_active": true, "last_assistant_message": "It is unverified."
+        })));
+        assert_eq!(r.prompt_id.as_deref(), Some("p"));
+        assert!(r.stop_hook_active);
+        assert_eq!(r.last_message.as_deref(), Some("It is unverified."));
+        let r = stop_requested(&input(json!({"session_id": "s", "turn_id": "t"})));
+        assert_eq!((r.prompt_id.as_deref(), r.last_message), (Some("t"), None));
     }
 
     #[test]
