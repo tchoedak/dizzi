@@ -48,6 +48,7 @@ Verified end to end with `codex exec`: a failing `pytest` was recorded as `verif
 - **Capture:** `SessionStart` adds an instruction asking for a `predict: <expectation>` line before each consequential Bash command.
 - **Read:** the line is read from the transcript after the call, joined by `tool_use_id`. If the call isn't in the transcript yet, the read is retried for up to 200 ms.
 - **Diff on structured fields only:** success or failure (from which hook fired), then the number of failed tests if both sides give one. No model judges matches.
+- **Predicted outcome:** read from the leading claim, the text before the first `;` or `,`. Clauses after it are detail, so `prints the counts; failures are rare` predicts nothing rather than failure. A clause opening with a contrast (`but`, `except`, ...) stays part of the claim. Test counts are read from the whole line.
 - **On a mismatch:** the Post hook adds `noesis prediction error: predicted success, observed exit 1 (...)` to the model's context.
 - **On repeated mismatches:** after `investigate_after` mismatches in a row on the same command class, the message switches to investigation mode.
 - **Deferred:** blocking edits while the model is lost (the `block_edits_when_lost` flag). It stays out until the advisory version has data showing it is needed.
