@@ -495,7 +495,7 @@
       "group": "habits",
       "card": {
         "role": "Adapter",
-        "purpose": "Sole runner of subprocesses: habit scripts and memory verifiers.",
+        "purpose": "Sole runner of subprocesses: habit scripts.",
         "does": [
           "run in repo cwd with timeout and output cap"
         ],
@@ -508,7 +508,8 @@
         ],
         "paths": [
           "crates/noesisd/src/exec.rs"
-        ]
+        ],
+        "notes": "Memory verifiers are declarative file checks evaluated in-process (memory.md section 4), never subprocesses."
       },
       "shape": "box",
       "w": 210,
@@ -555,21 +556,29 @@
       "group": "state",
       "card": {
         "role": "Store",
-        "purpose": "Memories keyed by location and cue, with verifiers and strength (4.1-4.4).",
+        "purpose": "Memories keyed by repo and place, with cue, verifier, weight and state; one surfacing row per memory per session, shown or withheld (4.1-4.4).",
         "owns": [
           "memories table",
-          "memory_locations index",
-          "memories_fts"
+          "surfacings table"
         ],
         "does": [
-          "recall(location, cue) via FTS5, ranked by strength"
+          "active memories of a repo",
+          "record a surfacing once per memory per session",
+          "shown/withheld counts"
         ],
         "effects": [
-          "SQLite"
+          "SQLite (state.db, WAL)"
+        ],
+        "never": [
+          "decide what surfaces"
+        ],
+        "fails": [
+          "SQLite error -> returned to MemoryOrchestrator, which logs it and surfaces nothing"
         ],
         "paths": [
           "crates/noesisd/src/store/memory.rs"
-        ]
+        ],
+        "notes": "Built (item 2 slice 1). Retrieval is place matching in MemoryRecallRules, not FTS5; FTS waits until precision data says places are not enough (D4)."
       },
       "w": 96,
       "h": 96,
@@ -936,9 +945,9 @@
       "group": "contracts",
       "card": {
         "role": "Contract",
-        "purpose": "Memory: claim, location keys, cue, verifier command, strength, last verified.",
+        "purpose": "Memory: claim text, repo id, place, cue regex, declarative verifier, weight, state, shown/withheld counts; plus NewMemory, ListMemories, MemoryRef.",
         "paths": [
-          "crates/noesis-contracts/src/memory.rs"
+          "crates/noesis-contracts/src/lib.rs"
         ]
       },
       "shape": "box",
@@ -1202,9 +1211,9 @@
       "group": "runtime",
       "card": {
         "role": "Source",
-        "purpose": "Fingerprint of the repo's changed source files after a tool call, so edits made through shell commands are seen.",
+        "purpose": "Git facts about the repo a tool call ran in: the changed-files fingerprint (so edits through shell commands are seen), the repo root, the origin URL and the file list (for memory repo ids and place validation).",
         "in": "cwd",
-        "out": "fingerprint | None outside git",
+        "out": "fingerprint | root | origin URL | files; None outside git",
         "effects": [
           "runs `git status` with GIT_OPTIONAL_LOCKS=0; reads changed files"
         ],
@@ -1241,6 +1250,73 @@
           "crates/noesis-episodes/src/report.rs"
         ],
         "notes": "Served by noesisd as gate.report; printed by `noesis eval gate`."
+      }
+    },
+    {
+      "id": "memory-orch",
+      "shape": "box",
+      "label": "MemoryOrchestrator",
+      "color": "purple",
+      "group": "runtime",
+      "card": {
+        "role": "Orchestrator",
+        "purpose": "Surface the memories attached to the places a finished tool call walked into, withholding a random share to measure the effect; add, list and reject memories by hand.",
+        "in": "ToolEnded (after the episode is recorded); NewMemory, ListMemories, MemoryRef",
+        "out": "memory block appended to the episode.end context",
+        "does": [
+          "resolve repo (cached per cwd)",
+          "find candidates by place and cue",
+          "re-check verifiers on recall; failure -> stale",
+          "apply per-call and per-session budgets",
+          "record the surfacing, then show it unless withheld",
+          "validate memory.add up front"
+        ],
+        "never": [
+          "fail the episode or the host session",
+          "show a surfacing it could not record",
+          "run a shell command to verify"
+        ],
+        "effects": [
+          "git via WorkingTreeSource",
+          "reads verifier files"
+        ],
+        "fails": [
+          "any error -> logged, no memory for this call"
+        ],
+        "invariants": [
+          "at most one surfacing per memory per session",
+          "both arms count against the budgets"
+        ],
+        "paths": [
+          "crates/noesisd/src/memory.rs",
+          "crates/noesisd/src/server.rs"
+        ],
+        "tests": [
+          "crates/noesisd/src/memory.rs",
+          "crates/noesisd/tests/memory_e2e.rs"
+        ]
+      }
+    },
+    {
+      "id": "memory-rules",
+      "shape": "box",
+      "label": "MemoryRecallRules",
+      "color": "green",
+      "group": "runtime",
+      "card": {
+        "role": "Transform",
+        "purpose": "Pure memory rules: which places a tool call walks into, place and glob matching, verifier parsing and checks over file contents, remote normalization, ranking, the withheld draw, rendering.",
+        "in": "tool name + input, repo root, cwd; memories; file contents",
+        "out": "walked places, matches, verdicts, the memory block",
+        "never": [
+          "read the store, the filesystem or git"
+        ],
+        "paths": [
+          "crates/noesis-memory/src"
+        ],
+        "tests": [
+          "crates/noesis-memory/src"
+        ]
       }
     }
   ],
@@ -1406,14 +1482,6 @@
       "arrow": "end"
     },
     {
-      "id": "e20",
-      "from": "pipeline",
-      "to": "memory-store",
-      "rel": "reads",
-      "label": "recall",
-      "arrow": "end"
-    },
-    {
       "id": "e21",
       "from": "pipeline",
       "to": "intention-store",
@@ -1435,15 +1503,6 @@
       "to": "caution-store",
       "rel": "writes",
       "label": "incidents",
-      "arrow": "end"
-    },
-    {
-      "id": "e24",
-      "from": "pipeline",
-      "to": "exec-adapter",
-      "rel": "calls",
-      "label": "recall verifier",
-      "style": "dotted",
       "arrow": "end"
     },
     {
@@ -1522,7 +1581,7 @@
     {
       "id": "e34",
       "from": "sleep-cycle",
-      "to": "exec-adapter",
+      "to": "memory-rules",
       "rel": "calls",
       "label": "verifiers",
       "arrow": "end"
@@ -1701,6 +1760,46 @@
       "to": "gate-report",
       "rel": "calls",
       "label": "turns + stops",
+      "arrow": "end"
+    },
+    {
+      "id": "m1",
+      "from": "noesisd-entry",
+      "to": "memory-orch",
+      "label": "ToolEnded, memory.*",
+      "rel": "calls",
+      "arrow": "end"
+    },
+    {
+      "id": "m2",
+      "from": "memory-orch",
+      "to": "memory-store",
+      "label": "memories, surfacings",
+      "rel": "calls",
+      "arrow": "end"
+    },
+    {
+      "id": "m3",
+      "from": "memory-orch",
+      "to": "memory-rules",
+      "label": "candidates",
+      "rel": "calls",
+      "arrow": "end"
+    },
+    {
+      "id": "m4",
+      "from": "memory-orch",
+      "to": "episode-store",
+      "label": "edited paths",
+      "rel": "calls",
+      "arrow": "end"
+    },
+    {
+      "id": "m5",
+      "from": "memory-orch",
+      "to": "worktree-source",
+      "label": "root, origin, files",
+      "rel": "calls",
       "arrow": "end"
     }
   ]

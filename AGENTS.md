@@ -10,8 +10,9 @@ Guidance for coding agents (including Noesis's own feedback fixers) working in t
 - Crates:
   - `noesis-contracts`: shared data types and the JSON-RPC framing. Data only.
   - `noesis-episodes`: pure episode rules (classification, predictions, the evidence gate, the live gate report, transcript replay, Codex rollout shapes), shared by noesisd and `noesis eval`. No IO.
+  - `noesis-memory`: pure place-indexed memory rules (places, globs, verifiers, selection, the withheld draw). No IO.
   - `noesis-client`: the only client of the noesisd Unix socket.
-  - `noesis-cli`: the `noesis` binary (hook entry points, `noesis fb`, `noesis episodes`, `noesis eval false-done`, `noesis eval gate`, `noesis status`).
+  - `noesis-cli`: the `noesis` binary (hook entry points, `noesis fb`, `noesis episodes`, `noesis eval false-done`, `noesis eval gate`, `noesis memory`, `noesis status`).
   - `noesisd`: the daemon. Composition root in `src/main.rs`; feedback loop in `src/feedback/`.
 
 ## Commands

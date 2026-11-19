@@ -75,6 +75,7 @@ paths: crates/noesisd/src/main.rs
 -> calls HabitRunOrchestrator (run habit)
 -> calls PlanPremortemOrchestrator (plan)
 -> calls FeedbackDispatchOrchestrator (FeedbackNote)
+-> calls MemoryOrchestrator (ToolEnded, memory.*)
 
 ## EventPipelineOrchestrator [Orchestrator]
 group: runtime
@@ -92,11 +93,9 @@ notes: Item 1 slice built as EpisodeService (episodes.rs): records episodes, sco
 -> calls PredictionDiffTransform (Prediction)
 -> calls DoneEvidenceGate (done claim)
 -> calls BudgetFatigueGate (usage)
--> reads PlaceMemoryStore (recall)
 -> writes IntentionStore (cues, loops)
 -> writes SessionLedgerStore (predictions, usage)
 -> writes CautionMarkerStore (incidents)
--> calls SubprocessExecAdapter (recall verifier) [weak]
 -> reads WorkingTreeSource (tree fingerprint)
 -> calls GateReportTransform (turns + stops)
 
@@ -191,11 +190,12 @@ paths: crates/noesisd/src/store/habits.rs
 
 ## SubprocessExecAdapter [Adapter]
 group: habits
-purpose: Sole runner of subprocesses: habit scripts and memory verifiers.
+purpose: Sole runner of subprocesses: habit scripts.
 does: run in repo cwd with timeout and output cap
 effects: process spawn; filesystem via child
 fails: timeout or non-zero exit -> ExecResult with status; never treated as success
 paths: crates/noesisd/src/exec.rs
+notes: Memory verifiers are declarative file checks evaluated in-process (memory.md section 4), never subprocesses.
 
 ## EpisodeLogStore [Store]
 group: state
@@ -209,11 +209,14 @@ notes: Built (item 1) as SQLite tables episodes, stops (one row per gate decisio
 
 ## PlaceMemoryStore [Store]
 group: state
-purpose: Memories keyed by location and cue, with verifiers and strength (4.1-4.4).
-owns: memories table; memory_locations index; memories_fts
-does: recall(location, cue) via FTS5, ranked by strength
-effects: SQLite
+purpose: Memories keyed by repo and place, with cue, verifier, weight and state; one surfacing row per memory per session, shown or withheld (4.1-4.4).
+owns: memories table; surfacings table
+does: active memories of a repo; record a surfacing once per memory per session; shown/withheld counts
+never: decide what surfaces
+effects: SQLite (state.db, WAL)
+fails: SQLite error -> returned to MemoryOrchestrator, which logs it and surfaces nothing
 paths: crates/noesisd/src/store/memory.rs
+notes: Built (item 2 slice 1). Retrieval is place matching in MemoryRecallRules, not FTS5; FTS waits until precision data says places are not enough (D4).
 
 ## IntentionStore [Store]
 group: state
@@ -239,7 +242,7 @@ paths: crates/noesisd/src/sleep/cycle.rs
 -> reads EpisodeLogStore (Episodes)
 -> calls ReplayPriorityTransform (Episodes)
 -> calls ModelProviderAdapter (consolidation)
--> calls SubprocessExecAdapter (verifiers)
+-> calls MemoryRecallRules (verifiers)
 -> calls MemoryDiffTransform (candidates)
 -> emits SleepDiffReviewSink (MemoryDiff)
 -> writes PlaceMemoryStore (approved diff)
@@ -333,8 +336,8 @@ notes: Not a contract yet: the prediction travels as text in Episode; its parsed
 
 ## MemoryRecordContract [Contract]
 group: contracts
-purpose: Memory: claim, location keys, cue, verifier command, strength, last verified.
-paths: crates/noesis-contracts/src/memory.rs
+purpose: Memory: claim text, repo id, place, cue regex, declarative verifier, weight, state, shown/withheld counts; plus NewMemory, ListMemories, MemoryRef.
+paths: crates/noesis-contracts/src/lib.rs
 
 ## AgentLoopOrchestrator [Orchestrator] (proposed)
 group: phase2
@@ -433,10 +436,10 @@ paths: crates/noesis-contracts/src/feedback.rs
 
 ## WorkingTreeSource [Source]
 group: runtime
-purpose: Fingerprint of the repo's changed source files after a tool call, so edits made through shell commands are seen.
+purpose: Git facts about the repo a tool call ran in: the changed-files fingerprint (so edits through shell commands are seen), the repo root, the origin URL and the file list (for memory repo ids and place validation).
 never: write to the repo or take index.lock
 in: cwd
-out: fingerprint | None outside git
+out: fingerprint | root | origin URL | files; None outside git
 effects: runs `git status` with GIT_OPTIONAL_LOCKS=0; reads changed files
 fails: git error -> logged, episode recorded without a fingerprint; the tool-based rule still applies
 paths: crates/noesisd/src/sources/worktree.rs
@@ -450,3 +453,29 @@ in: each turn's episodes + stop records
 out: GateReport (counts, median loop length)
 paths: crates/noesis-episodes/src/report.rs
 notes: Served by noesisd as gate.report; printed by `noesis eval gate`.
+
+## MemoryOrchestrator [Orchestrator]
+group: runtime
+purpose: Surface the memories attached to the places a finished tool call walked into, withholding a random share to measure the effect; add, list and reject memories by hand.
+does: resolve repo (cached per cwd); find candidates by place and cue; re-check verifiers on recall; failure -> stale; apply per-call and per-session budgets; record the surfacing, then show it unless withheld; validate memory.add up front
+never: fail the episode or the host session; show a surfacing it could not record; run a shell command to verify
+in: ToolEnded (after the episode is recorded); NewMemory, ListMemories, MemoryRef
+out: memory block appended to the episode.end context
+effects: git via WorkingTreeSource; reads verifier files
+fails: any error -> logged, no memory for this call
+invariants: at most one surfacing per memory per session; both arms count against the budgets
+paths: crates/noesisd/src/memory.rs; crates/noesisd/src/server.rs
+tests: crates/noesisd/src/memory.rs; crates/noesisd/tests/memory_e2e.rs
+-> calls PlaceMemoryStore (memories, surfacings)
+-> calls MemoryRecallRules (candidates)
+-> calls EpisodeLogStore (edited paths)
+-> calls WorkingTreeSource (root, origin, files)
+
+## MemoryRecallRules [Transform]
+group: runtime
+purpose: Pure memory rules: which places a tool call walks into, place and glob matching, verifier parsing and checks over file contents, remote normalization, ranking, the withheld draw, rendering.
+never: read the store, the filesystem or git
+in: tool name + input, repo root, cwd; memories; file contents
+out: walked places, matches, verdicts, the memory block
+paths: crates/noesis-memory/src
+tests: crates/noesis-memory/src

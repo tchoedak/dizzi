@@ -54,6 +54,37 @@ pub fn repo_root(cwd: &Path) -> Result<Option<PathBuf>> {
     Ok((!root.is_empty()).then(|| PathBuf::from(root)))
 }
 
+/// The `origin` remote URL, or `None` when the repo has no `origin`.
+pub fn origin_url(root: &Path) -> Result<Option<String>> {
+    let out = git(root, &["config", "--get", "remote.origin.url"])?;
+    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    // `git config --get` exits 1 when the key is unset; anything else failed.
+    match out.status.code() {
+        Some(0) => Ok((!url.is_empty()).then_some(url)),
+        Some(1) => Ok(None),
+        _ => bail!(
+            "git config in {} failed: {}",
+            root.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+}
+
+/// Tracked and untracked (not ignored) files, repo-relative.
+pub fn files(root: &Path) -> Result<Vec<String>> {
+    let out = git_ok(
+        root,
+        &[
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ],
+    )?;
+    Ok(nul_paths(&out))
+}
+
 /// The commit checked out now, or the empty tree in a repo with no commits.
 pub fn head(root: &Path) -> Result<String> {
     let out = git(root, &["rev-parse", "--verify", "-q", "HEAD"])?;

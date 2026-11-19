@@ -10,8 +10,8 @@ use anyhow::Result;
 use noesis_contracts::rpc::{self, Request, Response, RpcError};
 use noesis_contracts::{
     CreateFeedbackResult, FeedbackAnchor, FeedbackStatus, GateReportRequest, GetFeedback,
-    ListEpisodes, ListFeedback, NewFeedback, Pong, SessionStarted, StatusUpdate, StopRequested,
-    ToolEnded,
+    HookContext, ListEpisodes, ListFeedback, ListMemories, MemoryRef, NewFeedback, NewMemory, Pong,
+    SessionStarted, StatusUpdate, StopRequested, ToolEnded,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -19,6 +19,7 @@ use serde_json::Value;
 use crate::episodes::EpisodeService;
 use crate::feedback::dispatch::snapshot_path;
 use crate::log;
+use crate::memory::MemoryService;
 use crate::sources::claude_transcript::{read_last_turns, render};
 use crate::store::feedback::FeedbackStore;
 use crate::util::write_private;
@@ -28,6 +29,7 @@ pub struct Ctx {
     pub store: Arc<FeedbackStore>,
     pub wake: Sender<()>,
     pub episodes: Arc<EpisodeService>,
+    pub memory: Arc<MemoryService>,
 }
 
 pub fn handle_conn(stream: UnixStream, ctx: &Ctx) {
@@ -94,7 +96,7 @@ pub fn handle_line(line: &str, ctx: &Ctx) -> Response {
             .map(|p| ctx.episodes.session_start(&p))
             .and_then(to_value),
         rpc::EPISODE_END => params::<ToolEnded>(&req.params)
-            .and_then(|p| ctx.episodes.tool_ended(p).map_err(internal))
+            .and_then(|p| tool_ended(ctx, p).map_err(internal))
             .and_then(to_value),
         rpc::SESSION_STOP => params::<StopRequested>(&req.params)
             .and_then(|p| ctx.episodes.stop(&p).map_err(internal))
@@ -105,6 +107,24 @@ pub fn handle_line(line: &str, ctx: &Ctx) -> Response {
         rpc::GATE_REPORT => params::<GateReportRequest>(&req.params)
             .and_then(|p| ctx.episodes.report(&p).map_err(internal))
             .and_then(to_value),
+        rpc::MEMORY_ADD => params::<NewMemory>(&req.params)
+            .and_then(|p| ctx.memory.add(&p).map_err(internal))
+            .and_then(to_value),
+        rpc::MEMORY_LIST => params::<ListMemories>(&req.params)
+            .and_then(|p| ctx.memory.list(&p).map_err(internal))
+            .and_then(to_value),
+        rpc::MEMORY_GET => params::<MemoryRef>(&req.params).and_then(|p| {
+            match ctx.memory.get(&p.id).map_err(internal)? {
+                Some(m) => to_value(m),
+                None => Err((rpc::NOT_FOUND, format!("no memory with id {}", p.id))),
+            }
+        }),
+        rpc::MEMORY_REJECT => params::<MemoryRef>(&req.params).and_then(|p| {
+            match ctx.memory.reject(&p.id).map_err(internal)? {
+                Some(m) => to_value(m),
+                None => Err((rpc::NOT_FOUND, format!("no memory with id {}", p.id))),
+            }
+        }),
         other => Err((rpc::METHOD_NOT_FOUND, format!("unknown method {other}"))),
     };
     match result {
@@ -116,6 +136,20 @@ pub fn handle_line(line: &str, ctx: &Ctx) -> Response {
         },
         Err((code, message)) => error(id, code, message),
     }
+}
+
+/// Records the episode, then adds any memory attached to the places the
+/// call walked into, after the episode's own context.
+fn tool_ended(ctx: &Ctx, t: ToolEnded) -> Result<HookContext> {
+    // The episode first, so an edit of the place counts as before the
+    // memory arrived.
+    let episode = ctx.episodes.tool_ended(t.clone())?;
+    let memory = ctx.memory.on_tool_ended(&t);
+    let context = match (episode.context, memory) {
+        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+        (a, b) => a.or(b),
+    };
+    Ok(HookContext { context })
 }
 
 type RpcResult<T> = std::result::Result<T, (i64, String)>;

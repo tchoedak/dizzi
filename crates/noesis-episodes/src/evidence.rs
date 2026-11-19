@@ -139,6 +139,16 @@ pub fn verification_class(command: &str) -> Option<String> {
         .or_else(|| segments.iter().find_map(|w| run_class(w)))
 }
 
+/// Each command in a shell line, as its words with assignments, wrappers and
+/// subshell parens removed, split the same way as `verification_class`.
+pub fn commands(command: &str) -> Vec<Vec<String>> {
+    let body = strip_heredocs(command);
+    body.split(['\n', ';', '|', '&'])
+        .filter_map(command_words)
+        .map(|w| w.into_iter().map(str::to_string).collect())
+        .collect()
+}
+
 /// Drops the lines of `<<WORD` heredoc bodies, keeping the command line.
 fn strip_heredocs(command: &str) -> String {
     let mut out = Vec::new();
@@ -299,6 +309,19 @@ fn is_assignment(word: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn commands_split_and_strip_wrappers() {
+        assert_eq!(
+            commands("cd /r && FOO=1 rtk cargo test -p x | tail -5\ncat <<EOF\nrm -rf /\nEOF"),
+            vec![
+                vec!["cd", "/r"],
+                vec!["cargo", "test", "-p", "x"],
+                vec!["tail", "-5"],
+                vec!["cat", "<<EOF"],
+            ]
+        );
+    }
 
     #[test]
     fn edits_to_code_count_and_prose_does_not() {

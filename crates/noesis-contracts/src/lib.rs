@@ -304,6 +304,54 @@ pub struct ListEpisodes {
     pub limit: u32,
 }
 
+/// One place-indexed memory (inspiration 4.1): a short claim, true at the
+/// place it is attached to and, when it has a verifier, checkable there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Memory {
+    pub id: String,
+    /// Normalized remote URL, else the repo root path (D4).
+    pub repo_id: String,
+    /// `path:<repo-relative path or glob>` or `cmd:<command prefix>`.
+    pub place: String,
+    /// Regex the tool output must also match for the memory to surface.
+    pub cue: Option<String>,
+    pub text: String,
+    /// `exists:<path>`, `contains:<path>:<regex>` or `absent:<path>:<regex>`.
+    pub verifier: Option<String>,
+    pub weight: f64,
+    /// `active`, `stale` (its verifier failed) or `rejected`.
+    pub state: String,
+    /// `human` for memories added with `noesis memory add`.
+    pub source: String,
+    pub created_at: i64,
+    /// Surfacings shown to the model, and withheld for comparison.
+    pub shown: u64,
+    pub withheld: u64,
+}
+
+/// `noesis memory add`. The repo is the one containing `cwd`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewMemory {
+    pub cwd: String,
+    pub place: String,
+    pub cue: Option<String>,
+    pub text: String,
+    pub verifier: Option<String>,
+}
+
+/// Memories of the repo containing `cwd`, or of every repo when `cwd` is
+/// absent. Rejected memories only with `include_rejected`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListMemories {
+    pub cwd: Option<String>,
+    pub include_rejected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryRef {
+    pub id: String,
+}
+
 /// JSON-RPC 2.0 framing: one JSON object per line over the Unix socket.
 pub mod rpc {
     use serde::{Deserialize, Serialize};
@@ -321,6 +369,10 @@ pub mod rpc {
     pub const EPISODE_END: &str = "episode.end";
     pub const EPISODE_LIST: &str = "episode.list";
     pub const GATE_REPORT: &str = "gate.report";
+    pub const MEMORY_ADD: &str = "memory.add";
+    pub const MEMORY_LIST: &str = "memory.list";
+    pub const MEMORY_GET: &str = "memory.get";
+    pub const MEMORY_REJECT: &str = "memory.reject";
 
     pub const PARSE_ERROR: i64 = -32700;
     pub const METHOD_NOT_FOUND: i64 = -32601;
