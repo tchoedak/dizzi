@@ -42,15 +42,23 @@ pub fn withheld(session_id: &str, memory_id: &str, rate: f64) -> bool {
     draw < rate.clamp(0.0, 1.0)
 }
 
-/// The block added to the model's context. Each line names the place it is
-/// attached to and the memory's id.
-pub fn render(shown: &[(&str, &str, &str)]) -> Option<String> {
+/// The block added to the model's context. Each line names the memory's
+/// id and place, and says when the human has not reviewed it yet.
+pub fn render(shown: &[Memory]) -> Option<String> {
     if shown.is_empty() {
         return None;
     }
     let mut out = String::from("noesis memory (from earlier work in this repo):");
-    for (place, text, id) in shown {
-        out.push_str(&format!("\n- {text} [{id}, {place}]"));
+    for m in shown {
+        let unreviewed = if m.state == "probation" {
+            ", unreviewed"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "\n- {} [{}, {}{unreviewed}]",
+            m.text, m.id, m.place
+        ));
     }
     Some(out)
 }
@@ -73,6 +81,7 @@ mod tests {
             created_at,
             shown: 0,
             withheld: 0,
+            evidence: vec![],
         }
     }
 
@@ -104,11 +113,16 @@ mod tests {
     }
 
     #[test]
-    fn rendering_names_place_and_id() {
+    fn rendering_names_place_and_id_and_marks_unreviewed() {
         assert_eq!(render(&[]), None);
+        let mut m = mem("m-1", 1.0, 0);
+        m.text = "Use the pool.".into();
+        let mut p = mem("m-2", 0.3, 0);
+        p.text = "Close it.".into();
+        p.state = "probation".into();
         assert_eq!(
-            render(&[("path:a.rs", "Use the pool.", "m-1")]).unwrap(),
-            "noesis memory (from earlier work in this repo):\n- Use the pool. [m-1, path:a.rs]"
+            render(&[m, p]).unwrap(),
+            "noesis memory (from earlier work in this repo):\n- Use the pool. [m-1, path:a.rs]\n- Close it. [m-2, path:a.rs, unreviewed]"
         );
     }
 }

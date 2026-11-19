@@ -3,7 +3,10 @@
 //! memory still holds, and which ones to surface. Pure rules shared by
 //! noesisd and the eval; no IO.
 
+pub mod diff;
+pub mod digest;
 pub mod place;
+pub mod proposal;
 pub mod repo;
 pub mod surface;
 pub mod verifier;

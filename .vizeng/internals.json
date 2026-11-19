@@ -644,26 +644,34 @@
       "group": "sleep",
       "card": {
         "role": "Orchestrator",
-        "purpose": "Offline replay of episodes into derived state (3.2-3.5, 4.4).",
+        "purpose": "Offline consolidation of recent sessions into memories (3.1, 3.2, 3.5): gather, digest per repo, ask a read-only agent, check, write, report.",
+        "in": "episodes, gate stops, transcripts (prompts), feedback notes since the last completed run",
+        "out": "probation memories; a memory diff delivered to agent-inbox (topic noesis-sleep); a sleep_runs row",
         "does": [
-          "prioritize episodes",
-          "extract candidates via model",
-          "run due verifiers",
-          "build MemoryDiff",
-          "emit for review",
-          "apply approved diff",
-          "decay caution and compile habits"
+          "run when idle 30 min and none in 20 h, or on `noesis sleep`",
+          "digest at most 3 repos, redacted",
+          "launch the sleeper read-only with noesis hooks off",
+          "check every proposal; drop failures with reasons",
+          "write each repo's accepted memories in one transaction",
+          "deliver every run's diff, including empty and failed runs"
         ],
         "never": [
-          "run during an active session's hook path",
-          "apply an unreviewed diff when review is required"
+          "run on a hook path",
+          "write a proposal that failed a check",
+          "let its own sessions record episodes or get memories"
         ],
         "fails": [
-          "any step error -> whole cycle aborted, no partial diff, status visible in `noesis status`"
+          "sleeper failure, timeout or invalid answer -> nothing written for that repo, run failed, window not moved",
+          "gather error -> run recorded failed",
+          "delivery failure -> recorded on the run"
         ],
         "paths": [
-          "crates/noesisd/src/sleep/cycle.rs"
-        ]
+          "crates/noesisd/src/sleep.rs"
+        ],
+        "tests": [
+          "crates/noesisd/src/sleep.rs"
+        ],
+        "notes": "Slice 2 forms memories only. Judging surfacings, rewrite/merge/archive, decay and spaced verification are slice 3 (memory.md section 3)."
       },
       "shape": "box",
       "w": 210,
@@ -678,12 +686,17 @@
       "group": "sleep",
       "card": {
         "role": "Transform",
-        "purpose": "Order episodes by surprise x likely reuse (3.2).",
-        "in": "EpisodeContract list",
-        "out": "ranked episode ids",
+        "purpose": "The sleep digest: the moments worth replaying per session (prediction errors, fail-then-fix loops, gate blocks, the human's prompts, feedback notes), each with a citable reference; sessions with the most signals first (3.2).",
+        "in": "steps, blocks, prompts, notes, existing and rejected memories",
+        "out": "digest text + its references",
+        "never": [
+          "read the store or the filesystem"
+        ],
         "paths": [
-          "crates/noesisd/src/sleep/priority.rs"
-        ]
+          "crates/noesis-memory/src/digest.rs",
+          "crates/noesis-episodes/src/prompts.rs"
+        ],
+        "notes": "Ranking is by signal count, not yet surprise x likely reuse."
       },
       "shape": "box",
       "w": 210,
@@ -698,15 +711,17 @@
       "group": "sleep",
       "card": {
         "role": "Transform",
-        "purpose": "Combine extracted candidates, verifier results and decay into a reviewable diff (3.3, 3.5).",
-        "in": "candidates + verifier results + current memories",
-        "out": "MemoryDiff {add, strengthen, weaken, delete, conflicts}",
+        "purpose": "Check proposals (place, verifier, evidence, length, duplicates) and render the reviewable memory diff (3.5).",
+        "in": "model answer + digest references + repo files + current memories",
+        "out": "accepted proposals, dropped with reasons; diff markdown and summary",
         "never": [
-          "auto-resolve conflicts; they are listed for review"
+          "read the store or the filesystem"
         ],
         "paths": [
-          "crates/noesisd/src/sleep/diff.rs"
-        ]
+          "crates/noesis-memory/src/proposal.rs",
+          "crates/noesis-memory/src/diff.rs"
+        ],
+        "notes": "Strengthen/weaken/delete arrive with slice 3."
       },
       "shape": "box",
       "w": 210,
@@ -739,15 +754,17 @@
       "group": "sleep",
       "card": {
         "role": "Sink",
-        "purpose": "Write each sleep cycle's MemoryDiff for human review.",
+        "purpose": "Write each sleep run's memory diff and deliver it to agent-inbox.",
         "effects": [
-          "~/.noesis/sleep/<cycle>.md and .json"
+          "~/.noesis/sleep/<date>-<run>.md (0600)",
+          "agent-inbox emit --topic noesis-sleep"
         ],
         "fails": [
-          "write failure -> cycle aborted"
+          "write failure -> run error",
+          "emit failure -> recorded on the run, never dropped"
         ],
         "paths": [
-          "crates/noesisd/src/sleep/sink.rs"
+          "crates/noesisd/src/sleep.rs"
         ]
       },
       "shape": "box",
@@ -1153,9 +1170,11 @@
       "group": "feedback",
       "card": {
         "role": "Adapter",
-        "purpose": "Sole launcher of headless coding agents for fixer runs.",
+        "purpose": "Sole launcher of headless coding agents: fixer runs (workspace-write in a worktree) and sleep runs (read-only in the repo, noesis hooks off).",
         "does": [
-          "run `codex exec` (default) or `claude -p` in a worktree with budget and timeout"
+          "run `codex exec` (default) or `claude -p` with a timeout",
+          "fixers: workspace-write in a worktree",
+          "sleepers: `codex exec -s read-only --ephemeral --output-schema`, or `claude -p` with Read, Grep, Glob only"
         ],
         "effects": [
           "process spawn",
@@ -1567,15 +1586,15 @@
       "from": "sleep-cycle",
       "to": "replay-priority",
       "rel": "calls",
-      "label": "Episodes",
+      "label": "steps, prompts",
       "arrow": "end"
     },
     {
       "id": "e33",
       "from": "sleep-cycle",
-      "to": "model-adapter",
+      "to": "fixer-adapter",
       "rel": "calls",
-      "label": "consolidation",
+      "label": "read-only sleeper",
       "arrow": "end"
     },
     {
@@ -1583,7 +1602,7 @@
       "from": "sleep-cycle",
       "to": "memory-rules",
       "rel": "calls",
-      "label": "verifiers",
+      "label": "digest, checks",
       "arrow": "end"
     },
     {
@@ -1616,7 +1635,7 @@
       "from": "sleep-cycle",
       "to": "memory-store",
       "rel": "writes",
-      "label": "approved diff",
+      "label": "probation memories",
       "weight": "thick",
       "arrow": "end"
     },
@@ -1799,6 +1818,22 @@
       "from": "memory-orch",
       "to": "worktree-source",
       "label": "root, origin, files",
+      "rel": "calls",
+      "arrow": "end"
+    },
+    {
+      "id": "s1",
+      "from": "sleep-cycle",
+      "to": "feedback-store",
+      "label": "notes",
+      "rel": "calls",
+      "arrow": "end"
+    },
+    {
+      "id": "s2",
+      "from": "sleep-cycle",
+      "to": "worktree-source",
+      "label": "repo, files",
       "rel": "calls",
       "arrow": "end"
     }

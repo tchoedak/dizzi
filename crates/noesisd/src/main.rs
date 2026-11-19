@@ -16,6 +16,7 @@ use noesisd::feedback::dispatch;
 use noesisd::log;
 use noesisd::memory::MemoryService;
 use noesisd::server::{create_feedback, handle_conn, Ctx};
+use noesisd::sleep::{spawn_scheduler, SleepService};
 use noesisd::store::episodes::EpisodeStore;
 use noesisd::store::feedback::FeedbackStore;
 use noesisd::store::memory::MemoryStore;
@@ -49,16 +50,28 @@ fn run() -> Result<()> {
         episode_store.clone(),
         cfg.prediction.clone(),
     ));
+    let memory_store = Arc::new(MemoryStore::open(&db)?);
     let memory = Arc::new(MemoryService::new(
-        MemoryStore::open(&db)?,
-        episode_store,
+        memory_store.clone(),
+        episode_store.clone(),
         cfg.memory.clone(),
     ));
+    let sleep = Arc::new(SleepService::new(
+        memory_store,
+        episode_store,
+        store.clone(),
+        cfg.memory.clone(),
+        home.clone(),
+        cfg.repo.clone(),
+        paths::user_home()?,
+    ));
+    let _scheduler = spawn_scheduler(sleep.clone());
     let ctx = Ctx {
         store: store.clone(),
         wake: wake.clone(),
         episodes,
         memory,
+        sleep,
     };
 
     let ingested = ingest_outbox(&home, &ctx)?;

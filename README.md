@@ -4,7 +4,7 @@ A coding agent harness modeled on how human minds plan, remember, react and anti
 
 Published as **noesis-agent**; the binaries are `noesis` and `noesisd`.
 
-> **Status: early.** Build items 0 (feedback loop) and 1 (prediction loop and evidence gate) work on top of Claude Code, and the first slice of item 2 (place-indexed memory) works on Claude Code and Codex. Start with [docs/inspiration.md](docs/inspiration.md).
+> **Status: early.** Build items 0 (feedback loop) and 1 (prediction loop and evidence gate) work on top of Claude Code, and item 2 (place-indexed memory) works on Claude Code and Codex: memories added by hand or formed by sleep. Start with [docs/inspiration.md](docs/inspiration.md).
 
 ## Why
 
@@ -61,7 +61,7 @@ For Codex, put the `SessionStart`, `PostToolUse` and `Stop` entries in `$CODEX_H
 
 Every tool call becomes an episode (`noesis episodes`). The model is asked to write `predict: ...` before consequential commands and is told when it was wrong. A turn that edited code cannot end until a check or run succeeds after the last edit, or the model says the change is unverified. Measure the rate on your own past sessions with `noesis eval false-done`. Design and baseline: [prediction-loop.md](docs/prediction-loop.md).
 
-Memories attach to places in a repo, not to the session start: `noesis memory add --place 'path:src/db/*.rs' "..."` surfaces the note when an agent reads, edits or runs something there, once per session, re-checked first if it has a verifier. A random 30% is withheld so the effect can be measured. Design: [memory.md](docs/memory.md).
+Memories attach to places in a repo, not to the session start: `noesis memory add --place 'path:src/db/*.rs' "..."` surfaces the note when an agent reads, edits or runs something there, once per session, re-checked first if it has a verifier. A random 30% is withheld so the effect can be measured. When the machine has been idle for 30 minutes, at most once a day, noesisd "sleeps": it digests recent sessions (your corrections, wrong predictions, fail-then-fix loops, gate blocks, `fb:` notes), asks a read-only Codex run for memories, keeps only those that pass its checks, and sends the diff to agent-inbox. `noesis sleep --dry-run` shows what it would do. Design: [memory.md](docs/memory.md).
 
 ## Docs
 

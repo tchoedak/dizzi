@@ -133,6 +133,8 @@ impl EpisodeService {
             tree_fp: tree.as_ref().map(|s| s.fp.clone()),
             tree_root: tree.as_ref().map(|s| s.root.clone()),
             tree_base: tree.map(|s| s.base),
+            transcript_path: t.transcript_path.clone(),
+            host: t.host.clone(),
         })?;
         if !inserted {
             log!(

@@ -114,6 +114,18 @@ pub struct MemoryConfig {
     pub max_per_call: u32,
     /// Characters of memory text per session, both arms counted.
     pub max_chars_per_session: u32,
+    /// Form memories offline from recent sessions (3.2).
+    pub sleep: bool,
+    /// Sleep only after this long with no tool calls.
+    pub sleep_idle_minutes: u32,
+    /// And at most once in this many hours.
+    pub sleep_every_hours: u32,
+    /// Limit for one repo's model step.
+    pub sleep_timeout_secs: u64,
+    /// New memories one run may write per repo.
+    pub max_new_per_repo: u32,
+    /// Which headless agent proposes memories (read-only).
+    pub sleeper: FixerConfig,
 }
 
 impl Default for MemoryConfig {
@@ -124,6 +136,12 @@ impl Default for MemoryConfig {
             withhold_rate: 0.3,
             max_per_call: 2,
             max_chars_per_session: 2000,
+            sleep: true,
+            sleep_idle_minutes: 30,
+            sleep_every_hours: 20,
+            sleep_timeout_secs: 900,
+            max_new_per_repo: 5,
+            sleeper: FixerConfig::default(),
         }
     }
 }
@@ -160,6 +178,11 @@ impl Config {
         if let FixerConfig::Command { argv } = &raw.fixer {
             if argv.is_empty() {
                 bail!("fixer.kind = \"command\" requires a non-empty argv");
+            }
+        }
+        if let FixerConfig::Command { argv } = &raw.memory.sleeper {
+            if argv.is_empty() {
+                bail!("memory.sleeper.kind = \"command\" requires a non-empty argv");
             }
         }
         if !(0.0..=1.0).contains(&raw.memory.withhold_rate) {
@@ -223,10 +246,19 @@ mod tests {
         assert_eq!(m.withhold_rate, 0.0);
         assert_eq!(m.max_per_call, 1);
         assert!(m.surface && m.verify_on_recall);
+        fs::write(
+            home.path().join("config.toml"),
+            "[memory]\nsleep = false\n[memory.sleeper]\nkind = \"claude\"\n",
+        )
+        .unwrap();
+        let m = Config::load(home.path()).unwrap().memory;
+        assert!(!m.sleep);
+        assert_eq!(m.sleeper, FixerConfig::Claude { model: None });
         for bad in [
             "withhold_rate = 1.5",
             "withhold_rate = -0.1",
             "surfaces = false",
+            "[memory.sleeper]\nkind = \"command\"\nargv = []",
         ] {
             fs::write(
                 home.path().join("config.toml"),

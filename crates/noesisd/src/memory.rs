@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, bail, Context, Result};
 use noesis_contracts::{ListMemories, Memory, NewMemory, ToolEnded};
 use noesis_memory::place::{relativize, walked, Place, Walked};
+use noesis_memory::proposal::MAX_TEXT_CHARS;
 use noesis_memory::repo::normalize_remote;
 use noesis_memory::surface::{cue_matches, rank, render, withheld};
 use noesis_memory::verifier::Verifier;
@@ -24,19 +25,17 @@ use crate::sources::worktree;
 use crate::store::episodes::EpisodeStore;
 use crate::store::memory::{MemoryStore, NewSurfacing};
 
-/// Longest memory text (memory.md section 1).
-pub const MAX_TEXT_CHARS: usize = 280;
 /// Weight of a memory the human wrote: the strongest there is.
 const HUMAN_WEIGHT: f64 = 1.0;
 
 #[derive(Debug, Clone)]
-struct Repo {
-    root: PathBuf,
-    id: String,
+pub(crate) struct Repo {
+    pub root: PathBuf,
+    pub id: String,
 }
 
 pub struct MemoryService {
-    store: MemoryStore,
+    store: Arc<MemoryStore>,
     episodes: Arc<EpisodeStore>,
     cfg: MemoryConfig,
     /// Repo of each cwd seen, so the hot path runs git once per directory.
@@ -44,7 +43,7 @@ pub struct MemoryService {
 }
 
 impl MemoryService {
-    pub fn new(store: MemoryStore, episodes: Arc<EpisodeStore>, cfg: MemoryConfig) -> Self {
+    pub fn new(store: Arc<MemoryStore>, episodes: Arc<EpisodeStore>, cfg: MemoryConfig) -> Self {
         Self {
             store,
             episodes,
@@ -163,11 +162,7 @@ impl MemoryService {
                 shown.push(m);
             }
         }
-        let lines: Vec<(&str, &str, &str)> = shown
-            .iter()
-            .map(|m| (m.place.as_str(), m.text.as_str(), m.id.as_str()))
-            .collect();
-        Ok(render(&lines))
+        Ok(render(&shown))
     }
 
     /// Re-checks a memory before it surfaces (3.6). A failed check marks it
@@ -282,6 +277,7 @@ impl MemoryService {
             created_at: 0,
             shown: 0,
             withheld: 0,
+            evidence: vec![],
         };
         self.store.insert(&m)?;
         log!("memory {} added at {} in {}", m.id, m.place, m.repo_id);
@@ -315,7 +311,7 @@ impl MemoryService {
     }
 }
 
-fn resolve_repo(cwd: &Path) -> Result<Option<Repo>> {
+pub(crate) fn resolve_repo(cwd: &Path) -> Result<Option<Repo>> {
     let Some(root) = worktree::repo_root(cwd)? else {
         return Ok(None);
     };
@@ -326,7 +322,7 @@ fn resolve_repo(cwd: &Path) -> Result<Option<Repo>> {
     Ok(Some(Repo { root, id }))
 }
 
-fn holds(v: &Verifier, root: &Path) -> Result<bool> {
+pub(crate) fn holds(v: &Verifier, root: &Path) -> Result<bool> {
     let path = root.join(v.path());
     let contents = match fs::read_to_string(&path) {
         Ok(c) => Some(c),
@@ -369,7 +365,11 @@ mod tests {
         let repo = fs::canonicalize(&repo).unwrap();
         let db = dir.path().join("state.db");
         let episodes = Arc::new(EpisodeStore::open(&db).unwrap());
-        let svc = MemoryService::new(MemoryStore::open(&db).unwrap(), episodes.clone(), cfg);
+        let svc = MemoryService::new(
+            Arc::new(MemoryStore::open(&db).unwrap()),
+            episodes.clone(),
+            cfg,
+        );
         Fixture {
             _dir: dir,
             repo,
@@ -615,6 +615,8 @@ mod tests {
                 tree_fp: None,
                 tree_root: None,
                 tree_base: None,
+                transcript_path: None,
+                host: None,
             })
             .unwrap();
         f.call(

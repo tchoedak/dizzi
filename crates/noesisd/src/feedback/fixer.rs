@@ -80,10 +80,96 @@ pub fn build_command(
     Ok(cmd)
 }
 
-pub fn run_fixer(mut cmd: Command, log_path: &Path, timeout: Duration) -> Result<FixerRun> {
+/// Files a sleep run hands its agent (memory.md section 3).
+pub struct SleepFiles<'a> {
+    pub instructions: &'a Path,
+    pub digest: &'a Path,
+    pub schema: &'a Path,
+    /// Where the agent's final answer lands.
+    pub result: &'a Path,
+}
+
+/// Env var that turns noesis's own hooks off in a session noesis launched,
+/// so a sleep run records no episodes and gets no memories.
+pub const HOOKS_OFF_ENV: &str = "NOESIS_HOOKS";
+
+/// A read-only, fresh-context agent run in `repo` for sleep. Codex and
+/// Claude Code can read the repo and the run's files but change nothing.
+/// Codex writes its answer to `files.result` itself; Claude Code prints it,
+/// so its stdout must be sent there (`answer_on_stdout`).
+pub fn build_sleep_command(
+    cfg: &FixerConfig,
+    repo: &Path,
+    prompt: &str,
+    files: &SleepFiles<'_>,
+) -> Result<(Command, bool)> {
+    let run_dir = files.digest.parent().unwrap_or(repo);
+    let (mut cmd, answer_on_stdout) = match cfg {
+        FixerConfig::Codex { model } => {
+            let mut c = Command::new("codex");
+            c.arg("exec")
+                .arg("-C")
+                .arg(repo)
+                .args(["-s", "read-only", "--ephemeral"])
+                .arg("--output-schema")
+                .arg(files.schema)
+                .arg("-o")
+                .arg(files.result);
+            if let Some(m) = model {
+                c.args(["-m", m]);
+            }
+            c.arg(prompt);
+            (c, false)
+        }
+        FixerConfig::Claude { model } => {
+            let mut c = Command::new("claude");
+            c.args([
+                "-p",
+                "--no-session-persistence",
+                "--allowedTools",
+                "Read,Grep,Glob",
+                "--add-dir",
+            ])
+            .arg(run_dir);
+            if let Some(m) = model {
+                c.args(["--model", m]);
+            }
+            c.arg(prompt);
+            (c, true)
+        }
+        FixerConfig::Command { argv } => {
+            let (prog, args) = argv.split_first().context("empty sleeper argv")?;
+            let mut c = Command::new(prog);
+            c.args(args);
+            (c, false)
+        }
+    };
+    cmd.current_dir(repo)
+        .env(HOOKS_OFF_ENV, "off")
+        .env("NOESIS_SLEEP_INSTRUCTIONS", files.instructions)
+        .env("NOESIS_SLEEP_DIGEST", files.digest)
+        .env("NOESIS_SLEEP_SCHEMA", files.schema)
+        .env("NOESIS_SLEEP_RESULT", files.result)
+        .stdin(Stdio::null());
+    Ok((cmd, answer_on_stdout))
+}
+
+pub fn run_fixer(cmd: Command, log_path: &Path, timeout: Duration) -> Result<FixerRun> {
     let log = File::create(log_path).with_context(|| format!("create {}", log_path.display()))?;
-    cmd.stdout(log.try_clone()?).stderr(log);
-    let mut child = cmd.spawn().context("spawn fixer agent")?;
+    run_agent(cmd, log.try_clone()?, log, log_path, timeout)
+}
+
+/// Runs an agent with its stdout and stderr sent to the given files,
+/// killing it at `timeout`.
+pub fn run_agent(
+    mut cmd: Command,
+    stdout: File,
+    stderr: File,
+    log_path: &Path,
+    timeout: Duration,
+) -> Result<FixerRun> {
+    cmd.stdout(stdout).stderr(stderr);
+    let mut child = cmd.spawn().context("spawn agent")?;
     let started = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
@@ -133,6 +219,61 @@ mod tests {
         .unwrap();
         let run = run_fixer(cmd, &dir.path().join("log"), Duration::from_millis(300)).unwrap();
         assert!(run.timed_out && !run.success);
+    }
+
+    #[test]
+    fn sleep_commands_are_read_only_and_turn_noesis_hooks_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = |n: &str| dir.path().join(n);
+        let (i, d, s, r) = (f("i"), f("d"), f("s"), f("r"));
+        let files = SleepFiles {
+            instructions: &i,
+            digest: &d,
+            schema: &s,
+            result: &r,
+        };
+        let args = |c: &Command| -> Vec<String> {
+            c.get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let (codex, stdout) = build_sleep_command(
+            &FixerConfig::Codex { model: None },
+            dir.path(),
+            "go",
+            &files,
+        )
+        .unwrap();
+        let a = args(&codex);
+        assert!(!stdout);
+        assert!(a.windows(2).any(|w| w == ["-s", "read-only"]), "{a:?}");
+        assert!(a
+            .windows(2)
+            .any(|w| w[0] == "-o" && w[1] == r.display().to_string()));
+        assert!(a.contains(&"--ephemeral".to_string()));
+        let hooks = codex
+            .get_envs()
+            .find(|(k, _)| *k == HOOKS_OFF_ENV)
+            .and_then(|(_, v)| v);
+        assert_eq!(hooks.and_then(|v| v.to_str()), Some("off"));
+
+        let (claude, stdout) = build_sleep_command(
+            &FixerConfig::Claude { model: None },
+            dir.path(),
+            "go",
+            &files,
+        )
+        .unwrap();
+        let a = args(&claude);
+        assert!(stdout);
+        assert!(
+            a.windows(2)
+                .any(|w| w == ["--allowedTools", "Read,Grep,Glob"]),
+            "{a:?}"
+        );
+        assert!(!a
+            .iter()
+            .any(|x| x.contains("acceptEdits") || x.contains("bypass")));
     }
 
     #[test]

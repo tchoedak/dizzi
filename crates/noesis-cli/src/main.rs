@@ -16,7 +16,8 @@ use noesis_client::{ClientError, DaemonClient};
 use noesis_contracts::{
     paths, rpc, CreateFeedbackResult, Episode, FeedbackAnchor, FeedbackNote, FeedbackSource,
     FeedbackStatus, GateReport, GateReportRequest, GetFeedback, ListEpisodes, ListFeedback,
-    ListMemories, Memory, MemoryRef, NewFeedback, NewMemory, Pong, StatusUpdate,
+    ListMemories, Memory, MemoryRef, NewFeedback, NewMemory, Pong, SleepReport, SleepRequest,
+    StatusUpdate,
 };
 
 use crate::episode_hooks::HookKind;
@@ -51,6 +52,16 @@ enum Cmd {
     Memory {
         #[command(subcommand)]
         action: MemoryAction,
+    },
+    /// Consolidate recent sessions into memories now (noesisd also does
+    /// this on its own when idle). Prints the memory diff.
+    Sleep {
+        /// Look back this many days instead of since the last run.
+        #[arg(long)]
+        days: Option<u32>,
+        /// Run the model and the checks, write nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Offline evaluations over local session transcripts.
     Eval {
@@ -191,6 +202,7 @@ fn main() -> ExitCode {
         Cmd::Status => run_status(),
         Cmd::Episodes { session, limit } => run_episodes(session, limit),
         Cmd::Memory { action } => run_memory(action),
+        Cmd::Sleep { days, dry_run } => run_sleep(days, dry_run),
         Cmd::Eval {
             what:
                 EvalWhat::FalseDone {
@@ -220,7 +232,16 @@ fn client() -> Result<DaemonClient> {
     ))
 }
 
+/// Set by noesisd in sessions it launches itself (sleep runs), so they
+/// leave no episodes, get no memories and are never gated.
+fn hooks_off() -> bool {
+    std::env::var("NOESIS_HOOKS").as_deref() == Ok("off")
+}
+
 fn run_prompt_submit() -> Result<ExitCode> {
+    if hooks_off() {
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut input = String::new();
     std::io::stdin()
         .read_to_string(&mut input)
@@ -234,6 +255,9 @@ fn run_prompt_submit() -> Result<ExitCode> {
 
 /// Never fails the host session: problems are reported as a hook message.
 fn run_episode_hook(kind: HookKind) -> Result<ExitCode> {
+    if hooks_off() {
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut input = String::new();
     std::io::stdin()
         .read_to_string(&mut input)
@@ -389,8 +413,30 @@ fn print_memory(m: &Memory) {
         "state:     {} (weight {:.2}, from {})",
         m.state, m.weight, m.source
     );
+    if !m.evidence.is_empty() {
+        println!("evidence:  {}", m.evidence.join(", "));
+    }
     println!("surfaced:  shown {}, withheld {}", m.shown, m.withheld);
     println!("text:      {}", m.text);
+}
+
+fn run_sleep(days: Option<u32>, dry_run: bool) -> Result<ExitCode> {
+    // A run calls a model once per repo, each bounded by the daemon.
+    let c = client()?.with_timeout(std::time::Duration::from_secs(3 * 3600));
+    let r: SleepReport = c.call(rpc::MEMORY_SLEEP, &SleepRequest { days, dry_run })?;
+    match &r.diff_path {
+        Some(p) => {
+            let text = std::fs::read_to_string(p).with_context(|| format!("read {p}"))?;
+            println!("{text}");
+            println!("(diff saved to {p})");
+        }
+        None => println!("{} {}", r.run_id, r.status),
+    }
+    Ok(if r.status == "failed" || r.error.is_some() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 fn run_status() -> Result<ExitCode> {

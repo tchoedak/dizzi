@@ -319,14 +319,19 @@ pub struct Memory {
     /// `exists:<path>`, `contains:<path>:<regex>` or `absent:<path>:<regex>`.
     pub verifier: Option<String>,
     pub weight: f64,
-    /// `active`, `stale` (its verifier failed) or `rejected`.
+    /// `active`; `probation` (written by sleep, not yet reviewed or
+    /// confirmed); `stale` (its verifier failed); `rejected`.
     pub state: String,
-    /// `human` for memories added with `noesis memory add`.
+    /// `human` (added with `noesis memory add`) or `sleep`.
     pub source: String,
     pub created_at: i64,
     /// Surfacings shown to the model, and withheld for comparison.
     pub shown: u64,
     pub withheld: u64,
+    /// For sleep's memories, the digest references it was formed from
+    /// (`e:<episode>`, `p:<session>:<n>`, `b:<session>:<seq>`, `fb-...`).
+    #[serde(default)]
+    pub evidence: Vec<String>,
 }
 
 /// `noesis memory add`. The repo is the one containing `cwd`.
@@ -352,6 +357,47 @@ pub struct MemoryRef {
     pub id: String,
 }
 
+/// `noesis sleep`: consolidate recent sessions into memories now. `days`
+/// overrides the window (default: since the last completed run).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SleepRequest {
+    pub days: Option<u32>,
+    /// Run everything, write nothing: no memories, no inbox delivery.
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DroppedProposal {
+    pub place: String,
+    pub text: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SleepRepoResult {
+    pub repo_id: String,
+    pub sessions: u32,
+    pub moments: u32,
+    pub added: Vec<Memory>,
+    pub dropped: Vec<DroppedProposal>,
+    /// Why nothing was written for this repo, when something failed.
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SleepReport {
+    pub run_id: String,
+    /// `ok`, `failed` (some repo failed), `nothing` (no session worth
+    /// reading) or `dry-run`.
+    pub status: String,
+    pub since: i64,
+    pub repos: Vec<SleepRepoResult>,
+    /// The memory diff, under `~/.noesis/sleep/`.
+    pub diff_path: Option<String>,
+    /// A problem with the run itself, such as inbox delivery failing.
+    pub error: Option<String>,
+}
+
 /// JSON-RPC 2.0 framing: one JSON object per line over the Unix socket.
 pub mod rpc {
     use serde::{Deserialize, Serialize};
@@ -373,6 +419,7 @@ pub mod rpc {
     pub const MEMORY_LIST: &str = "memory.list";
     pub const MEMORY_GET: &str = "memory.get";
     pub const MEMORY_REJECT: &str = "memory.reject";
+    pub const MEMORY_SLEEP: &str = "memory.sleep";
 
     pub const PARSE_ERROR: i64 = -32700;
     pub const METHOD_NOT_FOUND: i64 = -32601;
