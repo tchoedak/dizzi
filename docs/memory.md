@@ -211,11 +211,13 @@ Each slice ships on its own and can be measured before the next starts:
 
 Before slice 1, `noesis eval memory-baseline [DIR...]` becomes the repo version of section 0's measurement, so it can be rerun and extended to Codex rollouts.
 
-## Open decisions
+## Decided
 
-- **Do sleep's new memories surface before the human reviews them?**
-  - Recommended: yes, as `probation` (starting weight 0.3, marked unreviewed in the diff), with `noesis memory reject` as the veto.
-  - If they wait for approval instead, memory only grows as fast as review attention, the scarcest resource, and the withheld arm stays empty.
+- **Sleep's new memories surface before the human reviews them** (2026-11-19).
+  - They start as `probation` with weight 0.3, marked unreviewed in the diff.
+  - They become `active` once a surfacing is judged `used` or a verifier passes on a later sleep.
+  - `noesis memory reject` is the veto. A rejected memory never surfaces again, and its place and text are passed to later sleeps as an example of what not to propose.
+  - Why: waiting for approval would make memory grow only as fast as review attention, the scarcest resource, and leave the withheld arm empty.
 - **Which model runs sleep:** `codex` by default, as for the fixer, because it suits non-interactive background work. This is a config value, not a design choice.
 
 ## Known risks
