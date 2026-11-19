@@ -11,7 +11,7 @@ use noesis_contracts::rpc::{self, Request, Response, RpcError};
 use noesis_contracts::{
     CreateFeedbackResult, FeedbackAnchor, FeedbackStatus, GateReportRequest, GetFeedback,
     HookContext, ListEpisodes, ListFeedback, ListMemories, MemoryRef, NewFeedback, NewMemory, Pong,
-    SessionStarted, StatusUpdate, StopRequested, ToolEnded,
+    SessionStarted, SleepRequest, StatusUpdate, StopRequested, ToolEnded,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -20,6 +20,7 @@ use crate::episodes::EpisodeService;
 use crate::feedback::dispatch::snapshot_path;
 use crate::log;
 use crate::memory::MemoryService;
+use crate::sleep::SleepService;
 use crate::sources::claude_transcript::{read_last_turns, render};
 use crate::store::feedback::FeedbackStore;
 use crate::util::write_private;
@@ -30,6 +31,7 @@ pub struct Ctx {
     pub wake: Sender<()>,
     pub episodes: Arc<EpisodeService>,
     pub memory: Arc<MemoryService>,
+    pub sleep: Arc<SleepService>,
 }
 
 pub fn handle_conn(stream: UnixStream, ctx: &Ctx) {
@@ -119,6 +121,9 @@ pub fn handle_line(line: &str, ctx: &Ctx) -> Response {
                 None => Err((rpc::NOT_FOUND, format!("no memory with id {}", p.id))),
             }
         }),
+        rpc::MEMORY_SLEEP => params::<SleepRequest>(&req.params)
+            .and_then(|p| ctx.sleep.run(&p).map_err(internal))
+            .and_then(to_value),
         rpc::MEMORY_REJECT => params::<MemoryRef>(&req.params).and_then(|p| {
             match ctx.memory.reject(&p.id).map_err(internal)? {
                 Some(m) => to_value(m),

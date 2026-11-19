@@ -10,6 +10,7 @@ use anyhow::{anyhow, Context, Result};
 use noesis_contracts::Memory;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
+use super::add_column_if_missing;
 use crate::util::now_secs;
 
 const SCHEMA: &str = "
@@ -41,12 +42,33 @@ CREATE TABLE IF NOT EXISTS surfacings (
     UNIQUE(memory_id, session_id)
 );
 CREATE INDEX IF NOT EXISTS surfacings_session ON surfacings(session_id);
+CREATE TABLE IF NOT EXISTS sleep_runs (
+    id           TEXT PRIMARY KEY,
+    started_at   INTEGER NOT NULL,
+    finished_at  INTEGER,
+    since        INTEGER NOT NULL,
+    status       TEXT NOT NULL,
+    added        INTEGER NOT NULL DEFAULT 0,
+    dropped      INTEGER NOT NULL DEFAULT 0,
+    error        TEXT,
+    diff_path    TEXT
+);
 ";
 
 const COLUMNS: &str = "m.id, m.repo_id, m.place, m.cue, m.text, m.verifier, m.weight, m.state, \
-     m.source, m.created_at, \
+     m.source, m.created_at, m.evidence, \
      (SELECT COUNT(*) FROM surfacings s WHERE s.memory_id = m.id AND s.arm = 'shown'), \
      (SELECT COUNT(*) FROM surfacings s WHERE s.memory_id = m.id AND s.arm = 'withheld')";
+
+/// How a sleep run ended.
+#[derive(Debug, Clone)]
+pub struct RunOutcome {
+    pub status: String,
+    pub added: usize,
+    pub dropped: usize,
+    pub error: Option<String>,
+    pub diff_path: Option<String>,
+}
 
 /// What the store needs to record one surfacing.
 #[derive(Debug, Clone)]
@@ -73,6 +95,7 @@ impl MemoryStore {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA).context("migrate memories")?;
+        add_column_if_missing(&conn, "memories", "evidence", "TEXT")?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -92,17 +115,30 @@ impl MemoryStore {
     /// Records a new memory; `shown`, `withheld` and `created_at` of `m` are
     /// ignored.
     pub fn insert(&self, m: &Memory) -> Result<()> {
-        let conn = self.lock()?;
+        self.insert_all(std::slice::from_ref(m))
+    }
+
+    /// Records memories in one transaction: all of them or none.
+    pub fn insert_all(&self, ms: &[Memory]) -> Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
         let now = now_secs();
-        conn.execute(
-            "INSERT INTO memories (id, repo_id, place, cue, text, verifier, weight, state, source, \
-             created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
-            params![
-                m.id, m.repo_id, m.place, m.cue, m.text, m.verifier, m.weight, m.state, m.source,
-                now
-            ],
-        )
-        .with_context(|| format!("insert memory {}", m.id))?;
+        for m in ms {
+            let evidence = (!m.evidence.is_empty())
+                .then(|| serde_json::to_string(&m.evidence))
+                .transpose()?;
+            tx.execute(
+                "INSERT INTO memories (id, repo_id, place, cue, text, verifier, weight, state, \
+                 source, created_at, updated_at, evidence) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
+                params![
+                    m.id, m.repo_id, m.place, m.cue, m.text, m.verifier, m.weight, m.state,
+                    m.source, now, evidence
+                ],
+            )
+            .with_context(|| format!("insert memory {}", m.id))?;
+        }
+        tx.commit().context("commit memories")?;
         Ok(())
     }
 
@@ -133,7 +169,8 @@ impl MemoryStore {
     pub fn active(&self, repo_id: &str) -> Result<Vec<Memory>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM memories m WHERE m.repo_id = ?1 AND m.state = 'active'"
+            "SELECT {COLUMNS} FROM memories m WHERE m.repo_id = ?1 \
+             AND m.state IN ('active', 'probation')"
         ))?;
         let rows = stmt.query_map(params![repo_id], row_to_memory)?;
         rows.collect::<rusqlite::Result<_>>()
@@ -145,7 +182,7 @@ impl MemoryStore {
     pub fn any_active(&self) -> Result<bool> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM memories WHERE state = 'active')",
+            "SELECT EXISTS(SELECT 1 FROM memories WHERE state IN ('active', 'probation'))",
             [],
             |r| r.get(0),
         )
@@ -206,6 +243,55 @@ impl MemoryStore {
             .with_context(|| format!("insert surfacing of {}", s.memory_id))?;
         Ok(n == 1)
     }
+
+    /// Starts a sleep run.
+    pub fn start_run(&self, id: &str, since: i64) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO sleep_runs (id, started_at, since, status) VALUES (?1, ?2, ?3, 'running')",
+            params![id, now_secs(), since],
+        )
+        .with_context(|| format!("start sleep run {id}"))?;
+        Ok(())
+    }
+
+    pub fn finish_run(&self, id: &str, r: &RunOutcome) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE sleep_runs SET finished_at = ?2, status = ?3, added = ?4, dropped = ?5, \
+             error = ?6, diff_path = ?7 WHERE id = ?1",
+            params![
+                id,
+                now_secs(),
+                r.status,
+                r.added as i64,
+                r.dropped as i64,
+                r.error,
+                r.diff_path
+            ],
+        )
+        .with_context(|| format!("finish sleep run {id}"))?;
+        Ok(())
+    }
+
+    /// When the last run of any outcome started, for the schedule.
+    pub fn last_run_started(&self) -> Result<Option<i64>> {
+        let conn = self.lock()?;
+        conn.query_row("SELECT MAX(started_at) FROM sleep_runs", [], |r| r.get(0))
+            .context("read last sleep run")
+    }
+
+    /// Where the next window starts: when the last run that read its window
+    /// without failing started. Failed and dry runs do not move it.
+    pub fn last_completed_start(&self) -> Result<Option<i64>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT MAX(started_at) FROM sleep_runs WHERE status IN ('ok', 'nothing')",
+            [],
+            |r| r.get(0),
+        )
+        .context("read last completed sleep run")
+    }
 }
 
 fn row_to_memory(r: &Row) -> rusqlite::Result<Memory> {
@@ -220,8 +306,18 @@ fn row_to_memory(r: &Row) -> rusqlite::Result<Memory> {
         state: r.get(7)?,
         source: r.get(8)?,
         created_at: r.get(9)?,
-        shown: r.get::<_, i64>(10)? as u64,
-        withheld: r.get::<_, i64>(11)? as u64,
+        evidence: match r.get::<_, Option<String>>(10)? {
+            Some(json) => serde_json::from_str(&json).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    10,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?,
+            None => Vec::new(),
+        },
+        shown: r.get::<_, i64>(11)? as u64,
+        withheld: r.get::<_, i64>(12)? as u64,
     })
 }
 
@@ -243,6 +339,7 @@ mod tests {
             created_at: 0,
             shown: 0,
             withheld: 0,
+            evidence: vec![],
         }
     }
 
@@ -285,5 +382,47 @@ mod tests {
         assert!(s.active("r1").unwrap().is_empty());
         assert_eq!(s.list(Some("r1"), false).unwrap().len(), 0);
         assert_eq!(s.list(Some("r1"), true).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn probation_memories_surface_and_keep_their_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = MemoryStore::open(&dir.path().join("state.db")).unwrap();
+        let mut m = mem("m-1", "r1");
+        m.state = "probation".into();
+        m.evidence = vec!["e:t1".into(), "p:abc:2".into()];
+        let mut dup = mem("m-0", "r1");
+        dup.text = "same id as the first".into();
+        assert!(s.insert_all(&[mem("m-0", "r1"), dup]).is_err());
+        assert!(s.list(None, true).unwrap().is_empty(), "all or none");
+        s.insert_all(&[m.clone()]).unwrap();
+        assert!(s.any_active().unwrap());
+        let got = &s.active("r1").unwrap()[0];
+        assert_eq!(got.evidence, m.evidence);
+    }
+
+    #[test]
+    fn sleep_runs_set_the_next_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = MemoryStore::open(&dir.path().join("state.db")).unwrap();
+        assert_eq!(s.last_run_started().unwrap(), None);
+        let outcome = |status: &str| RunOutcome {
+            status: status.into(),
+            added: 0,
+            dropped: 0,
+            error: None,
+            diff_path: None,
+        };
+        s.start_run("r1", 0).unwrap();
+        s.finish_run("r1", &outcome("failed")).unwrap();
+        assert!(s.last_run_started().unwrap().is_some());
+        assert_eq!(
+            s.last_completed_start().unwrap(),
+            None,
+            "a failure does not move the window"
+        );
+        s.start_run("r2", 0).unwrap();
+        s.finish_run("r2", &outcome("ok")).unwrap();
+        assert!(s.last_completed_start().unwrap().is_some());
     }
 }

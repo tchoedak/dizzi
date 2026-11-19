@@ -10,6 +10,7 @@ use anyhow::{anyhow, Context, Result};
 use noesis_contracts::{Episode, StopRecord};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
+use super::add_column_if_missing;
 use crate::util::now_secs;
 
 const SCHEMA: &str = "
@@ -81,6 +82,30 @@ pub struct NewEpisode {
     pub tree_fp: Option<String>,
     pub tree_root: Option<String>,
     pub tree_base: Option<String>,
+    pub transcript_path: Option<String>,
+    /// `codex`, or `None` for Claude Code.
+    pub host: Option<String>,
+}
+
+/// An episode with everything the sleep digest reads.
+#[derive(Debug, Clone)]
+pub struct EpisodeRow {
+    pub id: String,
+    pub seq: i64,
+    pub session_id: String,
+    pub cwd: Option<String>,
+    pub tool: String,
+    pub summary: String,
+    pub kind: String,
+    pub verify_class: Option<String>,
+    pub outcome: String,
+    pub output_tail: String,
+    pub prediction: Option<String>,
+    pub verdict: Option<String>,
+    pub verdict_detail: Option<String>,
+    pub ended_at: i64,
+    pub transcript_path: Option<String>,
+    pub host: Option<String>,
 }
 
 pub struct EpisodeStore {
@@ -94,7 +119,13 @@ impl EpisodeStore {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA).context("migrate episodes")?;
-        for column in ["tree_fp", "tree_root", "tree_base"] {
+        for column in [
+            "tree_fp",
+            "tree_root",
+            "tree_base",
+            "transcript_path",
+            "host",
+        ] {
             add_column_if_missing(&conn, "episodes", column, "TEXT")?;
         }
         Ok(Self {
@@ -116,9 +147,9 @@ impl EpisodeStore {
             .execute(
                 "INSERT INTO episodes (id, session_id, prompt_id, cwd, tool, summary, kind, \
                  verify_class, outcome, exit_code, output_tail, duration_ms, prediction, verdict, \
-                 verdict_detail, ended_at, tree_fp, tree_root, tree_base) \
+                 verdict_detail, ended_at, tree_fp, tree_root, tree_base, transcript_path, host) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                 ?18, ?19) \
+                 ?18, ?19, ?20, ?21) \
                  ON CONFLICT(id) DO NOTHING",
                 params![
                     e.id,
@@ -139,7 +170,9 @@ impl EpisodeStore {
                     now_secs(),
                     e.tree_fp,
                     e.tree_root,
-                    e.tree_base
+                    e.tree_base,
+                    e.transcript_path,
+                    e.host
                 ],
             )
             .with_context(|| format!("insert episode {}", e.id))?;
@@ -199,6 +232,45 @@ impl EpisodeStore {
             })
         })?;
         rows.collect::<rusqlite::Result<_>>().context("read stops")
+    }
+
+    /// Episodes that ended at or after `since`, oldest first.
+    pub fn since(&self, since: i64) -> Result<Vec<EpisodeRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, seq, session_id, cwd, tool, summary, kind, verify_class, outcome, \
+             COALESCE(output_tail, ''), prediction, verdict, verdict_detail, ended_at, \
+             transcript_path, host FROM episodes WHERE ended_at >= ?1 ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![since], |r| {
+            Ok(EpisodeRow {
+                id: r.get(0)?,
+                seq: r.get(1)?,
+                session_id: r.get(2)?,
+                cwd: r.get(3)?,
+                tool: r.get(4)?,
+                summary: r.get(5)?,
+                kind: r.get(6)?,
+                verify_class: r.get(7)?,
+                outcome: r.get(8)?,
+                output_tail: r.get(9)?,
+                prediction: r.get(10)?,
+                verdict: r.get(11)?,
+                verdict_detail: r.get(12)?,
+                ended_at: r.get(13)?,
+                transcript_path: r.get(14)?,
+                host: r.get(15)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<_>>()
+            .context("read episodes since")
+    }
+
+    /// When the latest episode ended: how long the machine has been idle.
+    pub fn last_ended_at(&self) -> Result<Option<i64>> {
+        let conn = self.lock()?;
+        conn.query_row("SELECT MAX(ended_at) FROM episodes", [], |r| r.get(0))
+            .context("read last episode time")
     }
 
     /// Summaries of a session's edit episodes (their paths), oldest first.
@@ -279,18 +351,6 @@ fn row_to_episode(r: &Row) -> rusqlite::Result<Episode> {
 }
 
 /// Adds a column to a table created by an older noesisd.
-fn add_column_if_missing(conn: &Connection, table: &str, column: &str, ty: &str) -> Result<()> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let names: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<rusqlite::Result<_>>()?;
-    if !names.iter().any(|n| n == column) {
-        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"))
-            .with_context(|| format!("add {table}.{column}"))?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,6 +375,8 @@ mod tests {
             tree_fp: None,
             tree_root: None,
             tree_base: None,
+            transcript_path: None,
+            host: None,
         }
     }
 

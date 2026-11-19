@@ -234,35 +234,44 @@ paths: crates/noesisd/src/store/session.rs
 
 ## SleepCycleOrchestrator [Orchestrator]
 group: sleep
-purpose: Offline replay of episodes into derived state (3.2-3.5, 4.4).
-does: prioritize episodes; extract candidates via model; run due verifiers; build MemoryDiff; emit for review; apply approved diff; decay caution and compile habits
-never: run during an active session's hook path; apply an unreviewed diff when review is required
-fails: any step error -> whole cycle aborted, no partial diff, status visible in `noesis status`
-paths: crates/noesisd/src/sleep/cycle.rs
+purpose: Offline consolidation of recent sessions into memories (3.1, 3.2, 3.5): gather, digest per repo, ask a read-only agent, check, write, report.
+does: run when idle 30 min and none in 20 h, or on `noesis sleep`; digest at most 3 repos, redacted; launch the sleeper read-only with noesis hooks off; check every proposal; drop failures with reasons; write each repo's accepted memories in one transaction; deliver every run's diff, including empty and failed runs
+never: run on a hook path; write a proposal that failed a check; let its own sessions record episodes or get memories
+in: episodes, gate stops, transcripts (prompts), feedback notes since the last completed run
+out: probation memories; a memory diff delivered to agent-inbox (topic noesis-sleep); a sleep_runs row
+fails: sleeper failure, timeout or invalid answer -> nothing written for that repo, run failed, window not moved; gather error -> run recorded failed; delivery failure -> recorded on the run
+paths: crates/noesisd/src/sleep.rs
+tests: crates/noesisd/src/sleep.rs
+notes: Slice 2 forms memories only. Judging surfacings, rewrite/merge/archive, decay and spaced verification are slice 3 (memory.md section 3).
 -> reads EpisodeLogStore (Episodes)
--> calls ReplayPriorityTransform (Episodes)
--> calls ModelProviderAdapter (consolidation)
--> calls MemoryRecallRules (verifiers)
+-> calls ReplayPriorityTransform (steps, prompts)
+-> calls FixerAgentAdapter (read-only sleeper)
+-> calls MemoryRecallRules (digest, checks)
 -> calls MemoryDiffTransform (candidates)
 -> emits SleepDiffReviewSink (MemoryDiff)
--> writes PlaceMemoryStore (approved diff)
+-> writes PlaceMemoryStore (probation memories)
 -> writes CautionMarkerStore (extinction)
 -> writes HabitStore (compiled habits)
+-> calls FeedbackStore (notes)
+-> calls WorkingTreeSource (repo, files)
 
 ## ReplayPriorityTransform [Transform]
 group: sleep
-purpose: Order episodes by surprise x likely reuse (3.2).
-in: EpisodeContract list
-out: ranked episode ids
-paths: crates/noesisd/src/sleep/priority.rs
+purpose: The sleep digest: the moments worth replaying per session (prediction errors, fail-then-fix loops, gate blocks, the human's prompts, feedback notes), each with a citable reference; sessions with the most signals first (3.2).
+never: read the store or the filesystem
+in: steps, blocks, prompts, notes, existing and rejected memories
+out: digest text + its references
+paths: crates/noesis-memory/src/digest.rs; crates/noesis-episodes/src/prompts.rs
+notes: Ranking is by signal count, not yet surprise x likely reuse.
 
 ## MemoryDiffTransform [Transform]
 group: sleep
-purpose: Combine extracted candidates, verifier results and decay into a reviewable diff (3.3, 3.5).
-never: auto-resolve conflicts; they are listed for review
-in: candidates + verifier results + current memories
-out: MemoryDiff {add, strengthen, weaken, delete, conflicts}
-paths: crates/noesisd/src/sleep/diff.rs
+purpose: Check proposals (place, verifier, evidence, length, duplicates) and render the reviewable memory diff (3.5).
+never: read the store or the filesystem
+in: model answer + digest references + repo files + current memories
+out: accepted proposals, dropped with reasons; diff markdown and summary
+paths: crates/noesis-memory/src/proposal.rs; crates/noesis-memory/src/diff.rs
+notes: Strengthen/weaken/delete arrive with slice 3.
 
 ## MemoryDecayPolicy [Policy]
 group: sleep
@@ -272,10 +281,10 @@ paths: crates/noesisd/src/sleep/policy.rs
 
 ## SleepDiffReviewSink [Sink]
 group: sleep
-purpose: Write each sleep cycle's MemoryDiff for human review.
-effects: ~/.noesis/sleep/<cycle>.md and .json
-fails: write failure -> cycle aborted
-paths: crates/noesisd/src/sleep/sink.rs
+purpose: Write each sleep run's memory diff and deliver it to agent-inbox.
+effects: ~/.noesis/sleep/<date>-<run>.md (0600); agent-inbox emit --topic noesis-sleep
+fails: write failure -> run error; emit failure -> recorded on the run, never dropped
+paths: crates/noesisd/src/sleep.rs
 
 ## RepoEventSource [Source]
 group: world
@@ -415,8 +424,8 @@ paths: crates/noesisd/src/feedback/leak.rs
 
 ## FixerAgentAdapter [Adapter]
 group: feedback
-purpose: Sole launcher of headless coding agents for fixer runs.
-does: run `codex exec` (default) or `claude -p` in a worktree with budget and timeout
+purpose: Sole launcher of headless coding agents: fixer runs (workspace-write in a worktree) and sleep runs (read-only in the repo, noesis hooks off).
+does: run `codex exec` (default) or `claude -p` with a timeout; fixers: workspace-write in a worktree; sleepers: `codex exec -s read-only --ephemeral --output-schema`, or `claude -p` with Read, Grep, Glob only
 effects: process spawn; agent provider network via child
 fails: non-zero exit or budget breach -> FixerFailed with log path
 paths: crates/noesisd/src/feedback/fixer.rs

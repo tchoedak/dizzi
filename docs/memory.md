@@ -1,6 +1,6 @@
 # Place-indexed memory and sleep (build item 2)
 
-Status: **Slice 1 built** (section 8): hand-added memories surface on Claude Code and Codex, with the withheld arm and recall checks. Sleep (slices 2-3) and the report (slice 4) are design only.
+Status: **Slices 1 and 2 built** (section 8): memories surface on Claude Code and Codex with the withheld arm and recall checks, and sleep forms new ones from recent sessions. Reshaping (slice 3) and the report (slice 4) are design only.
 Ideas: [inspiration 3](inspiration.md#3-sleep-offline-consolidation) (sleep) and [4](inspiration.md#4-memory-that-is-cheap-to-carry) (place-indexed memory), under principles P1, P3 and P4.
 Storage follows [D4](decisions.md#d4-storage---proposed-sqlite--append-only-episode-logs). Hooks are the ones [spike O5](spikes/o5-hook-surface.md) verified.
 
@@ -12,7 +12,9 @@ Storage follows [D4](decisions.md#d4-storage---proposed-sqlite--append-only-epis
 | Memory store (`memories`, `surfacings`) | `crates/noesisd/src/store/memory.rs` |
 | Orchestration: repo resolution, recall checks, recording, `noesis memory add` validation | `crates/noesisd/src/memory.rs` |
 | Hook path: the `episode.end` reply carries the episode's message, then the memory block | `crates/noesisd/src/server.rs` |
-| CLI | `noesis memory add / list / show / reject` |
+| Sleep, pure: digest, proposal checks, output schema, instructions, the diff | `crates/noesis-memory/src/{digest,proposal,diff}.rs`; prompts from transcripts in `crates/noesis-episodes/src/prompts.rs` |
+| Sleep, IO: gathering, the model step, writing, delivery, the idle scheduler | `crates/noesisd/src/sleep.rs`; the read-only launch in `crates/noesisd/src/feedback/fixer.rs` |
+| CLI | `noesis memory add / list / show / reject`, `noesis sleep [--days N] [--dry-run]` |
 
 ```sh
 noesis memory add --place 'path:crates/noesisd/src/store/*.rs' \
@@ -103,7 +105,13 @@ When the episode loop also has a message for the call (a prediction error), that
 
 ## 3. Sleep: forming and reshaping memories (3.1-3.5)
 
-**When:** the daemon runs it when no episode has arrived for 30 minutes and none ran in the last 20 hours. `noesis sleep` runs it on demand.
+Slice 2 (built) forms memories: digest, model step, checks, writing, the diff. Judging surfacings, rewriting, merging, archiving and the weight arithmetic are slice 3, marked below.
+
+**When:** the daemon checks every 5 minutes and runs when no episode has arrived for 30 minutes and no run started in the last 20 hours. `noesis sleep` runs it on demand; `--dry-run` runs the model and the checks but writes nothing and delivers nothing.
+
+**Window:** sessions since the start of the last run that completed (`ok` or `nothing`); 7 days on the first run. A failed run does not move the window, so its sessions are read again; anything it did write is then caught as a duplicate.
+
+**Sessions launched by noesis are invisible to noesis:** the sleeper runs with `NOESIS_HOOKS=off`, which turns every `noesis hook` into a no-op, so a sleep run records no episodes, gets no memories and is never gated.
 
 **Input:** a digest of each session since the last sleep, built deterministically by the daemon, not by a model. It holds only the moments that suggest something was worth knowing:
 
@@ -114,32 +122,45 @@ When the episode loop also has a message for the call (a prediction error), that
 | A failure followed by a fix, with the edits between them | A pitfall and its remedy |
 | Evidence-gate blocks | The agent ended unchecked here |
 | Feedback notes (`fb:`, item 0) | The human named the problem |
-| Surfacings and the turn around them | So sleep can judge whether each memory was used |
+| Surfacings and the turn around them | So sleep can judge whether each memory was used (slice 3) |
 
-Each moment carries the place it happened at, plus a bounded transcript excerpt around it.
+As built:
+- Each moment carries a reference the model must cite: `e:<episode id>`, `p:<session>:<n>` for prompts, `b:<session>:<seq>` for gate blocks, `fb-...` for notes.
+- Text is bounded to 500 characters per excerpt, keeping head and tail.
+- Prompts are the human's own (host-injected AGENTS.md blocks, environment context, command wrappers and hook feedback are dropped), the latest 20 per session. Recognizing a correction is left to the model.
+- A session is read when it has a signal or at least two prompts.
+- A repo's digest is capped at 40,000 characters, sessions with the most signals first, and at most 3 repos are consolidated per run.
+- The digest is redacted (D8) before the model sees it.
 
 **Model step:**
-- Runs in a fresh context, read-only, through the same dispatcher kinds as the feedback fixer (`codex`, `claude`, `command`).
-- It is also given the repo's `AGENTS.md` and `CLAUDE.md`, plus the existing memories at the same places.
-- It returns JSON, one entry per proposal: `add`, `rewrite <id>`, `merge <ids>`, `archive <id>`, or `judge <surfacing id> used|ignored|wrong`.
+- Runs in a fresh context, read-only, in the repo, through the same launcher kinds as the feedback fixer (`[memory.sleeper] kind = "codex"`, the default, or `"claude"` or `"command"`).
+  - Codex: `codex exec -s read-only --ephemeral --output-schema`.
+  - Claude Code: `-p` with only `Read`, `Grep` and `Glob` allowed.
+- It is told to read `AGENTS.md` and `CLAUDE.md`, and the digest lists the repo's existing and rejected memories.
+- It returns JSON with at most `max_new_per_repo` (default 5) proposals: place, cue, text, verifier, evidence, why.
+- Slice 3 adds `rewrite`, `merge`, `archive` and `judge <surfacing> used|ignored|wrong`.
 
 **Validation, in the daemon, before anything is written:**
 - the output matches the schema
 - each place exists in the repo, or the glob matches at least one file
 - each verifier passes now
 - the text is short enough and comes out of redaction unchanged
-- no near-duplicate already exists at the same place
+- every cited reference is in the digest it was given, and there is at least one
+- no near-duplicate already exists: word overlap of at least 0.5 at the same place, or 0.8 anywhere, against existing and rejected memories and the run's other proposals
 
-Invalid output fails the run as a whole: nothing is written, the error is logged, and it appears in the sleep report. There are no partial writes.
+Writing is per repo:
+- An answer that is not valid JSON, a sleeper that fails or times out (`sleep_timeout_secs`, default 900): nothing is written for that repo, and the run is `failed`.
+- A proposal that fails a check is dropped and listed in the diff with its reason; the others are written in one transaction.
 
-**Reshaping, deterministic:**
+**Reshaping, deterministic (slice 3):**
 - *Downscaling (3.3):* every sleep multiplies every weight by `decay` (default 0.85).
 - *Strengthening:* a passing verifier adds 0.05, and a surfacing judged `used` adds 0.3.
 - *Weakening:* a surfacing judged `wrong` sends the memory to `stale`, for a rewrite or archive next sleep.
 - *Archiving:* below 0.1, a memory is `archived`. Archived memories are kept for the eval, never deleted.
 
 **Reviewable output (3.5):**
-- Each run writes a memory diff (added, rewritten, archived, staled, each with its evidence) to `~/.noesis/sleep/<date>.md` and delivers it to agent-inbox.
+- Each run writes a memory diff (added with evidence, dropped with reasons, failures) to `~/.noesis/sleep/<date>-<run>.md` and delivers it to agent-inbox as topic `noesis-sleep` (daily cadence). Every run is delivered, including empty and failed ones, so a missing edition means sleep did not run. A delivery failure is recorded on the run, never dropped.
+- The run's digest, instructions, answer and agent log stay in `~/.noesis/sleep/<run>/<repo>/` (0600), for auditing what the model saw.
 - `noesis memory` lists, shows, rejects and adds by hand.
 
 **Out of scope for item 2:**
@@ -216,7 +237,20 @@ max_per_call = 2
 max_chars_per_session = 2000
 ```
 
-Added with their slices: `sleep = true` (3.2, slice 2) and `decay = 0.85` (3.3, slice 3; 1.0 turns downscaling off).
+Slice 2 (built):
+
+```toml
+sleep = true            # 3.2: form memories offline
+sleep_idle_minutes = 30
+sleep_every_hours = 20
+sleep_timeout_secs = 900
+max_new_per_repo = 5
+
+[memory.sleeper]
+kind = "codex"          # or "claude", or "command" with argv
+```
+
+Added with slice 3: `decay = 0.85` (3.3; 1.0 turns downscaling off).
 
 ## 8. Build order
 
@@ -224,7 +258,7 @@ Each slice ships on its own and can be measured before the next starts:
 
 1. **Store, hand-added memories, surfacing with the withheld arm, recall checks.** Built 2026-11-19.
    - This is a tracer bullet: it measures whether a memory at a place changes the turn, using memories the human wrote with `noesis memory add`, before any model writes one.
-2. **Sleep forming memories.**
+2. **Sleep forming memories.** Built 2026-11-19.
    - Digest, model step, validation, diff to agent-inbox, `noesis memory reject`.
 3. **Reshaping.**
    - Decay, judgments, spaced verification.

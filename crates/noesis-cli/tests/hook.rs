@@ -69,3 +69,32 @@ fn empty_feedback_is_blocked_with_usage() {
     assert_eq!(v["decision"], "block");
     assert!(v["reason"].as_str().unwrap().contains("usage: fb:"));
 }
+
+#[test]
+fn hooks_do_nothing_in_sessions_noesis_launched() {
+    let home = tempfile::tempdir().unwrap();
+    for hook in ["prompt-submit", "post-tool", "stop"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_noesis"))
+            .args(["hook", hook])
+            .env("NOESIS_HOME", home.path())
+            .env("NOESIS_HOOKS", "off")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"{\"prompt\": \"fb: x\", \"session_id\": \"s1\"}")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{hook}");
+        assert!(
+            out.stdout.is_empty(),
+            "{hook}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    assert!(!home.path().join("outbox").exists(), "no feedback captured");
+}

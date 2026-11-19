@@ -15,6 +15,7 @@ pub mod evidence;
 pub mod gate;
 pub mod observe;
 pub mod predict;
+pub mod prompts;
 pub mod replay;
 pub mod report;
 pub mod tree;
