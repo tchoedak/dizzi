@@ -29,9 +29,9 @@ pub enum AllowReason {
 
 /// Offers an honest way out: the spike showed a bare "run the tests"
 /// overrides a user who declined tests. The target is false claims.
-pub const BLOCK_REASON: &str = "noesis evidence gate: files changed after the last observed \
-verification (tests, build or type check). Either run the check that proves this change and \
-report its result, or say explicitly that the change is unverified and why.";
+pub const BLOCK_REASON: &str = "noesis evidence gate: code changed and no verification (tests, \
+build or type check) passed after the last change. Either run the check that proves this change \
+and report its result, or say explicitly that the change is unverified and why.";
 
 /// Whether the turn has edits not followed by a successful verification.
 pub fn unverified_edits(events: &[TurnEvent]) -> Option<bool> {

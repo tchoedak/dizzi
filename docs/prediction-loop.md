@@ -63,7 +63,24 @@ At `Stop`, over the current turn's episodes (same `prompt_id`):
    - a **run**: code executed another way (a script by path, an interpreter on a file or with `-c`/`-n`, sourcing a script, a `make`/`just` target, `cargo run`)
 
    These never count: commands that only inspect, move files or talk to git; heredoc bodies; sourcing `.env` files.
-4. Otherwise, block: either run the check that proves the change, or say explicitly that it is unverified and why.
+4. Otherwise, block: either run the check that proves the change, or say explicitly that it is unverified and why. When the turn's last check failed or could not be judged, the message says which, so a model that did run a check is not told only that it ran none.
+
+**Whose exit status.** The host reports the shell line's exit status, not the check's, and the two differ when something after the check sets it:
+- **Masked:**
+  - `cargo test | tail` exits with `tail`'s status.
+  - `cargo test; echo done` exits with `echo`'s status.
+  - `pytest || true` always succeeds.
+  - On the first live data, 78 of 172 checks were piped. Under this rule, 13 recorded passes become failures (11 showed real failures in their own output) and 36 become unknown. None of the 7 turns the gate had allowed as verified would have been blocked.
+- **Not masked:**
+  - a pipe under `set -o pipefail`
+  - `;` under `set -e`
+  - `&&`, which passes a failure on
+  - pipes and `;` before the check
+- **How a masked check is judged:** by the summary lines in its output, the same way live (`noesisd`) and in the baseline (`noesis eval`):
+  - **Fail:** any failure line (`test result: FAILED`, `N failed`, `error[E...]:`, `--- FAIL:`, `error TS...`, ...).
+  - **Pass:** otherwise, a success line (`test result: ok.`, `N passed`, `Finished ... target(s)`, `ok <pkg>`, ...).
+  - **Unknown:** neither, which is never evidence. When that is what leaves a turn unverified, the block message says to rerun the check without the pipe or with `set -o pipefail`.
+- **What stays:** the recorded exit code is the host's.
 
 **Edits however they were made.** Edit tools are not the only way files change: `sed -i`, a `python3 -c` that rewrites a file, a codegen script. After each tool call, `noesisd` takes a fingerprint of the repo's source files that differ from the turn's **base**, the commit checked out at the turn's first fingerprint in that repo:
 - **How:** `git diff --name-only <base>` and `git ls-files --others`, both run with `GIT_OPTIONAL_LOCKS=0`, plus the contents of those files. It is read-only and takes about 20 ms on the repos measured.
@@ -158,6 +175,7 @@ surprise_context = true    # 2.3 mismatch message
 investigate_after = 3      # 2.5 threshold; 0 disables
 evidence_gate = true       # 2.6
 tree_changes = true        # count working-tree changes as edits (git fingerprint)
+masked_checks = true       # judge a piped or chained check by its output, not the line's exit status
 ```
 
 ## 6. Live record
@@ -184,5 +202,7 @@ It reads `noesisd`'s records over the socket, so the daemon must be running. Onl
 - **The baseline (`noesis eval`) reads Claude Code transcripts only**, not Codex rollouts.
 - **Weak checks count.** A syntax-only check (`py_compile`, `bash -n`) after the real tests failed to start counts as verification.
 - **The declaration pattern matches words, not intent.** "Yuxiang's untested fix" in a status report reads as a declaration (affects the metric only; the live gate ignores declarations).
-- **CI chained after `;`**: the shell reports the last command's exit code, so `gh run watch --exit-status; gh run view` counts as passing even when CI failed. The same holds for any check chained that way.
+- **A masked run that prints data is read like a check.** A script piped into `cut` that prints old test logs containing `FAILED` counts as failing (2 of 172 recorded checks).
+- **Masked checks without a known summary line are unknown.** A run piped into `grep`, or `gh run watch --exit-status; gh run view`, has to be rerun unpiped to count.
+- **Episodes recorded before masked checks were judged** (2026-11-19) keep the line's exit status. A gate report over a window that starts before that date mixes the two rules.
 - **Test counts** are summed over every `N passed` / `N failed` in the output, so runners that print both suite and test totals (jest) double count.

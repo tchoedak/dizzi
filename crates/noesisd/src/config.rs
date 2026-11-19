@@ -83,6 +83,10 @@ pub struct PredictionConfig {
     /// Count working-tree changes as edits, however they were made
     /// (`sed -i`, scripts), using a git fingerprint after each tool call.
     pub tree_changes: bool,
+    /// Judge a check by its output when a pipe or a later command sets the
+    /// shell line's exit status (`cargo test | tail`); `Unknown` when the
+    /// output says neither. Off: the exit status is trusted as before.
+    pub masked_checks: bool,
 }
 
 impl Default for PredictionConfig {
@@ -94,6 +98,7 @@ impl Default for PredictionConfig {
             investigate_after: 3,
             evidence_gate: true,
             tree_changes: true,
+            masked_checks: true,
         }
     }
 }

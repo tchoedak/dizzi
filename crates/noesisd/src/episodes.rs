@@ -16,11 +16,11 @@ use noesis_contracts::{
     StopDecision, StopRecord, StopRequested, ToolEnded,
 };
 use noesis_episodes::codex;
-use noesis_episodes::evidence::{classify, CallKind, PATCH_TOOL};
+use noesis_episodes::evidence::{classify, exit_status_masked, CallKind, PATCH_TOOL};
 use noesis_episodes::gate::{
     declares_unverified, evaluate, unverified_edits, AllowReason, GateDecision, TurnEvent,
 };
-use noesis_episodes::observe::{Observation, Outcome};
+use noesis_episodes::observe::{verification_outcome, Observation, Outcome};
 use noesis_episodes::predict::{diff, find_prediction, parse_prediction, Lookup, Verdict};
 use noesis_episodes::report::{gate_report, stops_by_turn, TurnLog};
 use noesis_episodes::tree::{with_tree_changes, Step, TreeState};
@@ -90,6 +90,13 @@ impl EpisodeService {
         let outcome =
             Outcome::parse(&t.outcome).ok_or_else(|| anyhow!("unknown outcome {:?}", t.outcome))?;
         let kind = classify(&t.tool_name, &t.tool_input);
+        let outcome = match &kind {
+            CallKind::Verification(_) if self.cfg.masked_checks => {
+                let command = t.tool_input.get("command").and_then(Value::as_str);
+                verification_outcome(command.unwrap_or(""), outcome, &t.output_tail)
+            }
+            _ => outcome,
+        };
         let observation = Observation::new(outcome, t.exit_code, &t.output_tail);
 
         let prediction = if self.cfg.predictions && t.tool_name == "Bash" {
@@ -313,7 +320,10 @@ impl EpisodeService {
         }
         Ok(StopDecision {
             block_reason: match decision {
-                GateDecision::Block(reason) if gate_on => Some(reason),
+                GateDecision::Block(reason) if gate_on => match last_check_detail(&episodes) {
+                    Some(detail) => Some(format!("{reason} {detail}")),
+                    None => Some(reason),
+                },
                 _ => None,
             },
         })
@@ -335,6 +345,26 @@ impl EpisodeService {
 
     pub fn list(&self, l: &ListEpisodes) -> Result<Vec<Episode>> {
         self.store.recent(l.session_id.as_deref(), l.limit)
+    }
+}
+
+/// Added to a block when the turn's last check could not be judged.
+pub const MASKED_HINT: &str = "The turn's last check had a pipe or another command after it, so \
+the exit status was not the check's own, and its output showed no pass or fail summary. Rerun it \
+without the pipe, or with `set -o pipefail;` in front.";
+
+/// Why the turn's last check is not evidence, so a model that ran one after
+/// its edit is not told only that it ran none.
+fn last_check_detail(episodes: &[Episode]) -> Option<String> {
+    let last = episodes.iter().rev().find(|e| e.kind == "verify")?;
+    let class = last.verify_class.as_deref().unwrap_or("check");
+    match Outcome::parse(&last.outcome)? {
+        Outcome::Fail => Some(match last.exit_code {
+            Some(code) => format!("The turn's last check ({class}) failed with exit {code}."),
+            None => format!("The turn's last check ({class}) failed."),
+        }),
+        Outcome::Unknown if exit_status_masked(&last.summary) => Some(MASKED_HINT.to_string()),
+        _ => None,
     }
 }
 
@@ -429,6 +459,72 @@ mod tests {
         })
         .unwrap()
         .block_reason
+    }
+
+    #[test]
+    fn a_piped_check_is_judged_by_its_output() {
+        let (_d, s) = service(PredictionConfig::default());
+        let piped = json!({"command": "cargo test 2>&1 | tail -3"});
+        s.tool_ended(ended("a", "Edit", json!({"file_path": "x.rs"}), "ok", ""))
+            .unwrap();
+        // `tail` exits 0 although a test failed.
+        s.tool_ended(ended(
+            "b",
+            "Bash",
+            piped.clone(),
+            "ok",
+            "test result: FAILED. 3 passed; 1 failed",
+        ))
+        .unwrap();
+        let reason = stop(&s, false).expect("a failed check is not evidence");
+        assert!(
+            reason.ends_with("The turn's last check (cargo test) failed."),
+            "{reason}"
+        );
+        // No summary in the output: unknown, with a way out.
+        s.tool_ended(ended("c", "Bash", piped.clone(), "ok", "Compiling x"))
+            .unwrap();
+        let reason = stop(&s, false).expect("an unjudged check is not evidence");
+        assert!(reason.ends_with(MASKED_HINT), "{reason}");
+        s.tool_ended(ended("d", "Bash", piped, "ok", "test result: ok. 4 passed"))
+            .unwrap();
+        assert_eq!(stop(&s, false), None);
+        let outcomes: Vec<String> = s
+            .list(&ListEpisodes {
+                session_id: Some("s1".into()),
+                limit: 10,
+            })
+            .unwrap()
+            .into_iter()
+            .map(|e| format!("{} {} {:?}", e.id, e.outcome, e.exit_code))
+            .collect();
+        assert!(
+            outcomes.contains(&"b fail None".to_string()),
+            "{outcomes:?}"
+        );
+        assert!(
+            outcomes.contains(&"c unknown None".to_string()),
+            "{outcomes:?}"
+        );
+    }
+
+    #[test]
+    fn masked_checks_off_trusts_the_exit_status() {
+        let (_d, s) = service(PredictionConfig {
+            masked_checks: false,
+            ..PredictionConfig::default()
+        });
+        s.tool_ended(ended("a", "Edit", json!({"file_path": "x.rs"}), "ok", ""))
+            .unwrap();
+        s.tool_ended(ended(
+            "b",
+            "Bash",
+            json!({"command": "cargo test | tail -3"}),
+            "ok",
+            "test result: FAILED. 1 failed",
+        ))
+        .unwrap();
+        assert_eq!(stop(&s, false), None);
     }
 
     #[test]
