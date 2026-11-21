@@ -278,6 +278,7 @@ impl MemoryService {
             shown: 0,
             withheld: 0,
             evidence: vec![],
+            ..Memory::default()
         };
         self.store.insert(&m)?;
         log!("memory {} added at {} in {}", m.id, m.place, m.repo_id);

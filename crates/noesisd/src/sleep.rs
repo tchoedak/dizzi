@@ -1,9 +1,18 @@
-//! SleepOrchestrator (build item 2, slice 2; inspiration 3.1, 3.2, 3.5):
-//! consolidates recent sessions into memories offline. It builds a digest
-//! per repo from episodes, gate stops, the human's prompts and feedback
-//! notes, asks a read-only headless agent for memories, checks every
-//! proposal, writes each repo's accepted memories in one transaction as
-//! unreviewed (`probation`), and delivers a memory diff to agent-inbox.
+//! SleepOrchestrator (build item 2, slices 2 and 3; inspiration 3.1-3.5,
+//! 4.4): consolidates recent sessions into memories offline and reshapes
+//! the memories already there.
+//!
+//! One run:
+//! 1. Gathers, per repo, the episodes, gate stops, the human's prompts,
+//!    feedback notes and the memories shown since the last run.
+//! 2. For every repo worked in since then, runs due verifiers (spaced) and
+//!    downscales weights, so the model sees current states.
+//! 3. Asks a read-only headless agent, per repo, for new memories,
+//!    judgments of the shown ones and revisions of its own.
+//! 4. Checks every item, applies what passes, archives memories that fell
+//!    too weak, and writes the whole run in one transaction.
+//! 5. Delivers a memory diff to agent-inbox.
+//!
 //! The rules live in `noesis-memory`; this module does the IO.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -17,12 +26,19 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use noesis_contracts::{
-    DroppedProposal, Memory, SleepRepoResult, SleepReport, SleepRequest, StopRecord,
+    DroppedProposal, JudgedSurfacing, Memory, MemoryChange, MemoryRevision, SleepRepoResult,
+    SleepReport, SleepRequest, StopRecord,
 };
 use noesis_episodes::prompts::{format_utc, prompts};
 use noesis_memory::diff;
-use noesis_memory::digest::{render as render_digest, Block, Note, RepoInput, SessionInput, Step};
-use noesis_memory::proposal::{check, instructions, parse_output, CheckContext, OUTPUT_SCHEMA};
+use noesis_memory::digest::{
+    render as render_digest, Block, Note, RepoInput, SessionInput, Shown, Step,
+};
+use noesis_memory::proposal::{
+    check, check_judgment, check_revision, instructions, parse_output, CheckContext, Revision,
+    OUTPUT_SCHEMA,
+};
+use noesis_memory::reshape::{archive_if_weak, decayed, is_live, judged, verified, verify_due};
 use noesis_memory::verifier::Verifier;
 
 use crate::config::MemoryConfig;
@@ -33,7 +49,7 @@ use crate::redact::redact;
 use crate::sources::{transcripts, worktree};
 use crate::store::episodes::{EpisodeRow, EpisodeStore};
 use crate::store::feedback::FeedbackStore;
-use crate::store::memory::{MemoryStore, RunOutcome};
+use crate::store::memory::{MemoryStore, RunOutcome, ShownRow, SleepWrite};
 use crate::util::{now_secs, private_dir, write_private};
 
 /// Digest size per repo, in characters.
@@ -44,7 +60,8 @@ const MAX_REPOS: usize = 3;
 const FIRST_WINDOW_DAYS: i64 = 7;
 /// Transcripts are read from their end, at most this much.
 const TRANSCRIPT_MAX_BYTES: u64 = 32 * 1024 * 1024;
-/// A sleep memory starts weaker than any the human wrote (memory.md, Decided).
+/// A sleep memory starts weaker than any the human wrote (memory.md,
+/// Decided); a rewritten one starts again from here.
 const PROBATION_WEIGHT: f64 = 0.3;
 const INBOX_TOPIC: &str = "noesis-sleep";
 /// How often the scheduler checks whether a run is due.
@@ -72,7 +89,93 @@ struct RepoWork {
     digest: String,
     refs: Vec<String>,
     sessions: u32,
+    /// The repo's memories as this run has reshaped them, rejected ones
+    /// included.
     existing: Vec<Memory>,
+    /// Shown surfacings in the digest: reference to memory id.
+    shown: HashMap<String, String>,
+}
+
+/// What one repo's answer contributes, once checked.
+struct RepoPlan {
+    result: SleepRepoResult,
+    /// Surfacing seq, memory id, judgment, reference.
+    judgments: Vec<(i64, String, String, String)>,
+    revisions: Vec<Revision>,
+}
+
+/// Every memory of the repos worked in since the last sleep, as this run
+/// changes it, with the reasons for each change.
+#[derive(Default)]
+struct Ledger {
+    before: HashMap<String, Memory>,
+    now: BTreeMap<String, Memory>,
+    reasons: HashMap<String, Vec<String>>,
+}
+
+impl Ledger {
+    fn add(&mut self, m: Memory) {
+        self.before.insert(m.id.clone(), m.clone());
+        self.now.insert(m.id.clone(), m);
+    }
+
+    fn get(&self, id: &str) -> Option<&Memory> {
+        self.now.get(id)
+    }
+
+    fn ids(&self) -> Vec<String> {
+        self.now.keys().cloned().collect()
+    }
+
+    fn of_repo(&self, repo_id: &str) -> Vec<Memory> {
+        self.now
+            .values()
+            .filter(|m| m.repo_id == repo_id)
+            .cloned()
+            .collect()
+    }
+
+    /// Applies `f` to the memory; the reason it returns is recorded.
+    fn change(&mut self, id: &str, f: impl FnOnce(&mut Memory) -> Option<String>) {
+        if let Some(m) = self.now.get_mut(id) {
+            if let Some(reason) = f(m) {
+                self.reasons.entry(id.to_string()).or_default().push(reason);
+            }
+        }
+    }
+
+    /// The memories to rewrite in the store, and the weight or state
+    /// changes for the diff.
+    fn finish(self) -> (Vec<Memory>, Vec<MemoryChange>) {
+        let mut updates = Vec::new();
+        let mut changes = Vec::new();
+        for (id, m) in self.now {
+            let b = &self.before[&id];
+            if *b == m {
+                continue;
+            }
+            if b.weight != m.weight || b.state != m.state {
+                changes.push(MemoryChange {
+                    memory_id: id.clone(),
+                    repo_id: m.repo_id.clone(),
+                    place: m.place.clone(),
+                    text: m.text.clone(),
+                    from_state: b.state.clone(),
+                    to_state: m.state.clone(),
+                    from_weight: b.weight,
+                    to_weight: m.weight,
+                    reasons: self.reasons.get(&id).cloned().unwrap_or_default(),
+                });
+            }
+            updates.push(m);
+        }
+        changes.sort_by(|a, b| {
+            a.repo_id
+                .cmp(&b.repo_id)
+                .then(a.memory_id.cmp(&b.memory_id))
+        });
+        (updates, changes)
+    }
 }
 
 impl SleepService {
@@ -105,7 +208,8 @@ impl SleepService {
     }
 
     /// One run, now. Returns the report; an error means the run could not
-    /// start or gather its input, and is recorded as a failed run.
+    /// start, gather its input or write its result, and is recorded as a
+    /// failed run.
     pub fn run(&self, req: &SleepRequest) -> Result<SleepReport> {
         let _guard = self
             .running
@@ -126,7 +230,7 @@ impl SleepService {
         }
         log!("sleep {run_id} started (since {} UTC)", format_utc(since));
 
-        let mut report = match self.consolidate(&run_id, since, req.dry_run) {
+        let mut report = match self.consolidate(&run_id, since, now, req.dry_run) {
             Ok(r) => r,
             Err(e) => {
                 if !req.dry_run {
@@ -196,8 +300,53 @@ impl SleepService {
         .map(Some)
     }
 
-    fn consolidate(&self, run_id: &str, since: i64, dry_run: bool) -> Result<SleepReport> {
-        let mut work = self.gather(since)?;
+    fn consolidate(
+        &self,
+        run_id: &str,
+        since: i64,
+        now: i64,
+        dry_run: bool,
+    ) -> Result<SleepReport> {
+        let inputs = self.gather(since)?;
+
+        // Reshape only where there was work: a memory whose repo was not
+        // touched had no chance to be used, so it neither decays nor is
+        // verified.
+        let mut ledger = Ledger::default();
+        for (repo, _) in &inputs {
+            for m in self.memory.list(Some(&repo.id), true)? {
+                ledger.add(m);
+            }
+        }
+        let roots: HashMap<String, PathBuf> = inputs
+            .iter()
+            .map(|(r, _)| (r.id.clone(), r.root.clone()))
+            .collect();
+        self.verify_and_decay(&mut ledger, &roots, now);
+
+        let mut work = Vec::new();
+        for (repo, mut input) in inputs {
+            let (rejected, existing): (Vec<Memory>, Vec<Memory>) = ledger
+                .of_repo(&repo.id)
+                .into_iter()
+                .partition(|m| m.state == "rejected");
+            input.existing = existing;
+            input.rejected = rejected;
+            let digest = render_digest(&input, DIGEST_CHARS);
+            if digest.refs.is_empty() {
+                continue;
+            }
+            let mut all = input.existing;
+            all.extend(input.rejected);
+            work.push(RepoWork {
+                sessions: digest.sessions as u32,
+                repo,
+                digest: digest.text,
+                refs: digest.refs,
+                existing: all,
+                shown: digest.shown.into_iter().collect(),
+            });
+        }
         work.sort_by(|a, b| {
             b.refs
                 .len()
@@ -211,25 +360,51 @@ impl SleepService {
             );
             work.truncate(MAX_REPOS);
         }
+
         let run_dir = self.home.join("sleep").join(run_id);
         let mut repos = Vec::new();
+        let mut write = SleepWrite::default();
         for w in &work {
-            let result = match self.consolidate_repo(&run_dir, w, dry_run) {
-                Ok(r) => r,
+            match self.consolidate_repo(&run_dir, w) {
+                Ok(plan) => {
+                    for (seq, memory_id, judgment, reference) in &plan.judgments {
+                        ledger.change(memory_id, |m| {
+                            judged(m, judgment).map(|r| format!("{r} ({reference})"))
+                        });
+                        write.judgments.push((*seq, judgment.clone()));
+                    }
+                    for r in &plan.revisions {
+                        apply_revision(&mut ledger, r);
+                    }
+                    write.inserts.extend(plan.result.added.iter().cloned());
+                    repos.push(plan.result);
+                }
                 Err(e) => {
                     log!("sleep {run_id}: {} failed: {e:#}", w.repo.id);
-                    SleepRepoResult {
+                    repos.push(SleepRepoResult {
                         repo_id: w.repo.id.clone(),
                         sessions: w.sessions,
                         moments: w.refs.len() as u32,
                         added: vec![],
                         dropped: vec![],
+                        judged: vec![],
+                        revised: vec![],
                         error: Some(format!("{e:#}")),
-                    }
+                    });
                 }
-            };
-            repos.push(result);
+            }
         }
+        for id in ledger.ids() {
+            ledger.change(&id, archive_if_weak);
+        }
+        let (updates, changes) = ledger.finish();
+        write.updates = updates;
+        if !dry_run {
+            self.memory
+                .write_sleep(&write)
+                .context("write the run's memory changes")?;
+        }
+
         let status = if dry_run {
             "dry-run"
         } else if repos.is_empty() {
@@ -246,11 +421,42 @@ impl SleepService {
             repos,
             diff_path: None,
             error: None,
+            changes,
         })
     }
 
-    /// Everything since `since`, grouped by repo, as digests.
-    fn gather(&self, since: i64) -> Result<Vec<RepoWork>> {
+    /// Spaced verification (4.4), then downscaling (3.3), for every live
+    /// memory in the ledger. A verifier that cannot run changes nothing
+    /// and is logged.
+    fn verify_and_decay(&self, ledger: &mut Ledger, roots: &HashMap<String, PathBuf>, now: i64) {
+        for id in ledger.ids() {
+            let Some(m) = ledger.get(&id).cloned() else {
+                continue;
+            };
+            if !is_live(&m.state) {
+                continue;
+            }
+            if self.cfg.spaced_verification && verify_due(&m, now) {
+                let spec = m.verifier.as_deref().unwrap_or_default();
+                let result = Verifier::parse(spec).map_err(|e| anyhow!(e)).and_then(|v| {
+                    let root = roots
+                        .get(&m.repo_id)
+                        .ok_or_else(|| anyhow!("no checkout of {} in this run", m.repo_id))?;
+                    holds(&v, root)
+                });
+                match result {
+                    Ok(passed) => ledger.change(&id, |m| Some(verified(m, passed, now).into())),
+                    Err(e) => log!("sleep: verifier of {id} could not run: {e:#}"),
+                }
+            }
+            if self.cfg.decay < 1.0 {
+                ledger.change(&id, |m| Some(decayed(m, self.cfg.decay)));
+            }
+        }
+    }
+
+    /// Everything since `since`, per repo, with no memories filled in yet.
+    fn gather(&self, since: i64) -> Result<Vec<(Repo, RepoInput)>> {
         let mut by_session: BTreeMap<String, Vec<EpisodeRow>> = BTreeMap::new();
         for row in self.episodes.since(since)? {
             by_session
@@ -274,6 +480,14 @@ impl SleepService {
                     .push(Block { at, after_seq });
             }
         }
+        let mut shown_rows: HashMap<String, Vec<ShownRow>> = HashMap::new();
+        for row in self.memory.shown_unjudged_since(since)? {
+            shown_rows
+                .entry(row.session_id.clone())
+                .or_default()
+                .push(row);
+        }
+        let mut memories: HashMap<String, Option<Memory>> = HashMap::new();
 
         let mut repos: HashMap<String, Option<Repo>> = HashMap::new();
         let mut repo_of = |cwd: &str| -> Result<Option<Repo>> {
@@ -339,7 +553,29 @@ impl SleepService {
                 None => vec![],
             };
             let session_blocks = blocks.remove(&session_id).unwrap_or_default();
+            let session_shown = shown_rows.remove(&session_id).unwrap_or_default();
             for (_, (repo, rows)) in by_repo {
+                // Memories shown in this session that belong to this repo
+                // and can still change.
+                let mut shown = Vec::new();
+                for row in &session_shown {
+                    if !memories.contains_key(&row.memory_id) {
+                        let m = self.memory.get(&row.memory_id)?;
+                        memories.insert(row.memory_id.clone(), m);
+                    }
+                    let Some(m) = memories[&row.memory_id].as_ref() else {
+                        continue;
+                    };
+                    if m.repo_id == repo.id && is_live(&m.state) {
+                        shown.push(Shown {
+                            seq: row.seq,
+                            memory_id: m.id.clone(),
+                            text: m.text.clone(),
+                            tool_use_id: row.tool_use_id.clone(),
+                            at: row.at,
+                        });
+                    }
+                }
                 let steps = rows
                     .into_iter()
                     .map(|r| Step {
@@ -363,6 +599,7 @@ impl SleepService {
                     host: host.clone(),
                     steps,
                     prompts: session_prompts.clone(),
+                    shown,
                 });
             }
         }
@@ -382,39 +619,10 @@ impl SleepService {
                 });
             }
         }
-
-        let mut work = Vec::new();
-        for (_, (repo, mut input)) in inputs {
-            let (rejected, existing): (Vec<Memory>, Vec<Memory>) = self
-                .memory
-                .list(Some(&repo.id), true)?
-                .into_iter()
-                .partition(|m| m.state == "rejected");
-            input.existing = existing;
-            input.rejected = rejected;
-            let digest = render_digest(&input, DIGEST_CHARS);
-            if digest.refs.is_empty() {
-                continue;
-            }
-            let mut all = input.existing.clone();
-            all.extend(input.rejected.iter().cloned());
-            work.push(RepoWork {
-                sessions: digest.sessions as u32,
-                repo,
-                digest: digest.text,
-                refs: digest.refs,
-                existing: all,
-            });
-        }
-        Ok(work)
+        Ok(inputs.into_values().collect())
     }
 
-    fn consolidate_repo(
-        &self,
-        run_dir: &Path,
-        w: &RepoWork,
-        dry_run: bool,
-    ) -> Result<SleepRepoResult> {
+    fn consolidate_repo(&self, run_dir: &Path, w: &RepoWork) -> Result<RepoPlan> {
         let dir = run_dir.join(slug(&w.repo.id));
         fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
         private_dir(&dir).with_context(|| format!("restrict {}", dir.display()))?;
@@ -430,7 +638,7 @@ impl SleepService {
         write_private(&digest, &redact(&w.digest).0)?;
         write_private(&schema, OUTPUT_SCHEMA)?;
         let max = self.cfg.max_new_per_repo as usize;
-        let prompt = instructions(&digest.display().to_string(), max);
+        let prompt = instructions(&digest.display().to_string(), max, self.cfg.judge);
         write_private(&instr, &prompt)?;
 
         let files = SleepFiles {
@@ -469,9 +677,9 @@ impl SleepService {
                 log_path.display()
             );
         }
-        let answer = fs::read_to_string(&result)
+        let text = fs::read_to_string(&result)
             .with_context(|| format!("read the sleeper's answer {}", result.display()))?;
-        let proposals = parse_output(&answer)
+        let answer = parse_output(&text)
             .map_err(|e| anyhow!("invalid answer ({e}); see {}", result.display()))?;
 
         let repo_files = worktree::files(&w.repo.root)?;
@@ -481,21 +689,27 @@ impl SleepService {
             files: &repo_files,
             existing: &w.existing,
         };
+        // A claim written to the store must hold now and carry no secret.
+        let io_checks = |text: &str, verifier: Option<&str>| -> Result<(), String> {
+            if redact(text).1 > 0 {
+                return Err("the text looks like it contains a secret".into());
+            }
+            if let Some(spec) = verifier {
+                let v = Verifier::parse(spec)?;
+                match holds(&v, &w.repo.root) {
+                    Ok(true) => {}
+                    Ok(false) => return Err("its verifier does not hold now".into()),
+                    Err(e) => return Err(format!("its verifier could not run: {e:#}")),
+                }
+            }
+            Ok(())
+        };
+
         let mut accepted = Vec::new();
         let mut dropped = Vec::new();
-        for p in &proposals {
+        for p in &answer.memories {
             let verdict = check(p, &ctx, &accepted).and_then(|p| {
-                if redact(&p.text).1 > 0 {
-                    return Err("the text looks like it contains a secret".into());
-                }
-                if let Some(spec) = &p.verifier {
-                    let v = Verifier::parse(spec)?;
-                    match holds(&v, &w.repo.root) {
-                        Ok(true) => {}
-                        Ok(false) => return Err("its verifier does not hold now".into()),
-                        Err(e) => return Err(format!("its verifier could not run: {e:#}")),
-                    }
-                }
+                io_checks(&p.text, p.verifier.as_deref())?;
                 if accepted.len() >= max {
                     return Err(format!("over the limit of {max} new memories per run"));
                 }
@@ -510,6 +724,69 @@ impl SleepService {
                 }),
             }
         }
+
+        let mut judgments = Vec::new();
+        let mut judged_refs = HashSet::new();
+        let mut judged_out = Vec::new();
+        for j in &answer.judgments {
+            let verdict = if self.cfg.judge {
+                check_judgment(j, &w.shown, &judged_refs).and_then(|memory_id| {
+                    let seq = j
+                        .surfacing
+                        .strip_prefix("s:")
+                        .and_then(|n| n.parse::<i64>().ok())
+                        .ok_or(format!("{} is not an `s:<n>` reference", j.surfacing))?;
+                    Ok((seq, memory_id))
+                })
+            } else {
+                Err("judging is off".into())
+            };
+            match verdict {
+                Ok((seq, memory_id)) => {
+                    judged_refs.insert(j.surfacing.clone());
+                    judged_out.push(JudgedSurfacing {
+                        reference: j.surfacing.clone(),
+                        memory_id: memory_id.clone(),
+                        judgment: j.judgment.clone(),
+                        why: j.why.clone(),
+                    });
+                    judgments.push((seq, memory_id, j.judgment.clone(), j.surfacing.clone()));
+                }
+                Err(reason) => dropped.push(DroppedProposal {
+                    place: j.surfacing.clone(),
+                    text: format!("judged {}: {}", j.judgment, j.why),
+                    reason,
+                }),
+            }
+        }
+
+        let mut revisions = Vec::new();
+        let mut revised_ids = HashSet::new();
+        for r in &answer.revisions {
+            let verdict = if self.cfg.judge {
+                check_revision(r, &ctx, &accepted, &revised_ids).and_then(|()| match &r.text {
+                    Some(t) => io_checks(t, r.verifier.as_deref()),
+                    None => Ok(()),
+                })
+            } else {
+                Err("revising is off".into())
+            };
+            match verdict {
+                Ok(()) => {
+                    revised_ids.insert(r.memory.clone());
+                    if let Some(into) = &r.into {
+                        revised_ids.insert(into.clone());
+                    }
+                    revisions.push(r.clone());
+                }
+                Err(reason) => dropped.push(DroppedProposal {
+                    place: r.memory.clone(),
+                    text: format!("{} {}: {}", r.action, r.memory, r.why),
+                    reason,
+                }),
+            }
+        }
+
         let added: Vec<Memory> = accepted
             .into_iter()
             .map(|p| Memory {
@@ -523,21 +800,33 @@ impl SleepService {
                 state: "probation".into(),
                 source: "sleep".into(),
                 created_at: now_secs(),
-                shown: 0,
-                withheld: 0,
                 evidence: p.evidence,
+                ..Memory::default()
             })
             .collect();
-        if !dry_run {
-            self.memory.insert_all(&added)?;
-        }
-        Ok(SleepRepoResult {
-            repo_id: w.repo.id.clone(),
-            sessions: w.sessions,
-            moments: w.refs.len() as u32,
-            added,
-            dropped,
-            error: None,
+        Ok(RepoPlan {
+            result: SleepRepoResult {
+                repo_id: w.repo.id.clone(),
+                sessions: w.sessions,
+                moments: w.refs.len() as u32,
+                added,
+                dropped,
+                judged: judged_out,
+                revised: revisions
+                    .iter()
+                    .map(|r| MemoryRevision {
+                        action: r.action.clone(),
+                        memory_id: r.memory.clone(),
+                        into: r.into.clone(),
+                        text: r.text.clone(),
+                        verifier: r.verifier.clone(),
+                        why: r.why.clone(),
+                    })
+                    .collect(),
+                error: None,
+            },
+            judgments,
+            revisions,
         })
     }
 
@@ -582,6 +871,57 @@ impl SleepService {
             );
         }
         Ok(())
+    }
+}
+
+/// Applies a checked revision to the ledger. A rewritten memory, or a merge
+/// target given new text, is unreviewed again: `probation`, at least the
+/// probation weight, verified afresh next sleep.
+fn apply_revision(ledger: &mut Ledger, r: &Revision) {
+    let rewrite = |m: &mut Memory, text: &str, verifier: Option<String>| {
+        m.text = text.to_string();
+        m.verifier = verifier;
+        m.state = "probation".into();
+        m.weight = m.weight.max(PROBATION_WEIGHT);
+        m.verify_interval_days = None;
+        m.next_verify_at = None;
+    };
+    let cite = |m: &mut Memory, more: &[String]| {
+        for e in more {
+            if !m.evidence.contains(e) {
+                m.evidence.push(e.clone());
+            }
+        }
+    };
+    match (r.action.as_str(), r.into.as_deref()) {
+        ("rewrite", _) => ledger.change(&r.memory, |m| {
+            rewrite(m, r.text.as_deref().unwrap_or_default(), r.verifier.clone());
+            cite(m, &r.evidence);
+            Some("rewritten by sleep".into())
+        }),
+        ("merge", Some(into)) => {
+            let carried = ledger
+                .get(&r.memory)
+                .map(|m| m.evidence.clone())
+                .unwrap_or_default();
+            ledger.change(&r.memory, |m| {
+                m.state = "archived".into();
+                m.merged_into = Some(into.to_string());
+                Some(format!("merged into {into}"))
+            });
+            ledger.change(into, |m| {
+                if let Some(t) = &r.text {
+                    rewrite(m, t, r.verifier.clone());
+                }
+                cite(m, &carried);
+                cite(m, &r.evidence);
+                Some(format!("{} merged into it", r.memory))
+            });
+        }
+        _ => ledger.change(&r.memory, |m| {
+            m.state = "archived".into();
+            Some("archived by sleep".into())
+        }),
     }
 }
 
@@ -889,6 +1229,262 @@ mod tests {
             dropped[4].reason.contains("duplicates memory"),
             "{dropped:?}"
         );
+    }
+
+    fn repo_id(f: &Fixture) -> String {
+        resolve_repo(&f.repo).unwrap().unwrap().id
+    }
+
+    fn stored(f: &Fixture, id: &str, repo: &str, source: &str, state: &str, weight: f64) -> Memory {
+        let m = Memory {
+            id: id.into(),
+            repo_id: repo.into(),
+            place: "path:src/db.rs".into(),
+            text: format!("Claim {id} about the database module."),
+            weight,
+            state: state.into(),
+            source: source.into(),
+            ..Memory::default()
+        };
+        f.memory.insert(&m).unwrap();
+        m
+    }
+
+    fn show(f: &Fixture, memory: &str, session: &str, tool_use_id: &str) -> i64 {
+        f.memory
+            .insert_surfacing(&crate::store::memory::NewSurfacing {
+                memory_id: memory,
+                session_id: session,
+                prompt_id: Some("p"),
+                tool_use_id,
+                withheld: false,
+                before_first_edit: Some(true),
+                chars: 40,
+            })
+            .unwrap();
+        f.memory
+            .shown_unjudged_since(0)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.memory_id == memory)
+            .unwrap()
+            .seq
+    }
+
+    fn full_answer(judgments: serde_json::Value, revisions: serde_json::Value) -> String {
+        serde_json::json!({"memories": [], "judgments": judgments, "revisions": revisions})
+            .to_string()
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn sleep_judges_shown_memories_and_revises_its_own() {
+        let f = fixture();
+        f.fail_then_fix("s1");
+        let repo = repo_id(&f);
+        stored(&f, "m-used", &repo, "sleep", "probation", 0.3);
+        stored(&f, "m-stale", &repo, "sleep", "stale", 0.5);
+        stored(&f, "m-dup", &repo, "sleep", "active", 0.4);
+        stored(&f, "m-gone", &repo, "sleep", "active", 0.4);
+        stored(&f, "m-human", &repo, "human", "active", 1.0);
+        let seq = show(&f, "m-used", "s1", "t2");
+        let human_seq = show(&f, "m-human", "s1", "t1");
+
+        let svc = f.service(f.sleeper(&full_answer(
+            serde_json::json!([
+                {"surfacing": format!("s:{seq}"), "judgment": "used", "why": "it fixed the call"},
+                {"surfacing": format!("s:{human_seq}"), "judgment": "wrong", "why": "misled it"},
+                {"surfacing": "s:999", "judgment": "used", "why": "made up"}
+            ]),
+            serde_json::json!([
+                {"action": "rewrite", "memory": "m-stale", "into": null,
+                 "text": "migrate() lives in src/db.rs and runs on open.",
+                 "verifier": "contains:src/db.rs:fn migrate", "evidence": ["e:t1"], "why": "stale"},
+                {"action": "merge", "memory": "m-dup", "into": "m-human", "text": null,
+                 "verifier": null, "evidence": [], "why": "same claim"},
+                {"action": "archive", "memory": "m-gone", "into": null, "text": null,
+                 "verifier": null, "evidence": [], "why": "obsolete"},
+                {"action": "rewrite", "memory": "m-human", "into": null, "text": "x",
+                 "verifier": null, "evidence": [], "why": "w"}
+            ]),
+        )));
+        let r = run(&svc, false);
+        assert_eq!(r.status, "ok", "{r:?}");
+        let seen = fs::read_to_string(f.dir.path().join("seen.md")).unwrap();
+        assert!(
+            seen.contains(&format!("[s:{seq}] MEMORY SHOWN: [m-used]")),
+            "{seen}"
+        );
+        let res = &r.repos[0];
+        assert_eq!(res.judged.len(), 2, "{res:?}");
+        assert_eq!(res.revised.len(), 3, "{res:?}");
+        let reasons: Vec<&str> = res.dropped.iter().map(|d| d.reason.as_str()).collect();
+        assert!(
+            reasons.iter().any(|r| r.contains("not a shown surfacing")),
+            "{reasons:?}"
+        );
+        // m-human was the merge target, so a second change to it is refused.
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.contains("m-human is already revised")),
+            "{reasons:?}"
+        );
+
+        let get = |id: &str| f.memory.get(id).unwrap().unwrap();
+        // Used: decayed (no verifier: x0.7225), then +0.3, and confirmed.
+        let used = get("m-used");
+        assert_eq!(used.state, "active");
+        assert!(close(used.weight, 0.3 * 0.7225 + 0.3), "{}", used.weight);
+        // Judged wrong: stale, even though the human wrote it.
+        assert_eq!(get("m-human").state, "stale");
+        let rewritten = get("m-stale");
+        assert_eq!(
+            (rewritten.state.as_str(), rewritten.text.as_str()),
+            (
+                "probation",
+                "migrate() lives in src/db.rs and runs on open."
+            )
+        );
+        assert!(rewritten.evidence.contains(&"e:t1".to_string()));
+        let merged = get("m-dup");
+        assert_eq!(
+            (merged.state.as_str(), merged.merged_into.as_deref()),
+            ("archived", Some("m-human"))
+        );
+        assert_eq!(
+            get("m-human").text,
+            "Claim m-human about the database module."
+        );
+        assert_eq!(get("m-gone").state, "archived");
+        assert!(f.memory.shown_unjudged_since(0).unwrap().is_empty());
+
+        let diff = fs::read_to_string(r.diff_path.as_deref().unwrap()).unwrap();
+        assert!(
+            diff.contains(&format!("`s:{seq}` `m-used`: **used**")),
+            "{diff}"
+        );
+        assert!(diff.contains("merged `m-dup` into `m-human`"), "{diff}");
+        assert!(diff.contains("**stale**"), "{diff}");
+        assert!(f.inbox().contains("2 judged, 3 revised"), "{}", f.inbox());
+    }
+
+    #[test]
+    fn verification_and_decay_touch_only_repos_worked_in() {
+        let f = fixture();
+        f.fail_then_fix("s1");
+        let repo = repo_id(&f);
+        let mut holds_now = stored(&f, "m-ok", &repo, "human", "probation", 0.3);
+        holds_now.verifier = Some("contains:src/db.rs:fn migrate".into());
+        let mut broken = stored(&f, "m-broken", &repo, "human", "active", 1.0);
+        broken.verifier = Some("contains:src/db.rs:fn open".into());
+        f.memory
+            .write_sleep(&SleepWrite {
+                updates: vec![holds_now, broken],
+                ..SleepWrite::default()
+            })
+            .unwrap();
+        stored(&f, "m-weak", &repo, "sleep", "active", 0.12);
+        stored(
+            &f,
+            "m-away",
+            "github.com/o/untouched",
+            "human",
+            "active",
+            1.0,
+        );
+
+        let svc = f.service(f.sleeper(&full_answer(serde_json::json!([]), serde_json::json!([]))));
+        let dry = run(&svc, true);
+        assert!(!dry.changes.is_empty());
+        assert_eq!(
+            f.memory.get("m-ok").unwrap().unwrap().state,
+            "probation",
+            "dry runs write nothing"
+        );
+
+        let r = run(&svc, false);
+        let get = |id: &str| f.memory.get(id).unwrap().unwrap();
+        let ok = get("m-ok");
+        assert_eq!(ok.state, "active", "a later verifier pass confirms it");
+        assert!(close(ok.weight, (0.3 + 0.05) * 0.85), "{}", ok.weight);
+        assert_eq!(ok.verify_interval_days, Some(2));
+        assert_eq!(get("m-broken").state, "stale");
+        assert_eq!(get("m-weak").state, "archived");
+        let away = get("m-away");
+        assert_eq!((away.state.as_str(), away.weight), ("active", 1.0));
+        assert!(r.changes.iter().all(|c| c.memory_id != "m-away"));
+        let weak = r.changes.iter().find(|c| c.memory_id == "m-weak").unwrap();
+        assert_eq!(weak.reasons, ["decay x0.72", "archived: weight below 0.1"]);
+
+        // Not due again tomorrow: the interval doubled.
+        let again = run(&svc, false);
+        assert!(again
+            .changes
+            .iter()
+            .filter(|c| c.memory_id == "m-ok")
+            .all(|c| !c.reasons.iter().any(|x| x.starts_with("verifier"))));
+    }
+
+    #[test]
+    fn with_judging_off_judgments_and_revisions_are_dropped() {
+        let f = fixture();
+        f.fail_then_fix("s1");
+        let repo = repo_id(&f);
+        stored(&f, "m-1", &repo, "sleep", "active", 0.9);
+        let seq = show(&f, "m-1", "s1", "t2");
+        let svc = SleepService::new(
+            f.memory.clone(),
+            f.episodes.clone(),
+            f.feedback.clone(),
+            MemoryConfig {
+                sleeper: f.sleeper(&full_answer(
+                    serde_json::json!([{"surfacing": format!("s:{seq}"), "judgment": "used", "why": "w"}]),
+                    serde_json::json!([{"action": "archive", "memory": "m-1", "into": null,
+                        "text": null, "verifier": null, "evidence": [], "why": "w"}]),
+                )),
+                judge: false,
+                decay: 1.0,
+                ..MemoryConfig::default()
+            },
+            f.home(),
+            f.repo.clone(),
+            f.dir.path().join("user"),
+        )
+        .with_inbox(vec!["true".into()]);
+        let r = run(&svc, false);
+        let reasons: Vec<&str> = r.repos[0]
+            .dropped
+            .iter()
+            .map(|d| d.reason.as_str())
+            .collect();
+        assert_eq!(reasons, ["judging is off", "revising is off"]);
+        let m = f.memory.get("m-1").unwrap().unwrap();
+        assert_eq!(
+            (m.state.as_str(), m.weight),
+            ("active", 0.9),
+            "decay 1.0 is off"
+        );
+        let prompt = fs::read_to_string(
+            fs::read_dir(f.home().join("sleep"))
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| p.is_dir())
+                .unwrap()
+                .read_dir()
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path()
+                .join("instructions.md"),
+        )
+        .unwrap();
+        assert!(!prompt.contains("MEMORY SHOWN entry"));
     }
 
     #[test]

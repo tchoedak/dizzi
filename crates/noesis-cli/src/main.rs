@@ -239,13 +239,15 @@ fn hooks_off() -> bool {
 }
 
 fn run_prompt_submit() -> Result<ExitCode> {
-    if hooks_off() {
-        return Ok(ExitCode::SUCCESS);
-    }
+    // Read the whole payload even when off: a hook that exits unread
+    // makes the host's write fail with a broken pipe.
     let mut input = String::new();
     std::io::stdin()
         .read_to_string(&mut input)
         .context("read hook input")?;
+    if hooks_off() {
+        return Ok(ExitCode::SUCCESS);
+    }
     let home = paths::noesis_home()?;
     if let Some(out) = hook::prompt_submit(&input, &home, &client()?)? {
         println!("{out}");
@@ -255,13 +257,15 @@ fn run_prompt_submit() -> Result<ExitCode> {
 
 /// Never fails the host session: problems are reported as a hook message.
 fn run_episode_hook(kind: HookKind) -> Result<ExitCode> {
-    if hooks_off() {
-        return Ok(ExitCode::SUCCESS);
-    }
+    // Read the whole payload even when off: a hook that exits unread
+    // makes the host's write fail with a broken pipe.
     let mut input = String::new();
     std::io::stdin()
         .read_to_string(&mut input)
         .context("read hook input")?;
+    if hooks_off() {
+        return Ok(ExitCode::SUCCESS);
+    }
     let home = paths::noesis_home()?;
     if let Some(out) = episode_hooks::handle(kind, &input, &home, &client()?) {
         println!("{out}");
@@ -382,8 +386,8 @@ fn run_memory(action: MemoryAction) -> Result<ExitCode> {
             for m in ms {
                 let text: String = m.text.chars().take(70).collect();
                 println!(
-                    "{}  {:<8} shown {:>3} withheld {:>3}  {}  {text}",
-                    m.id, m.state, m.shown, m.withheld, m.place
+                    "{}  {:<9} {:.2}  shown {:>3} withheld {:>3}  {}  {text}",
+                    m.id, m.state, m.weight, m.shown, m.withheld, m.place
                 );
             }
         }
@@ -407,7 +411,17 @@ fn print_memory(m: &Memory) {
         println!("cue:       {c}");
     }
     if let Some(v) = &m.verifier {
-        println!("verifier:  {v}");
+        match (m.next_verify_at, m.verify_interval_days) {
+            (Some(at), Some(days)) => println!(
+                "verifier:  {v} (next run {} UTC, every {days} day{})",
+                noesis_episodes::prompts::format_utc(at),
+                if days == 1 { "" } else { "s" }
+            ),
+            _ => println!("verifier:  {v} (runs at the next sleep)"),
+        }
+    }
+    if let Some(into) = &m.merged_into {
+        println!("merged:    into {into}");
     }
     println!(
         "state:     {} (weight {:.2}, from {})",

@@ -131,6 +131,15 @@ pub struct MemoryConfig {
     pub max_new_per_repo: u32,
     /// Which headless agent proposes memories (read-only).
     pub sleeper: FixerConfig,
+    /// Downscaling (3.3): each sleep multiplies the weight of every memory
+    /// in a repo worked in since the last sleep by this (squared without a
+    /// verifier). 1.0 turns it off.
+    pub decay: f64,
+    /// Ask the sleeper to judge shown surfacings and revise its own
+    /// memories (slice 3).
+    pub judge: bool,
+    /// Run due verifiers during sleep, spacing passes out (4.4).
+    pub spaced_verification: bool,
 }
 
 impl Default for MemoryConfig {
@@ -147,6 +156,9 @@ impl Default for MemoryConfig {
             sleep_timeout_secs: 900,
             max_new_per_repo: 5,
             sleeper: FixerConfig::default(),
+            decay: 0.85,
+            judge: true,
+            spaced_verification: true,
         }
     }
 }
@@ -194,6 +206,12 @@ impl Config {
             bail!(
                 "memory.withhold_rate must be between 0 and 1, got {}",
                 raw.memory.withhold_rate
+            );
+        }
+        if !(raw.memory.decay > 0.0 && raw.memory.decay <= 1.0) {
+            bail!(
+                "memory.decay must be above 0 and at most 1 (1 turns decay off), got {}",
+                raw.memory.decay
             );
         }
         Ok(Config {
@@ -262,6 +280,8 @@ mod tests {
         for bad in [
             "withhold_rate = 1.5",
             "withhold_rate = -0.1",
+            "decay = 0.0",
+            "decay = 1.2",
             "surfaces = false",
             "[memory.sleeper]\nkind = \"command\"\nargv = []",
         ] {
