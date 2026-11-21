@@ -82,6 +82,7 @@ mod tests {
             shown: 0,
             withheld: 0,
             evidence: vec![],
+            ..Memory::default()
         }
     }
 

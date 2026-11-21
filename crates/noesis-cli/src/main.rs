@@ -382,8 +382,8 @@ fn run_memory(action: MemoryAction) -> Result<ExitCode> {
             for m in ms {
                 let text: String = m.text.chars().take(70).collect();
                 println!(
-                    "{}  {:<8} shown {:>3} withheld {:>3}  {}  {text}",
-                    m.id, m.state, m.shown, m.withheld, m.place
+                    "{}  {:<9} {:.2}  shown {:>3} withheld {:>3}  {}  {text}",
+                    m.id, m.state, m.weight, m.shown, m.withheld, m.place
                 );
             }
         }
@@ -407,7 +407,17 @@ fn print_memory(m: &Memory) {
         println!("cue:       {c}");
     }
     if let Some(v) = &m.verifier {
-        println!("verifier:  {v}");
+        match (m.next_verify_at, m.verify_interval_days) {
+            (Some(at), Some(days)) => println!(
+                "verifier:  {v} (next run {} UTC, every {days} day{})",
+                noesis_episodes::prompts::format_utc(at),
+                if days == 1 { "" } else { "s" }
+            ),
+            _ => println!("verifier:  {v} (runs at the next sleep)"),
+        }
+    }
+    if let Some(into) = &m.merged_into {
+        println!("merged:    into {into}");
     }
     println!(
         "state:     {} (weight {:.2}, from {})",

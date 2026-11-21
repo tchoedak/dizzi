@@ -644,34 +644,18 @@
       "group": "sleep",
       "card": {
         "role": "Orchestrator",
-        "purpose": "Offline consolidation of recent sessions into memories (3.1, 3.2, 3.5): gather, digest per repo, ask a read-only agent, check, write, report.",
+        "purpose": "Offline consolidation and reshaping (3.1-3.5, 4.4): gather, verify and downscale, digest per repo, ask a read-only agent for memories, judgments and revisions, check, apply, archive, write, report.",
         "in": "episodes, gate stops, transcripts (prompts), feedback notes since the last completed run",
-        "out": "probation memories; a memory diff delivered to agent-inbox (topic noesis-sleep); a sleep_runs row",
-        "does": [
-          "run when idle 30 min and none in 20 h, or on `noesis sleep`",
-          "digest at most 3 repos, redacted",
-          "launch the sleeper read-only with noesis hooks off",
-          "check every proposal; drop failures with reasons",
-          "write each repo's accepted memories in one transaction",
-          "deliver every run's diff, including empty and failed runs"
-        ],
-        "never": [
-          "run on a hook path",
-          "write a proposal that failed a check",
-          "let its own sessions record episodes or get memories"
-        ],
-        "fails": [
-          "sleeper failure, timeout or invalid answer -> nothing written for that repo, run failed, window not moved",
-          "gather error -> run recorded failed",
-          "delivery failure -> recorded on the run"
-        ],
+        "out": "probation memories, judged surfacings, reshaped and revised memories; a memory diff delivered to agent-inbox (topic noesis-sleep); a sleep_runs row",
+        "does": "run when idle 30 min and none in 20 h, or on `noesis sleep`; for repos worked in since the last sleep, run due verifiers and decay weights before the model step; digest at most 3 repos, redacted, with the memories shown and not yet judged; launch the sleeper read-only with noesis hooks off; check every proposal, judgment and revision; drop failures with reasons; write the whole run in one transaction; deliver every run's diff, including empty and failed runs",
+        "never": "run on a hook path; write an item that failed a check; let a model change a human-written memory's text; let its own sessions record episodes or get memories",
+        "fails": "sleeper failure, timeout or invalid answer -> nothing from that repo, run failed, window not moved; gather or write error -> run recorded failed, nothing written; a verifier that cannot run -> logged, memory unchanged; delivery failure -> recorded on the run",
         "paths": [
           "crates/noesisd/src/sleep.rs"
         ],
         "tests": [
           "crates/noesisd/src/sleep.rs"
-        ],
-        "notes": "Slice 2 forms memories only. Judging surfacings, rewrite/merge/archive, decay and spaced verification are slice 3 (memory.md section 3)."
+        ]
       },
       "shape": "box",
       "w": 210,
@@ -686,8 +670,8 @@
       "group": "sleep",
       "card": {
         "role": "Transform",
-        "purpose": "The sleep digest: the moments worth replaying per session (prediction errors, fail-then-fix loops, gate blocks, the human's prompts, feedback notes), each with a citable reference; sessions with the most signals first (3.2).",
-        "in": "steps, blocks, prompts, notes, existing and rejected memories",
+        "purpose": "The sleep digest: the moments worth replaying per session (prediction errors, fail-then-fix loops, gate blocks, the human's prompts, feedback notes, memories shown with what the agent did next), each with a citable reference; sessions with the most signals first (3.2).",
+        "in": "steps, blocks, prompts, notes, shown surfacings, existing and rejected memories with state, weight and author",
         "out": "digest text + its references",
         "never": [
           "read the store or the filesystem"
@@ -711,17 +695,16 @@
       "group": "sleep",
       "card": {
         "role": "Transform",
-        "purpose": "Check proposals (place, verifier, evidence, length, duplicates) and render the reviewable memory diff (3.5).",
-        "in": "model answer + digest references + repo files + current memories",
-        "out": "accepted proposals, dropped with reasons; diff markdown and summary",
+        "purpose": "Check the sleeper's answer (proposals: place, verifier, evidence, length, duplicates; judgments of shown surfacings; revisions of sleep's own memories) and render the reviewable memory diff (3.5).",
+        "in": "model answer + digest references and shown surfacings + repo files + current memories",
+        "out": "accepted proposals, judgments and revisions, the rest dropped with reasons; diff markdown and summary",
         "never": [
           "read the store or the filesystem"
         ],
         "paths": [
           "crates/noesis-memory/src/proposal.rs",
           "crates/noesis-memory/src/diff.rs"
-        ],
-        "notes": "Strengthen/weaken/delete arrive with slice 3."
+        ]
       },
       "shape": "box",
       "w": 210,
@@ -736,9 +719,13 @@
       "group": "sleep",
       "card": {
         "role": "Policy",
-        "purpose": "Decay rates, spaced verification intervals and deletion thresholds (3.3, 4.4).",
+        "purpose": "Deterministic reshaping each sleep (3.3, 4.4): downscale weights (x decay, squared without a verifier), +0.3 for a surfacing judged used, +0.05 for a verifier pass, stale on a wrong judgment or failing verifier, probation -> active on use or a later pass, verifier intervals doubling 1 to 64 days, archive below 0.1.",
         "paths": [
-          "crates/noesisd/src/sleep/policy.rs"
+          "crates/noesis-memory/src/reshape.rs"
+        ],
+        "never": "touch memories of repos not worked in since the last sleep; change rejected or archived memories",
+        "tests": [
+          "crates/noesis-memory/src/reshape.rs"
         ]
       },
       "shape": "box",
@@ -1615,10 +1602,10 @@
     },
     {
       "id": "e36",
-      "from": "decay-policy",
-      "to": "memory-diff",
-      "rel": "configures",
-      "label": "decay rates",
+      "from": "sleep-cycle",
+      "to": "decay-policy",
+      "rel": "calls",
+      "label": "reshape",
       "arrow": "end"
     },
     {

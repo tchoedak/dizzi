@@ -306,7 +306,7 @@ pub struct ListEpisodes {
 
 /// One place-indexed memory (inspiration 4.1): a short claim, true at the
 /// place it is attached to and, when it has a verifier, checkable there.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Memory {
     pub id: String,
     /// Normalized remote URL, else the repo root path (D4).
@@ -319,8 +319,10 @@ pub struct Memory {
     /// `exists:<path>`, `contains:<path>:<regex>` or `absent:<path>:<regex>`.
     pub verifier: Option<String>,
     pub weight: f64,
-    /// `active`; `probation` (written by sleep, not yet reviewed or
-    /// confirmed); `stale` (its verifier failed); `rejected`.
+    /// `active`; `probation` (written by sleep, not yet confirmed by use or
+    /// a later verifier pass); `stale` (its verifier failed, or a surfacing
+    /// was judged wrong; not surfaced); `archived` (too weak, merged or
+    /// retired by sleep; kept for the eval); `rejected` (by the human).
     pub state: String,
     /// `human` (added with `noesis memory add`) or `sleep`.
     pub source: String,
@@ -332,6 +334,16 @@ pub struct Memory {
     /// (`e:<episode>`, `p:<session>:<n>`, `b:<session>:<seq>`, `fb-...`).
     #[serde(default)]
     pub evidence: Vec<String>,
+    /// Spaced verification (4.4): days between verifier runs, doubling on
+    /// each pass from 1 to 64, and when the next run is due. `None` until
+    /// the first sleep verifies it.
+    #[serde(default)]
+    pub verify_interval_days: Option<u32>,
+    #[serde(default)]
+    pub next_verify_at: Option<i64>,
+    /// The memory this one was merged into, when sleep merged it.
+    #[serde(default)]
+    pub merged_into: Option<String>,
 }
 
 /// `noesis memory add`. The repo is the one containing `cwd`.
@@ -373,13 +385,58 @@ pub struct DroppedProposal {
     pub reason: String,
 }
 
+/// A shown surfacing sleep judged: was the memory `used`, `ignored` or
+/// `wrong` in the turn it was shown in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgedSurfacing {
+    /// The digest reference, `s:<surfacing seq>`.
+    pub reference: String,
+    pub memory_id: String,
+    pub judgment: String,
+    pub why: String,
+}
+
+/// A change sleep made to one of its own memories: `rewrite` (new text or
+/// verifier), `merge` (into another memory, which may get new text) or
+/// `archive`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRevision {
+    pub action: String,
+    pub memory_id: String,
+    pub into: Option<String>,
+    pub text: Option<String>,
+    pub verifier: Option<String>,
+    pub why: String,
+}
+
+/// A deterministic change to a memory's weight or state during a sleep:
+/// decay, a verifier run, a judgment, archiving.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryChange {
+    pub memory_id: String,
+    pub repo_id: String,
+    pub place: String,
+    pub text: String,
+    pub from_state: String,
+    pub to_state: String,
+    pub from_weight: f64,
+    pub to_weight: f64,
+    /// What happened, in order, e.g. `decay x0.85`, `verifier passed`.
+    pub reasons: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SleepRepoResult {
     pub repo_id: String,
     pub sessions: u32,
     pub moments: u32,
     pub added: Vec<Memory>,
+    /// Proposals, judgments and revisions that failed a check.
     pub dropped: Vec<DroppedProposal>,
+    #[serde(default)]
+    pub judged: Vec<JudgedSurfacing>,
+    #[serde(default)]
+    pub revised: Vec<MemoryRevision>,
     /// Why nothing was written for this repo, when something failed.
     pub error: Option<String>,
 }
@@ -394,6 +451,10 @@ pub struct SleepReport {
     pub repos: Vec<SleepRepoResult>,
     /// The memory diff, under `~/.noesis/sleep/`.
     pub diff_path: Option<String>,
+    /// Weight and state changes across every repo worked in since the
+    /// last sleep.
+    #[serde(default)]
+    pub changes: Vec<MemoryChange>,
     /// A problem with the run itself, such as inbox delivery failing.
     pub error: Option<String>,
 }

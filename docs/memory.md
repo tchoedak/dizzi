@@ -1,6 +1,6 @@
 # Place-indexed memory and sleep (build item 2)
 
-Status: **Slices 1 and 2 built** (section 8): memories surface on Claude Code and Codex with the withheld arm and recall checks, and sleep forms new ones from recent sessions. Reshaping (slice 3) and the report (slice 4) are design only.
+Status: **Slices 1-3 built** (section 8): memories surface on Claude Code and Codex with the withheld arm and recall checks; sleep forms new ones from recent sessions, judges the ones that were shown, revises its own, and reshapes weights. The report (slice 4) is design only.
 Ideas: [inspiration 3](inspiration.md#3-sleep-offline-consolidation) (sleep) and [4](inspiration.md#4-memory-that-is-cheap-to-carry) (place-indexed memory), under principles P1, P3 and P4.
 Storage follows [D4](decisions.md#d4-storage---proposed-sqlite--append-only-episode-logs). Hooks are the ones [spike O5](spikes/o5-hook-surface.md) verified.
 
@@ -12,8 +12,8 @@ Storage follows [D4](decisions.md#d4-storage---proposed-sqlite--append-only-epis
 | Memory store (`memories`, `surfacings`) | `crates/noesisd/src/store/memory.rs` |
 | Orchestration: repo resolution, recall checks, recording, `noesis memory add` validation | `crates/noesisd/src/memory.rs` |
 | Hook path: the `episode.end` reply carries the episode's message, then the memory block | `crates/noesisd/src/server.rs` |
-| Sleep, pure: digest, proposal checks, output schema, instructions, the diff | `crates/noesis-memory/src/{digest,proposal,diff}.rs`; prompts from transcripts in `crates/noesis-episodes/src/prompts.rs` |
-| Sleep, IO: gathering, the model step, writing, delivery, the idle scheduler | `crates/noesisd/src/sleep.rs`; the read-only launch in `crates/noesisd/src/feedback/fixer.rs` |
+| Sleep, pure: digest, checks on proposals, judgments and revisions, output schema, instructions, reshaping arithmetic, the diff | `crates/noesis-memory/src/{digest,proposal,reshape,diff}.rs`; prompts from transcripts in `crates/noesis-episodes/src/prompts.rs` |
+| Sleep, IO: gathering, verifying and decaying, the model step, applying, writing, delivery, the idle scheduler | `crates/noesisd/src/sleep.rs`; the read-only launch in `crates/noesisd/src/feedback/fixer.rs` |
 | CLI | `noesis memory add / list / show / reject`, `noesis sleep [--days N] [--dry-run]` |
 
 ```sh
@@ -105,7 +105,7 @@ When the episode loop also has a message for the call (a prediction error), that
 
 ## 3. Sleep: forming and reshaping memories (3.1-3.5)
 
-Slice 2 (built) forms memories: digest, model step, checks, writing, the diff. Judging surfacings, rewriting, merging, archiving and the weight arithmetic are slice 3, marked below.
+Slice 2 forms memories: digest, model step, checks, writing, the diff. Slice 3 adds judging surfacings, rewriting, merging, archiving, spaced verification and the weight arithmetic. Both are built.
 
 **When:** the daemon checks every 5 minutes and runs when no episode has arrived for 30 minutes and no run started in the last 20 hours. `noesis sleep` runs it on demand; `--dry-run` runs the model and the checks but writes nothing and delivers nothing.
 
@@ -137,8 +137,11 @@ As built:
   - Codex: `codex exec -s read-only --ephemeral --output-schema`.
   - Claude Code: `-p` with only `Read`, `Grep` and `Glob` allowed.
 - It is told to read `AGENTS.md` and `CLAUDE.md`, and the digest lists the repo's existing and rejected memories.
-- It returns JSON with at most `max_new_per_repo` (default 5) proposals: place, cue, text, verifier, evidence, why.
-- Slice 3 adds `rewrite`, `merge`, `archive` and `judge <surfacing> used|ignored|wrong`.
+- It returns JSON with:
+  - at most `max_new_per_repo` (default 5) proposals: place, cue, text, verifier, evidence, why
+  - a judgment of each shown surfacing in the digest (`s:<n>`, listed with the call it came on and the agent's next 8 calls): `used`, `ignored` or `wrong`, with why
+  - revisions of memories sleep wrote: `rewrite` (new text and verifier), `merge` (into another memory, which may get new text if sleep wrote it too) or `archive`
+- **Human-written memories are never changed by a model.** Their text is the human's; they decay, go stale and can be a merge target, but a rewrite, or a merge that gives them new text, is dropped. Decided 2026-11-20: a reviewed claim should not drift without review.
 
 **Validation, in the daemon, before anything is written:**
 - the output matches the schema
@@ -146,17 +149,24 @@ As built:
 - each verifier passes now
 - the text is short enough and comes out of redaction unchanged
 - every cited reference is in the digest it was given, and there is at least one
-- no near-duplicate already exists: word overlap of at least 0.5 at the same place, or 0.8 anywhere, against existing and rejected memories and the run's other proposals
+- no near-duplicate already exists: word overlap of at least 0.5 at the same place, or 0.8 anywhere, against existing (not archived) and rejected memories and the run's other proposals
+- a judgment names a shown, unjudged surfacing from the digest, once
+- a revision names a live memory sleep wrote, at most one revision per memory per run (a merge counts for both); new text passes the same text, verifier and redaction checks as a proposal
 
-Writing is per repo:
-- An answer that is not valid JSON, a sleeper that fails or times out (`sleep_timeout_secs`, default 900): nothing is written for that repo, and the run is `failed`.
-- A proposal that fails a check is dropped and listed in the diff with its reason; the others are written in one transaction.
+Writing:
+- An answer that is not valid JSON, a sleeper that fails or times out (`sleep_timeout_secs`, default 900): nothing from that repo is applied, and the run is `failed`.
+- An item that fails a check is dropped and listed in the diff with its reason.
+- Everything the run changes (new memories, judgments, revisions, weights and states in every repo) is written in one transaction at the end; if it fails, nothing is written and the run is `failed`.
 
-**Reshaping, deterministic (slice 3):**
-- *Downscaling (3.3):* every sleep multiplies every weight by `decay` (default 0.85).
-- *Strengthening:* a passing verifier adds 0.05, and a surfacing judged `used` adds 0.3.
-- *Weakening:* a surfacing judged `wrong` sends the memory to `stale`, for a rewrite or archive next sleep.
-- *Archiving:* below 0.1, a memory is `archived`. Archived memories are kept for the eval, never deleted.
+**Reshaping, deterministic** (`crates/noesis-memory/src/reshape.rs`):
+- *Where:* only memories of repos worked in since the last sleep. Decided 2026-11-20: decaying every memory every sleep would archive a whole repo's memories after two weeks away, though none had a chance to be used.
+- *Order:* due verifiers run and weights decay before the model step, so the digest shows current states; judgments and revisions apply after it; archiving comes last.
+- *Downscaling (3.3):* each sleep multiplies the weight by `decay` (default 0.85), squared without a verifier.
+- *Strengthening:* a passing verifier adds 0.05, and a surfacing judged `used` adds 0.3. Weights stay at most 1.
+- *Confirming:* a `probation` memory becomes `active` when a surfacing is judged `used` or its verifier passes on a later sleep.
+- *Weakening:* a surfacing judged `wrong`, or a failing verifier, sends the memory to `stale`: not surfaced, and listed in the digest for a rewrite or archive. A later verifier pass does not revive it, since it may be stale for a wrong judgment; a rewrite does, as `probation` again with at least weight 0.3.
+- *Archiving:* below 0.1, a live memory is `archived`. Archived memories are kept for the eval, never deleted.
+- *What the defaults mean:* an unused sleep memory without a verifier is archived after 4 sleeps in its repo; an unused human one with weight 1 and no verifier after 8.
 
 **Reviewable output (3.5):**
 - Each run writes a memory diff (added with evidence, dropped with reasons, failures) to `~/.noesis/sleep/<date>-<run>.md` and delivers it to agent-inbox as topic `noesis-sleep` (daily cadence). Every run is delivered, including empty and failed ones, so a missing edition means sleep did not run. A delivery failure is recorded on the run, never dropped.
@@ -184,13 +194,13 @@ Declarative only, evaluated by the daemon in-process:
 
 **Without a verifier:** a memory decays twice as fast. Its truth can only be maintained by being used.
 
-**Spaced verification (4.4):** sleep runs each memory's verifier when its `next_verify_at` is due. A pass doubles the interval, from 1 day up to 64; a failure marks the memory `stale`.
+**Spaced verification (4.4):** sleep runs each memory's verifier when its `next_verify_at` is due (the first sleep after it is written or rewritten). A pass doubles the interval (2 days after the first pass, up to 64); a failure marks the memory `stale` and resets it to 1 day. A verifier that cannot run is logged and changes nothing.
 
 ## 5. Store
 
 Tables in `state.db`, owned by `MemoryStore`:
-- `memories` (built): the fields of section 1, plus `created_at` and `updated_at`. Slice 3 adds `last_surfaced_at`, `next_verify_at` and `verify_interval_days`.
-- `surfacings` (built): `memory_id`, `session_id`, `prompt_id`, `tool_use_id`, `arm` (`shown` or `withheld`), `before_first_edit` (null for `cmd:` places), `chars`, `at`, and `judgment`, which sleep will set. At most one per memory per session.
+- `memories` (built): the fields of section 1, plus `created_at`, `updated_at`, `next_verify_at`, `verify_interval_days` and `merged_into`.
+- `surfacings` (built): `memory_id`, `session_id`, `prompt_id`, `tool_use_id`, `arm` (`shown` or `withheld`), `before_first_edit` (null for `cmd:` places), `chars`, `at`, and `judgment` with `judged_at`, set by sleep for shown surfacings only. At most one per memory per session.
 - `sleep_runs` (slice 2): `started_at`, `finished_at`, `status`, the proposal counts, `error`, `diff_path`.
 
 The pure parts live in `crates/noesis-memory`:
@@ -250,7 +260,13 @@ max_new_per_repo = 5
 kind = "codex"          # or "claude", or "command" with argv
 ```
 
-Added with slice 3: `decay = 0.85` (3.3; 1.0 turns downscaling off).
+Slice 3 (built):
+
+```toml
+decay = 0.85               # 3.3; above 0, at most 1; 1.0 turns downscaling off
+judge = true               # sleep judges shown surfacings and revises its own memories
+spaced_verification = true # 4.4: run due verifiers during sleep
+```
 
 ## 8. Build order
 
@@ -260,8 +276,8 @@ Each slice ships on its own and can be measured before the next starts:
    - This is a tracer bullet: it measures whether a memory at a place changes the turn, using memories the human wrote with `noesis memory add`, before any model writes one.
 2. **Sleep forming memories.** Built 2026-11-19.
    - Digest, model step, validation, diff to agent-inbox, `noesis memory reject`.
-3. **Reshaping.**
-   - Decay, judgments, spaced verification.
+3. **Reshaping.** Built 2026-11-20.
+   - Decay, judgments, revisions, spaced verification.
 4. **`noesis eval memory`** and the seeded-recall fixture.
 
 Still to do: `noesis eval memory-baseline [DIR...]`, the repo version of section 0's measurement, so it can be rerun and extended to Codex rollouts. It was planned before slice 1 but blocks nothing, so it ships separately.

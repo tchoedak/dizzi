@@ -12,6 +12,39 @@ use crate::place::relativize;
 const EXCERPT_CHARS: usize = 500;
 /// Prompts kept per session (the latest ones).
 const MAX_PROMPTS: usize = 20;
+/// Calls after a shown memory that the digest describes, for judging it.
+const SHOWN_FOLLOWING_STEPS: usize = 8;
+/// Longest description of one of those calls.
+const STEP_CHARS: usize = 160;
+
+/// One call, briefly: what was read, edited or run, and how a check ended.
+fn describe(st: &Step, root: &str) -> String {
+    let cmd: String = st
+        .summary
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(STEP_CHARS)
+        .collect();
+    match (st.kind.as_str(), st.tool.as_str()) {
+        ("edit", _) => format!("edited {}", edited_paths(&st.summary, root).join(", ")),
+        ("verify", _) => format!("`{cmd}` {}", outcome_word(&st.outcome)),
+        (_, "Bash") => format!("ran `{cmd}`"),
+        (_, tool) => format!(
+            "{tool} {}",
+            relativize(&cmd, root, root).unwrap_or(cmd.clone())
+        ),
+    }
+}
+
+fn outcome_word(outcome: &str) -> &str {
+    match outcome {
+        "ok" => "passed",
+        "fail" => "failed",
+        other => other,
+    }
+}
 
 /// One recorded tool call, as the digest needs it.
 #[derive(Debug, Clone)]
@@ -40,6 +73,18 @@ pub struct Block {
     pub after_seq: i64,
 }
 
+/// A memory shown to the agent in this session and not yet judged.
+#[derive(Debug, Clone)]
+pub struct Shown {
+    /// The surfacing's sequence number; the digest reference is `s:<seq>`.
+    pub seq: i64,
+    pub memory_id: String,
+    pub text: String,
+    /// The tool call it was attached to.
+    pub tool_use_id: String,
+    pub at: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionInput {
     pub session_id: String,
@@ -47,6 +92,7 @@ pub struct SessionInput {
     pub steps: Vec<Step>,
     pub blocks: Vec<Block>,
     pub prompts: Vec<Prompt>,
+    pub shown: Vec<Shown>,
 }
 
 #[derive(Debug, Clone)]
@@ -86,12 +132,20 @@ pub enum MomentKind {
     GateBlock {
         edited: Vec<String>,
     },
+    /// A memory shown to the agent, with the call it came on and what the
+    /// agent did next, for sleep to judge.
+    Shown {
+        memory_id: String,
+        text: String,
+        call: String,
+        then: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Moment {
     /// What the model cites: `p:<session>:<n>`, `e:<episode id>`,
-    /// `b:<session>:<seq>`.
+    /// `b:<session>:<seq>`, `s:<surfacing seq>`.
     pub reference: String,
     pub at: i64,
     pub kind: MomentKind,
@@ -250,6 +304,33 @@ pub fn session_moments(s: &SessionInput, root: &str) -> SessionDigest {
         });
     }
 
+    for sh in &s.shown {
+        let at_call = s.steps.iter().position(|x| x.id == sh.tool_use_id);
+        let call = at_call.map_or_else(
+            || "a tool call".to_string(),
+            |i| describe(&s.steps[i], root),
+        );
+        let then = at_call
+            .map(|i| {
+                s.steps[i + 1..]
+                    .iter()
+                    .take(SHOWN_FOLLOWING_STEPS)
+                    .map(|x| describe(x, root))
+                    .collect()
+            })
+            .unwrap_or_default();
+        moments.push(Moment {
+            reference: format!("s:{}", sh.seq),
+            at: sh.at,
+            kind: MomentKind::Shown {
+                memory_id: sh.memory_id.clone(),
+                text: sh.text.clone(),
+                call,
+                then,
+            },
+        });
+    }
+
     moments.sort_by(|a, b| a.at.cmp(&b.at).then(a.reference.cmp(&b.reference)));
     SessionDigest {
         session_id: s.session_id.clone(),
@@ -266,6 +347,8 @@ pub struct Digest {
     pub refs: Vec<String>,
     /// Sessions included.
     pub sessions: usize,
+    /// The shown surfacings in `text`: reference (`s:<seq>`) to memory id.
+    pub shown: Vec<(String, String)>,
 }
 
 /// The digest of one repo and every reference in it. Sessions with the most
@@ -276,11 +359,29 @@ pub fn render(repo: &RepoInput, max_chars: usize) -> Digest {
     let mut out = format!("# Repo {}\n\nRoot: {}\n", repo.repo_id, repo.root);
 
     out.push_str("\n## Memories already here (do not repeat them)\n\n");
-    if repo.existing.is_empty() {
+    let listed: Vec<&Memory> = repo
+        .existing
+        .iter()
+        .filter(|m| m.state != "archived")
+        .collect();
+    if listed.is_empty() {
         out.push_str("(none)\n");
     }
-    for m in &repo.existing {
-        out.push_str(&format!("- [{}] {}: {}\n", m.id, m.place, m.text));
+    for m in listed {
+        let author = if m.source == "sleep" {
+            "sleep-written"
+        } else {
+            "human-written"
+        };
+        let stale = if m.state == "stale" {
+            "; stale: its verifier failed or it was judged wrong, so it is not shown until rewritten"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "- [{}] {}: {} ({}, weight {:.2}, {author}{stale})\n",
+            m.id, m.place, m.text, m.state, m.weight
+        ));
     }
     if !repo.rejected.is_empty() {
         out.push_str("\n## Rejected by the human (never propose these or anything like them)\n\n");
@@ -310,6 +411,7 @@ pub fn render(repo: &RepoInput, max_chars: usize) -> Digest {
 
     let mut left_out = 0;
     let mut included = 0;
+    let mut shown = Vec::new();
     for s in &sessions {
         let block = render_session(s);
         if out.len() + block.len() > max_chars {
@@ -319,6 +421,10 @@ pub fn render(repo: &RepoInput, max_chars: usize) -> Digest {
         out.push_str(&block);
         included += 1;
         refs.extend(s.moments.iter().map(|m| m.reference.clone()));
+        shown.extend(s.moments.iter().filter_map(|m| match &m.kind {
+            MomentKind::Shown { memory_id, .. } => Some((m.reference.clone(), memory_id.clone())),
+            _ => None,
+        }));
     }
     if left_out > 0 {
         out.push_str(&format!(
@@ -329,6 +435,7 @@ pub fn render(repo: &RepoInput, max_chars: usize) -> Digest {
         text: out,
         refs,
         sessions: included,
+        shown,
     }
 }
 
@@ -360,6 +467,21 @@ fn render_session(s: &SessionDigest) -> String {
                 "GATE BLOCK: the agent tried to end the turn after editing {} with no passing check since.",
                 edited.join(", ")
             ),
+            MomentKind::Shown {
+                memory_id,
+                text,
+                call,
+                then,
+            } => {
+                let next = if then.is_empty() {
+                    "nothing after it in this repo".to_string()
+                } else {
+                    then.join("; ")
+                };
+                format!(
+                    "MEMORY SHOWN: [{memory_id}] \"{text}\" was shown after {call}. Then: {next}."
+                )
+            }
         };
         out.push_str(&format!("- [{}] {line}\n", m.reference));
     }
@@ -401,6 +523,7 @@ mod tests {
                     text: t.into(),
                 })
                 .collect(),
+            shown: vec![],
         }
     }
 
@@ -490,6 +613,7 @@ mod tests {
             shown: 0,
             withheld: 0,
             evidence: vec![],
+            ..Memory::default()
         };
         let repo = RepoInput {
             repo_id: "github.com/o/r".into(),
@@ -507,9 +631,13 @@ mod tests {
             text,
             refs,
             sessions,
+            ..
         } = render(&repo, 10_000);
         assert_eq!(sessions, 1);
-        assert!(text.contains("- [m-1] path:a.rs: Use the pool."), "{text}");
+        assert!(
+            text.contains("- [m-1] path:a.rs: Use the pool. (active, weight 1.00, human-written)"),
+            "{text}"
+        );
         assert!(text.contains("[fb-1] \"stop running the full suite\""));
         assert!(text.contains("## Session zzzzzzzz (claude)"));
         assert!(
@@ -525,6 +653,98 @@ mod tests {
             small.text
         );
         assert_eq!((small.refs, small.sessions), (vec!["fb-1".to_string()], 0));
+    }
+
+    #[test]
+    fn a_shown_memory_is_listed_with_what_the_agent_did_next() {
+        let mut read = step(1, "other", None, "ok", "/r/src/db.rs");
+        read.tool = "Read".into();
+        let mut s = session(
+            vec![
+                read,
+                step(2, "edit", None, "ok", "/r/src/db.rs"),
+                step(3, "verify", Some("cargo test"), "fail", "cargo test"),
+            ],
+            vec![],
+            vec![],
+        );
+        s.shown = vec![
+            Shown {
+                seq: 7,
+                memory_id: "m-1".into(),
+                text: "Call migrate() on open.".into(),
+                tool_use_id: "t1".into(),
+                at: 101,
+            },
+            Shown {
+                seq: 8,
+                memory_id: "m-2".into(),
+                text: "Elsewhere.".into(),
+                tool_use_id: "gone".into(),
+                at: 150,
+            },
+        ];
+        let d = session_moments(&s, "/r");
+        assert!(d.worth_reading());
+        let repo = RepoInput {
+            repo_id: "r".into(),
+            root: "/r".into(),
+            sessions: vec![s],
+            notes: vec![],
+            existing: vec![
+                Memory {
+                    id: "m-1".into(),
+                    place: "path:src/db.rs".into(),
+                    text: "Call migrate() on open.".into(),
+                    state: "probation".into(),
+                    source: "sleep".into(),
+                    weight: 0.3,
+                    ..Memory::default()
+                },
+                Memory {
+                    id: "m-3".into(),
+                    state: "stale".into(),
+                    source: "sleep".into(),
+                    ..Memory::default()
+                },
+                Memory {
+                    id: "m-4".into(),
+                    state: "archived".into(),
+                    ..Memory::default()
+                },
+            ],
+            rejected: vec![],
+        };
+        let digest = render(&repo, 10_000);
+        assert!(
+            digest.text.contains(
+                "- [s:7] MEMORY SHOWN: [m-1] \"Call migrate() on open.\" was shown after Read src/db.rs. \
+                 Then: edited src/db.rs; `cargo test` failed."
+            ),
+            "{}",
+            digest.text
+        );
+        assert!(digest
+            .text
+            .contains("was shown after a tool call. Then: nothing after it in this repo."));
+        assert!(digest
+            .text
+            .contains("(probation, weight 0.30, sleep-written)"));
+        assert!(digest
+            .text
+            .contains("(stale, weight 0.00, sleep-written; stale:"));
+        assert!(
+            !digest.text.contains("[m-4]"),
+            "archived memories are not listed"
+        );
+        assert_eq!(
+            digest.shown,
+            [
+                ("s:7".to_string(), "m-1".to_string()),
+                ("s:8".to_string(), "m-2".to_string())
+            ]
+        );
+        assert!(digest.refs.contains(&"s:7".to_string()));
     }
 
     #[test]

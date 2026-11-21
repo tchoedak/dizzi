@@ -1,12 +1,13 @@
-//! MemoryStore: sole owner of the `memories` and `surfacings` tables
-//! (build item 2, D4). A surfacing is one memory selected for one session,
-//! shown or withheld; at most one per memory per session.
+//! MemoryStore: sole owner of the `memories`, `surfacings` and `sleep_runs`
+//! tables (build item 2, D4). A surfacing is one memory selected for one
+//! session, shown or withheld; at most one per memory per session. Sleep
+//! judges shown surfacings and reshapes memories in one transaction per run.
 
 use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use noesis_contracts::Memory;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
@@ -58,7 +59,28 @@ CREATE TABLE IF NOT EXISTS sleep_runs (
 const COLUMNS: &str = "m.id, m.repo_id, m.place, m.cue, m.text, m.verifier, m.weight, m.state, \
      m.source, m.created_at, m.evidence, \
      (SELECT COUNT(*) FROM surfacings s WHERE s.memory_id = m.id AND s.arm = 'shown'), \
-     (SELECT COUNT(*) FROM surfacings s WHERE s.memory_id = m.id AND s.arm = 'withheld')";
+     (SELECT COUNT(*) FROM surfacings s WHERE s.memory_id = m.id AND s.arm = 'withheld'), \
+     m.verify_interval_days, m.next_verify_at, m.merged_into";
+
+/// A shown surfacing sleep has not judged yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownRow {
+    pub seq: i64,
+    pub memory_id: String,
+    pub session_id: String,
+    pub tool_use_id: String,
+    pub at: i64,
+}
+
+/// Everything one sleep run writes: new memories, reshaped or revised ones
+/// (their mutable fields replaced), and judgments of surfacings.
+#[derive(Debug, Default)]
+pub struct SleepWrite {
+    pub inserts: Vec<Memory>,
+    pub updates: Vec<Memory>,
+    /// Surfacing seq and judgment.
+    pub judgments: Vec<(i64, String)>,
+}
 
 /// How a sleep run ended.
 #[derive(Debug, Clone)]
@@ -96,6 +118,10 @@ impl MemoryStore {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA).context("migrate memories")?;
         add_column_if_missing(&conn, "memories", "evidence", "TEXT")?;
+        add_column_if_missing(&conn, "memories", "verify_interval_days", "INTEGER")?;
+        add_column_if_missing(&conn, "memories", "next_verify_at", "INTEGER")?;
+        add_column_if_missing(&conn, "memories", "merged_into", "TEXT")?;
+        add_column_if_missing(&conn, "surfacings", "judged_at", "INTEGER")?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -120,13 +146,62 @@ impl MemoryStore {
 
     /// Records memories in one transaction: all of them or none.
     pub fn insert_all(&self, ms: &[Memory]) -> Result<()> {
+        self.write_sleep(&SleepWrite {
+            inserts: ms.to_vec(),
+            ..SleepWrite::default()
+        })
+    }
+
+    /// Writes a sleep run's changes in one transaction: all or none. An
+    /// update or judgment whose row is missing (or already judged) fails
+    /// the whole write.
+    pub fn write_sleep(&self, w: &SleepWrite) -> Result<()> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         let now = now_secs();
-        for m in ms {
-            let evidence = (!m.evidence.is_empty())
+        let evidence_json = |m: &Memory| -> Result<Option<String>> {
+            Ok((!m.evidence.is_empty())
                 .then(|| serde_json::to_string(&m.evidence))
-                .transpose()?;
+                .transpose()?)
+        };
+        for m in &w.updates {
+            let n = tx
+                .execute(
+                    "UPDATE memories SET text = ?2, verifier = ?3, weight = ?4, state = ?5, \
+                     evidence = ?6, verify_interval_days = ?7, next_verify_at = ?8, \
+                     merged_into = ?9, updated_at = ?10 WHERE id = ?1",
+                    params![
+                        m.id,
+                        m.text,
+                        m.verifier,
+                        m.weight,
+                        m.state,
+                        evidence_json(m)?,
+                        m.verify_interval_days,
+                        m.next_verify_at,
+                        m.merged_into,
+                        now
+                    ],
+                )
+                .with_context(|| format!("update memory {}", m.id))?;
+            if n != 1 {
+                bail!("memory {} is gone", m.id);
+            }
+        }
+        for (seq, judgment) in &w.judgments {
+            let n = tx
+                .execute(
+                    "UPDATE surfacings SET judgment = ?2, judged_at = ?3 \
+                     WHERE seq = ?1 AND judgment IS NULL AND arm = 'shown'",
+                    params![seq, judgment, now],
+                )
+                .with_context(|| format!("judge surfacing {seq}"))?;
+            if n != 1 {
+                bail!("surfacing {seq} is missing, withheld or already judged");
+            }
+        }
+        for m in &w.inserts {
+            let evidence = evidence_json(m)?;
             tx.execute(
                 "INSERT INTO memories (id, repo_id, place, cue, text, verifier, weight, state, \
                  source, created_at, updated_at, evidence) \
@@ -140,6 +215,27 @@ impl MemoryStore {
         }
         tx.commit().context("commit memories")?;
         Ok(())
+    }
+
+    /// Shown surfacings since `since` that sleep has not judged, oldest
+    /// first.
+    pub fn shown_unjudged_since(&self, since: i64) -> Result<Vec<ShownRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT seq, memory_id, session_id, tool_use_id, at FROM surfacings \
+             WHERE arm = 'shown' AND judgment IS NULL AND at >= ?1 ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![since], |r| {
+            Ok(ShownRow {
+                seq: r.get(0)?,
+                memory_id: r.get(1)?,
+                session_id: r.get(2)?,
+                tool_use_id: r.get(3)?,
+                at: r.get(4)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<_>>()
+            .context("read unjudged surfacings")
     }
 
     pub fn get(&self, id: &str) -> Result<Option<Memory>> {
@@ -318,6 +414,9 @@ fn row_to_memory(r: &Row) -> rusqlite::Result<Memory> {
         },
         shown: r.get::<_, i64>(11)? as u64,
         withheld: r.get::<_, i64>(12)? as u64,
+        verify_interval_days: r.get(13)?,
+        next_verify_at: r.get(14)?,
+        merged_into: r.get(15)?,
     })
 }
 
@@ -340,6 +439,7 @@ mod tests {
             shown: 0,
             withheld: 0,
             evidence: vec![],
+            ..Memory::default()
         }
     }
 
@@ -399,6 +499,62 @@ mod tests {
         assert!(s.any_active().unwrap());
         let got = &s.active("r1").unwrap()[0];
         assert_eq!(got.evidence, m.evidence);
+    }
+
+    #[test]
+    fn a_sleep_write_is_all_or_nothing_and_judges_shown_surfacings_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = MemoryStore::open(&dir.path().join("state.db")).unwrap();
+        s.insert(&mem("m-1", "r1")).unwrap();
+        s.insert_surfacing(&surfacing("m-1", "s1", false)).unwrap();
+        s.insert_surfacing(&surfacing("m-1", "s2", true)).unwrap();
+        let shown = s.shown_unjudged_since(0).unwrap();
+        assert_eq!(shown.len(), 1, "withheld surfacings are not judged");
+        assert_eq!(shown[0].session_id, "s1");
+        assert!(s.shown_unjudged_since(now_secs() + 10).unwrap().is_empty());
+
+        let mut m = s.get("m-1").unwrap().unwrap();
+        m.weight = 0.5;
+        m.state = "stale".into();
+        m.verify_interval_days = Some(4);
+        m.next_verify_at = Some(99);
+        m.merged_into = Some("m-2".into());
+        let fresh = mem("m-3", "r1");
+        // A missing row fails the whole write.
+        let bad = SleepWrite {
+            inserts: vec![fresh.clone()],
+            updates: vec![m.clone(), mem("m-gone", "r1")],
+            judgments: vec![(shown[0].seq, "used".into())],
+        };
+        assert!(s.write_sleep(&bad).is_err());
+        assert!(s.get("m-3").unwrap().is_none());
+        assert_eq!(s.get("m-1").unwrap().unwrap().weight, 1.0);
+        assert_eq!(s.shown_unjudged_since(0).unwrap().len(), 1);
+
+        let good = SleepWrite {
+            inserts: vec![fresh],
+            updates: vec![m.clone()],
+            judgments: vec![(shown[0].seq, "used".into())],
+        };
+        s.write_sleep(&good).unwrap();
+        let got = s.get("m-1").unwrap().unwrap();
+        assert_eq!(
+            (
+                got.weight,
+                got.state.as_str(),
+                got.verify_interval_days,
+                got.next_verify_at
+            ),
+            (0.5, "stale", Some(4), Some(99))
+        );
+        assert_eq!(got.merged_into.as_deref(), Some("m-2"));
+        assert!(s.get("m-3").unwrap().is_some());
+        assert!(s.shown_unjudged_since(0).unwrap().is_empty());
+        let again = SleepWrite {
+            judgments: vec![(shown[0].seq, "wrong".into())],
+            ..SleepWrite::default()
+        };
+        assert!(s.write_sleep(&again).is_err(), "judged once");
     }
 
     #[test]
