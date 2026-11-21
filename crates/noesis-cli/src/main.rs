@@ -239,13 +239,15 @@ fn hooks_off() -> bool {
 }
 
 fn run_prompt_submit() -> Result<ExitCode> {
-    if hooks_off() {
-        return Ok(ExitCode::SUCCESS);
-    }
+    // Read the whole payload even when off: a hook that exits unread
+    // makes the host's write fail with a broken pipe.
     let mut input = String::new();
     std::io::stdin()
         .read_to_string(&mut input)
         .context("read hook input")?;
+    if hooks_off() {
+        return Ok(ExitCode::SUCCESS);
+    }
     let home = paths::noesis_home()?;
     if let Some(out) = hook::prompt_submit(&input, &home, &client()?)? {
         println!("{out}");
@@ -255,13 +257,15 @@ fn run_prompt_submit() -> Result<ExitCode> {
 
 /// Never fails the host session: problems are reported as a hook message.
 fn run_episode_hook(kind: HookKind) -> Result<ExitCode> {
-    if hooks_off() {
-        return Ok(ExitCode::SUCCESS);
-    }
+    // Read the whole payload even when off: a hook that exits unread
+    // makes the host's write fail with a broken pipe.
     let mut input = String::new();
     std::io::stdin()
         .read_to_string(&mut input)
         .context("read hook input")?;
+    if hooks_off() {
+        return Ok(ExitCode::SUCCESS);
+    }
     let home = paths::noesis_home()?;
     if let Some(out) = episode_hooks::handle(kind, &input, &home, &client()?) {
         println!("{out}");

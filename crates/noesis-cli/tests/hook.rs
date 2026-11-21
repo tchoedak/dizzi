@@ -82,12 +82,19 @@ fn hooks_do_nothing_in_sessions_noesis_launched() {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
+        // Larger than a pipe buffer, like a PostToolUse with long output:
+        // the hook must read it all, or the host's write fails with EPIPE.
+        let payload = serde_json::json!({
+            "prompt": "fb: x",
+            "session_id": "s1",
+            "tool_response": "x".repeat(1 << 20),
+        });
         child
             .stdin
             .take()
             .unwrap()
-            .write_all(b"{\"prompt\": \"fb: x\", \"session_id\": \"s1\"}")
-            .unwrap();
+            .write_all(payload.to_string().as_bytes())
+            .expect("the hook reads its whole input");
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "{hook}");
         assert!(
