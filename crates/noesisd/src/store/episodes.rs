@@ -235,6 +235,17 @@ impl EpisodeStore {
             .context("read turn stops")
     }
 
+    /// A session's episodes that ended at or after `at`, in order.
+    pub fn session_after(&self, session_id: &str, at: i64) -> Result<Vec<Episode>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM episodes WHERE session_id = ?1 AND ended_at >= ?2 ORDER BY seq"
+        ))?;
+        let rows = stmt.query_map(params![session_id, at], row_to_episode)?;
+        rows.collect::<rusqlite::Result<_>>()
+            .context("read session episodes")
+    }
+
     /// The transcript path a session's episodes carry, if any.
     pub fn transcript_path(&self, session_id: &str) -> Result<Option<String>> {
         let conn = self.lock()?;

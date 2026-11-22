@@ -268,24 +268,7 @@ impl EpisodeService {
             return Ok(StopDecision::default());
         }
         let episodes = self.store.turn(&s.session_id, s.prompt_id.as_deref())?;
-        let events: Vec<TurnEvent> = if self.cfg.tree_changes {
-            let steps: Vec<Step> = episodes
-                .iter()
-                .map(|e| Step {
-                    event: turn_event(e),
-                    tree: match (&e.tree_root, &e.tree_fp) {
-                        (Some(root), Some(fp)) => Some(TreeState {
-                            root: root.clone(),
-                            fp: fp.clone(),
-                        }),
-                        _ => None,
-                    },
-                })
-                .collect();
-            with_tree_changes(&steps)
-        } else {
-            episodes.iter().map(turn_event).collect()
-        };
+        let events = turn_events(&episodes, self.cfg.tree_changes);
         let decision = evaluate(&events, s.stop_hook_active);
         let gate_on = self.cfg.evidence_gate;
         let (recorded, reason) = match &decision {
@@ -365,6 +348,28 @@ fn last_check_detail(episodes: &[Episode]) -> Option<String> {
         Outcome::Unknown if exit_status_masked(&last.summary) => Some(MASKED_HINT.to_string()),
         _ => None,
     }
+}
+
+/// A turn's episodes as the gate sees them; with `tree_changes`, a change
+/// to the working tree between calls counts as an edit.
+pub fn turn_events(episodes: &[Episode], tree_changes: bool) -> Vec<TurnEvent> {
+    if !tree_changes {
+        return episodes.iter().map(turn_event).collect();
+    }
+    let steps: Vec<Step> = episodes
+        .iter()
+        .map(|e| Step {
+            event: turn_event(e),
+            tree: match (&e.tree_root, &e.tree_fp) {
+                (Some(root), Some(fp)) => Some(TreeState {
+                    root: root.clone(),
+                    fp: fp.clone(),
+                }),
+                _ => None,
+            },
+        })
+        .collect();
+    with_tree_changes(&steps)
 }
 
 fn turn_event(e: &Episode) -> TurnEvent {

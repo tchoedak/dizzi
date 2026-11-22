@@ -79,7 +79,7 @@ pub fn report(
 
 /// The human's prompts in a session. A transcript that is gone gives none;
 /// one that cannot be read is an error.
-fn session_prompts(
+pub(crate) fn session_prompts(
     episodes: &EpisodeStore,
     user_home: &Path,
     session: &str,

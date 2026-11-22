@@ -3,7 +3,9 @@
 mod episode_hooks;
 mod eval;
 mod eval_memory;
+mod eval_review;
 mod hook;
+mod review_hook;
 mod transcript;
 mod util;
 
@@ -18,7 +20,7 @@ use noesis_contracts::{
     paths, rpc, CreateFeedbackResult, Episode, FeedbackAnchor, FeedbackNote, FeedbackSource,
     FeedbackStatus, GateReport, GateReportRequest, GetFeedback, ListEpisodes, ListFeedback,
     ListMemories, Memory, MemoryRef, MemoryReport, MemoryReportRequest, NewFeedback, NewMemory,
-    Pong, SleepReport, SleepRequest, StatusUpdate,
+    Pong, ReviewReport, ReviewReportRequest, SleepReport, SleepRequest, StatusUpdate,
 };
 
 use crate::episode_hooks::HookKind;
@@ -108,6 +110,13 @@ enum EvalWhat {
         #[arg(long, default_value_t = 14)]
         days: u32,
     },
+    /// Whether second-model review changes turns: the reviewed and withheld
+    /// arms, findings, wakes and review time. Reads noesisd's records.
+    Review {
+        /// Look back this many days.
+        #[arg(long, default_value_t = 14)]
+        days: u32,
+    },
 }
 
 #[derive(Subcommand)]
@@ -154,6 +163,8 @@ enum HookEvent {
     PostTool,
     /// Claude Code Stop: the evidence gate.
     Stop,
+    /// Claude Code Stop, run with `asyncRewake`: the second-model review.
+    Review,
 }
 
 #[derive(Args)]
@@ -207,6 +218,9 @@ fn main() -> ExitCode {
         Cmd::Hook {
             event: HookEvent::Stop,
         } => run_episode_hook(HookKind::Stop),
+        Cmd::Hook {
+            event: HookEvent::Review,
+        } => run_review_hook(),
         Cmd::Fb(args) => run_fb(args),
         Cmd::Status => run_status(),
         Cmd::Episodes { session, limit } => run_episodes(session, limit),
@@ -228,6 +242,9 @@ fn main() -> ExitCode {
         Cmd::Eval {
             what: EvalWhat::Memory { days },
         } => run_eval_memory(days),
+        Cmd::Eval {
+            what: EvalWhat::Review { days },
+        } => run_eval_review(days),
     };
     match res {
         Ok(code) => code,
@@ -283,6 +300,22 @@ fn run_episode_hook(kind: HookKind) -> Result<ExitCode> {
         println!("{out}");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn run_review_hook() -> Result<ExitCode> {
+    // Read the whole payload even when off (see run_episode_hook).
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .context("read hook input")?;
+    if hooks_off() {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let (code, stderr) = review_hook::run(&input, &client()?.with_timeout(review_hook::WAIT));
+    if let Some(msg) = stderr {
+        eprintln!("{msg}");
+    }
+    Ok(ExitCode::from(code))
 }
 
 fn run_episodes(session: Option<String>, limit: u32) -> Result<ExitCode> {
@@ -358,6 +391,17 @@ fn run_eval_memory(days: u32) -> Result<ExitCode> {
         },
     )?;
     print!("{}", eval_memory::render(&r, days));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_eval_review(days: u32) -> Result<ExitCode> {
+    let r: ReviewReport = client()?.call(
+        rpc::REVIEW_REPORT,
+        &ReviewReportRequest {
+            since: now_secs()? - i64::from(days) * 86_400,
+        },
+    )?;
+    print!("{}", eval_review::render(&r, days));
     Ok(ExitCode::SUCCESS)
 }
 
