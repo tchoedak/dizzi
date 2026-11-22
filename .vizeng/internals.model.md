@@ -44,6 +44,7 @@ never: write stores directly
 fails: non-zero exit with one-line reason
 paths: crates/noesis-cli/src/main.rs
 -> calls DaemonRpcClientAdapter (commands)
+-> calls MemoryReportAssembler (memory.report)
 
 ## DaemonRpcClientAdapter [Adapter]
 group: clients
@@ -210,8 +211,8 @@ notes: Built (item 1) as SQLite tables episodes, stops (one row per gate decisio
 ## PlaceMemoryStore [Store]
 group: state
 purpose: Memories keyed by repo and place, with cue, verifier, weight and state; one surfacing row per memory per session, shown or withheld (4.1-4.4).
-owns: memories table; surfacings table
-does: active memories of a repo; record a surfacing once per memory per session; shown/withheld counts
+owns: memories table; surfacings table; recall_checks table; sleep_runs table
+does: active memories of a repo; record a surfacing once per memory per session; shown/withheld counts; record each recall check, for the stale rate; surfacings and recall checks in a window, for the memory report
 never: decide what surfaces
 effects: SQLite (state.db, WAL)
 fails: SQLite error -> returned to MemoryOrchestrator, which logs it and surfaces nothing
@@ -488,3 +489,25 @@ in: tool name + input, repo root, cwd; memories; file contents
 out: walked places, matches, verdicts, the memory block
 paths: crates/noesis-memory/src
 tests: crates/noesis-memory/src
+
+## MemoryReportTransform [Transform]
+group: sleep
+purpose: Decide whether surfacing helps (memory.md section 6): the withheld comparison over turns, precision, stale rate, store size, surfaced text.
+does: assign each turn the arm of its first surfacing; count outcomes from that call to the end of the turn; recognize corrections by wording
+never: read the store, transcripts or the filesystem
+in: surfacings + each turn's episodes, stops and next prompt + all memories + recall check counts
+out: MemoryReport (per-arm turn outcomes, rate differences with a 95% interval once both arms have 20 turns)
+paths: crates/noesis-memory/src/report.rs
+
+## MemoryReportAssembler [Orchestrator]
+group: sleep
+purpose: Serve memory.report for `noesis eval memory`: gather the report's records and run the seeded-recall fixture.
+does: read surfacings, turn episodes and stops, the prompt after each turn from its transcript, recall checks and memories; run the scripted fixture on a scratch repo and store with the live surfacing config and withholding off
+never: write the live store; hide a fixture failure (reported as seeded.error)
+in: MemoryReportRequest (since)
+out: MemoryReport with seeded recall
+fails: store or transcript read error -> the RPC fails; fixture error -> seeded.error, the rest still reported
+paths: crates/noesisd/src/memory_report.rs; crates/noesis-cli/src/eval_memory.rs
+-> reads PlaceMemoryStore (surfacings, checks)
+-> calls MemoryReportTransform (turns + store)
+-> calls MemoryOrchestrator (seeded script)

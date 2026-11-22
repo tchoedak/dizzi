@@ -3,8 +3,6 @@
 //! and applies the evidence gate at `Stop`. The rules themselves live in the
 //! pure `noesis-episodes` crate; this module does the IO around them.
 
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
@@ -28,6 +26,7 @@ use serde_json::Value;
 
 use crate::config::PredictionConfig;
 use crate::log;
+use crate::sources::transcripts::read_tail;
 use crate::sources::worktree;
 use crate::store::episodes::{EpisodeStore, NewEpisode};
 use crate::util::truncate;
@@ -412,15 +411,6 @@ fn tail_chars(s: &str, max: usize) -> String {
     s.chars().skip(n - max).collect()
 }
 
-fn read_tail(path: &Path, max_bytes: u64) -> Result<String> {
-    let mut f = File::open(path)?;
-    let len = f.metadata()?.len();
-    f.seek(SeekFrom::Start(len.saturating_sub(max_bytes)))?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf)?;
-    Ok(String::from_utf8_lossy(&buf).into_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,7 +578,7 @@ mod tests {
 
     fn transcript_with(dir: &Path, lines: &[Value]) -> String {
         let p = dir.join("t.jsonl");
-        let mut f = File::create(&p).unwrap();
+        let mut f = std::fs::File::create(&p).unwrap();
         for l in lines {
             writeln!(f, "{l}").unwrap();
         }

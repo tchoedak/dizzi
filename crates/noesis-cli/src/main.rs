@@ -2,6 +2,7 @@
 
 mod episode_hooks;
 mod eval;
+mod eval_memory;
 mod hook;
 mod transcript;
 mod util;
@@ -16,8 +17,8 @@ use noesis_client::{ClientError, DaemonClient};
 use noesis_contracts::{
     paths, rpc, CreateFeedbackResult, Episode, FeedbackAnchor, FeedbackNote, FeedbackSource,
     FeedbackStatus, GateReport, GateReportRequest, GetFeedback, ListEpisodes, ListFeedback,
-    ListMemories, Memory, MemoryRef, NewFeedback, NewMemory, Pong, SleepReport, SleepRequest,
-    StatusUpdate,
+    ListMemories, Memory, MemoryRef, MemoryReport, MemoryReportRequest, NewFeedback, NewMemory,
+    Pong, SleepReport, SleepRequest, StatusUpdate,
 };
 
 use crate::episode_hooks::HookKind;
@@ -95,6 +96,14 @@ enum EvalWhat {
     /// How the evidence gate behaved live: blocks, what blocked turns did
     /// next, prediction accuracy and loop length. Reads noesisd's records.
     Gate {
+        /// Look back this many days.
+        #[arg(long, default_value_t = 14)]
+        days: u32,
+    },
+    /// Whether surfacing memories changes turns: the withheld comparison,
+    /// precision, recall checks, the store and the seeded-recall fixture.
+    /// Reads noesisd's records.
+    Memory {
         /// Look back this many days.
         #[arg(long, default_value_t = 14)]
         days: u32,
@@ -216,6 +225,9 @@ fn main() -> ExitCode {
         Cmd::Eval {
             what: EvalWhat::Gate { days },
         } => run_eval_gate(days),
+        Cmd::Eval {
+            what: EvalWhat::Memory { days },
+        } => run_eval_memory(days),
     };
     match res {
         Ok(code) => code,
@@ -327,10 +339,7 @@ fn run_eval_false_done(
 }
 
 fn run_eval_gate(days: u32) -> Result<ExitCode> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .context("system clock before 1970")?
-        .as_secs() as i64;
+    let now = now_secs()?;
     let r: GateReport = client()?.call(
         rpc::GATE_REPORT,
         &GateReportRequest {
@@ -339,6 +348,24 @@ fn run_eval_gate(days: u32) -> Result<ExitCode> {
     )?;
     eval::print_gate(&r, days);
     Ok(ExitCode::SUCCESS)
+}
+
+fn run_eval_memory(days: u32) -> Result<ExitCode> {
+    let r: MemoryReport = client()?.call(
+        rpc::MEMORY_REPORT,
+        &MemoryReportRequest {
+            since: now_secs()? - i64::from(days) * 86_400,
+        },
+    )?;
+    print!("{}", eval_memory::render(&r, days));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn now_secs() -> Result<i64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("system clock before 1970")?
+        .as_secs() as i64)
 }
 
 fn run_memory(action: MemoryAction) -> Result<ExitCode> {

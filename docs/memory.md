@@ -1,6 +1,6 @@
 # Place-indexed memory and sleep (build item 2)
 
-Status: **Slices 1-3 built** (section 8): memories surface on Claude Code and Codex with the withheld arm and recall checks; sleep forms new ones from recent sessions, judges the ones that were shown, revises its own, and reshapes weights. The report (slice 4) is design only.
+Status: **Slices 1-4 built** (section 8): memories surface on Claude Code and Codex with the withheld arm and recall checks; sleep forms new ones from recent sessions, judges the ones that were shown, revises its own, and reshapes weights; `noesis eval memory` reports whether any of it helps.
 Ideas: [inspiration 3](inspiration.md#3-sleep-offline-consolidation) (sleep) and [4](inspiration.md#4-memory-that-is-cheap-to-carry) (place-indexed memory), under principles P1, P3 and P4.
 Storage follows [D4](decisions.md#d4-storage---proposed-sqlite--append-only-episode-logs). Hooks are the ones [spike O5](spikes/o5-hook-surface.md) verified.
 
@@ -9,12 +9,14 @@ Storage follows [D4](decisions.md#d4-storage---proposed-sqlite--append-only-epis
 | Part | Path |
 |---|---|
 | Pure rules: places, globs, verifiers, remote normalization, ranking, the withheld draw, rendering | `crates/noesis-memory` |
-| Memory store (`memories`, `surfacings`) | `crates/noesisd/src/store/memory.rs` |
+| Memory store (`memories`, `surfacings`, `recall_checks`) | `crates/noesisd/src/store/memory.rs` |
 | Orchestration: repo resolution, recall checks, recording, `noesis memory add` validation | `crates/noesisd/src/memory.rs` |
 | Hook path: the `episode.end` reply carries the episode's message, then the memory block | `crates/noesisd/src/server.rs` |
 | Sleep, pure: digest, checks on proposals, judgments and revisions, output schema, instructions, reshaping arithmetic, the diff | `crates/noesis-memory/src/{digest,proposal,reshape,diff}.rs`; prompts from transcripts in `crates/noesis-episodes/src/prompts.rs` |
 | Sleep, IO: gathering, verifying and decaying, the model step, applying, writing, delivery, the idle scheduler | `crates/noesisd/src/sleep.rs`; the read-only launch in `crates/noesisd/src/feedback/fixer.rs` |
-| CLI | `noesis memory add / list / show / reject`, `noesis sleep [--days N] [--dry-run]` |
+| Report, pure: arm assignment, turn outcomes, the correction heuristic, the interval | `crates/noesis-memory/src/report.rs` |
+| Report, IO: gathering turns and next prompts, the seeded-recall fixture | `crates/noesisd/src/memory_report.rs` |
+| CLI | `noesis memory add / list / show / reject`, `noesis sleep [--days N] [--dry-run]`, `noesis eval memory [--days N]` (`crates/noesis-cli/src/eval_memory.rs`) |
 
 ```sh
 noesis memory add --place 'path:crates/noesisd/src/store/*.rs' \
@@ -201,11 +203,13 @@ Declarative only, evaluated by the daemon in-process:
 Tables in `state.db`, owned by `MemoryStore`:
 - `memories` (built): the fields of section 1, plus `created_at`, `updated_at`, `next_verify_at`, `verify_interval_days` and `merged_into`.
 - `surfacings` (built): `memory_id`, `session_id`, `prompt_id`, `tool_use_id`, `arm` (`shown` or `withheld`), `before_first_edit` (null for `cmd:` places), `chars`, `at`, and `judgment` with `judged_at`, set by sleep for shown surfacings only. At most one per memory per session.
+- `recall_checks` (slice 4): `memory_id`, `session_id`, `held`, `at`, one row per verifier check before surfacing, for the stale rate.
 - `sleep_runs` (slice 2): `started_at`, `finished_at`, `status`, the proposal counts, `error`, `diff_path`.
 
 The pure parts live in `crates/noesis-memory`:
 - place matching and selection (built)
 - reshaping arithmetic, digest building and proposal validation (slices 2-3)
+- the report's arithmetic (slice 4)
 
 They have no IO, so the eval can replay them.
 
@@ -232,7 +236,28 @@ They have no IO, so the eval can replay them.
 | Proposals rejected by the human | `noesis memory reject` counts |
 | Recall on seeded facts | An eval fixture: memories seeded at known places, a scripted session walking into them |
 
-All of these are printed by `noesis eval memory --days N`.
+All of these are printed by `noesis eval memory --days N` (built 2026-11-21).
+
+**How the comparison is computed:**
+- **The unit is a turn** (session and prompt) with at least one surfacing.
+  - It takes the arm of its first surfacing.
+  - Using "any surfacing shown" instead would bias it: with draws per memory, a turn with more memories is more likely to have one shown, and such turns may be harder.
+  - Later surfacings in the turn can fall on the other arm. Those turns are counted as mixed and stay on the first arm, which dilutes a difference but does not bias it.
+- **Outcomes count from the surfacing's tool call to the end of the turn:**
+  - gate blocked: a `block`, or a `shadow-block` with the gate off
+  - a check failed
+  - a file already edited in the turn was edited again
+  - the next prompt corrected the turn
+  - loop length: checks from the first failure to the first pass
+- **Next prompt:** the first prompt in the session's transcript at or after the turn's last episode or stop.
+- **Corrections:** a wording heuristic (`is_correction`: "no, ...", "that's wrong", "still failing", "you didn't ..."). It misses polite corrections and catches some instructions, but it errs alike in both arms.
+- **The difference:** shown minus withheld, with a 95% Agresti-Caffo interval. It is printed only once both arms have 20 turns. Below that the rates are printed and the difference is not.
+
+**Seeded recall** runs in the daemon against its live surfacing config, with withholding off, on a scratch repo and store:
+- Six memories are seeded, and a scripted session walks into them: a read, a glob edit, a shell read from a subdirectory, a command with and without its cue, and a Codex patch.
+- It also walks where nothing should surface: a second visit in the session, another file, and a memory whose verifier no longer holds.
+- It reports expected surfacings hit, unexpected ones, and one line per wrong step.
+- The default config scores 5 of 5 with 0 unexpected, which `cargo test` asserts. `surface = false` scores 0, and `verify_on_recall = false` surfaces the stale memory.
 
 ## 7. Ablation flags
 
@@ -278,7 +303,7 @@ Each slice ships on its own and can be measured before the next starts:
    - Digest, model step, validation, diff to agent-inbox, `noesis memory reject`.
 3. **Reshaping.** Built 2026-11-20.
    - Decay, judgments, revisions, spaced verification.
-4. **`noesis eval memory`** and the seeded-recall fixture.
+4. **`noesis eval memory`** and the seeded-recall fixture. Built 2026-11-21.
 
 Still to do: `noesis eval memory-baseline [DIR...]`, the repo version of section 0's measurement, so it can be rerun and extended to Codex rollouts. It was planned before slice 1 but blocks nothing, so it ships separately.
 

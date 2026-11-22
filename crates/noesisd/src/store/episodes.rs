@@ -219,19 +219,33 @@ impl EpisodeStore {
             "SELECT session_id, prompt_id, after_seq, decision, reason, unverified, declared, at \
              FROM stops WHERE at >= ?1 ORDER BY seq",
         )?;
-        let rows = stmt.query_map(params![since], |r| {
-            Ok(StopRecord {
-                session_id: r.get(0)?,
-                prompt_id: r.get(1)?,
-                after_seq: r.get(2)?,
-                decision: r.get(3)?,
-                reason: r.get(4)?,
-                unverified: r.get(5)?,
-                declared: r.get(6)?,
-                at: r.get(7)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![since], row_to_stop)?;
         rows.collect::<rusqlite::Result<_>>().context("read stops")
+    }
+
+    /// One turn's gate decisions, oldest first.
+    pub fn turn_stops(&self, session_id: &str, prompt_id: Option<&str>) -> Result<Vec<StopRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT session_id, prompt_id, after_seq, decision, reason, unverified, declared, at \
+             FROM stops WHERE session_id = ?1 AND prompt_id IS ?2 ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![session_id, prompt_id], row_to_stop)?;
+        rows.collect::<rusqlite::Result<_>>()
+            .context("read turn stops")
+    }
+
+    /// The transcript path a session's episodes carry, if any.
+    pub fn transcript_path(&self, session_id: &str) -> Result<Option<String>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT transcript_path FROM episodes WHERE session_id = ?1 \
+             AND transcript_path IS NOT NULL ORDER BY seq DESC LIMIT 1",
+            params![session_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .with_context(|| format!("read transcript path of {session_id}"))
     }
 
     /// Episodes that ended at or after `since`, oldest first.
@@ -325,6 +339,19 @@ impl EpisodeStore {
         )?;
         Ok(if mismatch { streak } else { 0 })
     }
+}
+
+fn row_to_stop(r: &Row) -> rusqlite::Result<StopRecord> {
+    Ok(StopRecord {
+        session_id: r.get(0)?,
+        prompt_id: r.get(1)?,
+        after_seq: r.get(2)?,
+        decision: r.get(3)?,
+        reason: r.get(4)?,
+        unverified: r.get(5)?,
+        declared: r.get(6)?,
+        at: r.get(7)?,
+    })
 }
 
 fn row_to_episode(r: &Row) -> rusqlite::Result<Episode> {

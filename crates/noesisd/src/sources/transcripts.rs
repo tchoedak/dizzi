@@ -4,10 +4,22 @@
 //! and Codex names rollouts `<codex home>/sessions/Y/M/D/rollout-*-<id>.jsonl`,
 //! under any profile (`~/.claude`, `~/.claude-work`, `~/.codex-x`, ...).
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+
+/// The last `max_bytes` of a transcript; a line cut at the start fails to
+/// parse and is skipped by the readers.
+pub fn read_tail(path: &Path, max_bytes: u64) -> Result<String> {
+    let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let len = f.metadata()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(max_bytes)))?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
 
 /// The transcript of `session_id` under `home`, if one exists. Unreadable
 /// directories are errors; a missing profile is not.

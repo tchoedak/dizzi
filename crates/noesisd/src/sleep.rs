@@ -17,7 +17,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -26,8 +25,8 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use noesis_contracts::{
-    DroppedProposal, JudgedSurfacing, Memory, MemoryChange, MemoryRevision, SleepRepoResult,
-    SleepReport, SleepRequest, StopRecord,
+    DroppedProposal, JudgedSurfacing, Memory, MemoryChange, MemoryReport, MemoryReportRequest,
+    MemoryRevision, SleepRepoResult, SleepReport, SleepRequest, StopRecord,
 };
 use noesis_episodes::prompts::{format_utc, prompts};
 use noesis_memory::diff;
@@ -46,7 +45,8 @@ use crate::feedback::fixer::{build_sleep_command, run_agent, SleepFiles};
 use crate::log;
 use crate::memory::{holds, resolve_repo, Repo};
 use crate::redact::redact;
-use crate::sources::{transcripts, worktree};
+use crate::sources::transcripts::{self, read_tail};
+use crate::sources::worktree;
 use crate::store::episodes::{EpisodeRow, EpisodeStore};
 use crate::store::feedback::FeedbackStore;
 use crate::store::memory::{MemoryStore, RunOutcome, ShownRow, SleepWrite};
@@ -205,6 +205,19 @@ impl SleepService {
     pub fn with_inbox(mut self, argv: Vec<String>) -> Self {
         self.inbox = argv;
         self
+    }
+
+    /// `noesis eval memory`: the withheld comparison and the supporting
+    /// metrics over surfacings since `since`. Here because sleep already
+    /// holds every store and the transcripts' home.
+    pub fn report(&self, r: &MemoryReportRequest) -> Result<MemoryReport> {
+        crate::memory_report::report(
+            &self.memory,
+            &self.episodes,
+            &self.user_home,
+            &self.cfg,
+            r.since,
+        )
     }
 
     /// One run, now. Returns the report; an error means the run could not
@@ -965,15 +978,6 @@ fn slug(repo_id: &str) -> String {
         .collect::<String>()
         .trim_matches('-')
         .to_string()
-}
-
-fn read_tail(path: &Path, max_bytes: u64) -> Result<String> {
-    let mut f = File::open(path)?;
-    let len = f.metadata()?.len();
-    f.seek(SeekFrom::Start(len.saturating_sub(max_bytes)))?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf)?;
-    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 #[cfg(test)]

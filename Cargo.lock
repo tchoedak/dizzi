@@ -329,6 +329,7 @@ dependencies = [
  "noesis-client",
  "noesis-contracts",
  "noesis-episodes",
+ "noesis-memory",
  "serde",
  "serde_json",
  "tempfile",
