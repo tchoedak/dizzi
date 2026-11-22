@@ -305,8 +305,6 @@ Each slice ships on its own and can be measured before the next starts:
    - Decay, judgments, revisions, spaced verification.
 4. **`noesis eval memory`** and the seeded-recall fixture. Built 2026-11-21.
 
-Still to do: `noesis eval memory-baseline [DIR...]`, the repo version of section 0's measurement, so it can be rerun and extended to Codex rollouts. It was planned before slice 1 but blocks nothing, so it ships separately.
-
 ## Decided
 
 - **Sleep's new memories surface before the human reviews them** (2026-11-19).
@@ -314,6 +312,10 @@ Still to do: `noesis eval memory-baseline [DIR...]`, the repo version of section
   - They become `active` once a surfacing is judged `used` or a verifier passes on a later sleep.
   - `noesis memory reject` is the veto. A rejected memory never surfaces again, and its place and text are passed to later sleeps as an example of what not to propose.
   - Why: waiting for approval would make memory grow only as fast as review attention, the scarcest resource, and leave the withheld arm empty.
+- **No `noesis eval memory-baseline`** (2026-11-22).
+  - It was to be the repo version of section 0's measurement, rerunnable and extended to Codex rollouts.
+  - Why dropped: section 0 already did its job, choosing place-indexed memory. A revisit rate cannot say whether memory helps; the withheld comparison in `noesis eval memory` does, and it already counts Codex surfacings.
+  - Revisit if the kill criterion fires, to tell "too few places to attach" from "memories did not help".
 - **Which model runs sleep:** `codex` by default, as for the fixer, because it suits non-interactive background work. This is a config value, not a design choice.
 
 ## Known risks
