@@ -459,6 +459,94 @@ pub struct SleepReport {
     pub error: Option<String>,
 }
 
+/// `memory.report` parameters: surfacings at or after `since` (unix
+/// seconds).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryReportRequest {
+    pub since: i64,
+}
+
+/// Turn outcomes on one arm of the withheld comparison (memory.md section
+/// 6). A turn belongs to the arm of its first surfacing, and its outcomes
+/// count from that surfacing's tool call to the end of the turn.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ArmOutcomes {
+    pub turns: u64,
+    /// The gate blocked (or, with it off, would have blocked) a stop.
+    pub blocked: u64,
+    /// At least one check failed.
+    pub failed_check: u64,
+    /// A file already edited in the turn was edited again.
+    pub re_edited: u64,
+    /// Turns followed by another prompt, and how many of those read as a
+    /// correction (a wording heuristic, applied alike to both arms).
+    pub next_prompt: u64,
+    pub corrected: u64,
+    /// Turns with a failed check, how many later passed, and the median
+    /// number of checks from the first failure to the first pass.
+    pub turns_with_failure: u64,
+    pub recovered: u64,
+    pub median_loop_length: Option<f64>,
+}
+
+/// The seeded-recall fixture: memories at known places and a scripted
+/// session walking into them, run against the daemon's surfacing config.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SeededRecall {
+    /// Surfacings the script should produce, and how many it did.
+    pub expected: u64,
+    pub surfaced: u64,
+    /// Surfacings it should not have produced.
+    pub unexpected: u64,
+    /// One line per wrong step: what was expected and what came.
+    pub misses: Vec<String>,
+    /// Why the fixture could not run.
+    pub error: Option<String>,
+}
+
+/// Memories in the store, by state and by who wrote them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateCount {
+    pub state: String,
+    pub source: String,
+    pub count: u64,
+}
+
+/// `noesis eval memory`: whether surfacing changes turns, and the
+/// supporting metrics (memory.md section 6).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MemoryReport {
+    pub shown: ArmOutcomes,
+    pub withheld: ArmOutcomes,
+    /// Turns left out: their first surfacing's tool call has no episode.
+    pub unmatched_turns: u64,
+    /// Turns whose later surfacings fell on the other arm (still counted
+    /// on the first one's arm).
+    pub mixed_turns: u64,
+    /// Shown surfacings by sleep's judgment.
+    pub judged_used: u64,
+    pub judged_ignored: u64,
+    pub judged_wrong: u64,
+    pub unjudged: u64,
+    /// Verifier checks before surfacing (3.6), and how many failed.
+    pub recall_checks: u64,
+    pub recall_failed: u64,
+    /// The whole store, and the sleep memories created in the window with
+    /// how many of those the human rejected.
+    pub memories: Vec<StateCount>,
+    pub sleep_created: u64,
+    pub sleep_rejected: u64,
+    /// Surfacings on each arm, the sessions they fell in, characters
+    /// shown and withheld, and the most shown in one session.
+    pub surfacings_shown: u64,
+    pub surfacings_withheld: u64,
+    pub sessions: u64,
+    pub chars_shown: u64,
+    pub chars_withheld: u64,
+    pub max_chars_shown: u64,
+    pub seeded: SeededRecall,
+}
+
 /// JSON-RPC 2.0 framing: one JSON object per line over the Unix socket.
 pub mod rpc {
     use serde::{Deserialize, Serialize};
@@ -481,6 +569,7 @@ pub mod rpc {
     pub const MEMORY_GET: &str = "memory.get";
     pub const MEMORY_REJECT: &str = "memory.reject";
     pub const MEMORY_SLEEP: &str = "memory.sleep";
+    pub const MEMORY_REPORT: &str = "memory.report";
 
     pub const PARSE_ERROR: i64 = -32700;
     pub const METHOD_NOT_FOUND: i64 = -32601;

@@ -10,8 +10,9 @@ use anyhow::Result;
 use noesis_contracts::rpc::{self, Request, Response, RpcError};
 use noesis_contracts::{
     CreateFeedbackResult, FeedbackAnchor, FeedbackStatus, GateReportRequest, GetFeedback,
-    HookContext, ListEpisodes, ListFeedback, ListMemories, MemoryRef, NewFeedback, NewMemory, Pong,
-    SessionStarted, SleepRequest, StatusUpdate, StopRequested, ToolEnded,
+    HookContext, ListEpisodes, ListFeedback, ListMemories, MemoryRef, MemoryReportRequest,
+    NewFeedback, NewMemory, Pong, SessionStarted, SleepRequest, StatusUpdate, StopRequested,
+    ToolEnded,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -121,6 +122,9 @@ pub fn handle_line(line: &str, ctx: &Ctx) -> Response {
                 None => Err((rpc::NOT_FOUND, format!("no memory with id {}", p.id))),
             }
         }),
+        rpc::MEMORY_REPORT => params::<MemoryReportRequest>(&req.params)
+            .and_then(|p| ctx.sleep.report(&p).map_err(internal))
+            .and_then(to_value),
         rpc::MEMORY_SLEEP => params::<SleepRequest>(&req.params)
             .and_then(|p| ctx.sleep.run(&p).map_err(internal))
             .and_then(to_value),

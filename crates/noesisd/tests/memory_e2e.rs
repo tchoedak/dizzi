@@ -1,7 +1,9 @@
 //! End-to-end: real noesisd binary over its socket. A memory added by hand
 //! surfaces in the context returned for a tool call that reads its file,
 //! once per session, after a prediction error message when both apply, and
-//! survives a daemon restart. Rejected, it stops surfacing.
+//! survives a daemon restart. Rejected, it stops surfacing. The memory
+//! report counts those turns, the prompt after one, the recall checks and
+//! the seeded-recall fixture.
 
 use std::fs;
 use std::path::Path;
@@ -11,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use noesis_client::DaemonClient;
 use noesis_contracts::{
-    rpc, HookContext, ListMemories, Memory, MemoryRef, NewMemory, Pong, ToolEnded,
+    rpc, HookContext, ListMemories, Memory, MemoryRef, MemoryReport, MemoryReportRequest,
+    NewMemory, Pong, ToolEnded,
 };
 use serde_json::{json, Value};
 
@@ -189,5 +192,35 @@ fn a_hand_added_memory_surfaces_over_the_socket() {
             },
         );
         assert!(missing.is_err());
+
+        // The human answers the s2 turn with a correction.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let at = noesis_episodes::prompts::format_utc(now + 120).replace(' ', "T") + ":00Z";
+        let mut text = fs::read_to_string(&transcript).unwrap();
+        text.push_str(&format!(
+            "{}\n",
+            json!({"type": "user", "timestamp": at,
+                   "message": {"content": "No, that broke the build"}})
+        ));
+        fs::write(&transcript, text).unwrap();
+        let r: MemoryReport = c
+            .call(rpc::MEMORY_REPORT, &MemoryReportRequest { since: 0 })
+            .unwrap();
+        assert_eq!((r.shown.turns, r.withheld.turns), (2, 0), "{r:?}");
+        assert_eq!((r.shown.next_prompt, r.shown.corrected), (1, 1), "{r:?}");
+        assert_eq!((r.recall_checks, r.recall_failed), (2, 0));
+        assert_eq!((r.unjudged, r.sessions), (2, 2));
+        assert_eq!(r.memories.len(), 1);
+        assert_eq!(r.memories[0].state, "rejected");
+        assert_eq!(r.seeded.error, None);
+        assert_eq!(
+            (r.seeded.expected, r.seeded.surfaced),
+            (5, 5),
+            "{:?}",
+            r.seeded
+        );
     }
 }

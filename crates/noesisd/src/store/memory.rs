@@ -1,5 +1,5 @@
-//! MemoryStore: sole owner of the `memories`, `surfacings` and `sleep_runs`
-//! tables (build item 2, D4). A surfacing is one memory selected for one
+//! MemoryStore: sole owner of the `memories`, `surfacings`,
+//! `recall_checks` and `sleep_runs` tables (build item 2, D4). A surfacing is one memory selected for one
 //! session, shown or withheld; at most one per memory per session. Sleep
 //! judges shown surfacings and reshapes memories in one transaction per run.
 
@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use noesis_contracts::Memory;
+use noesis_memory::report::Surfaced;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use super::add_column_if_missing;
@@ -43,6 +44,14 @@ CREATE TABLE IF NOT EXISTS surfacings (
     UNIQUE(memory_id, session_id)
 );
 CREATE INDEX IF NOT EXISTS surfacings_session ON surfacings(session_id);
+CREATE TABLE IF NOT EXISTS recall_checks (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    memory_id  TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    held       INTEGER NOT NULL,
+    at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS recall_checks_at ON recall_checks(at);
 CREATE TABLE IF NOT EXISTS sleep_runs (
     id           TEXT PRIMARY KEY,
     started_at   INTEGER NOT NULL,
@@ -236,6 +245,51 @@ impl MemoryStore {
         })?;
         rows.collect::<rusqlite::Result<_>>()
             .context("read unjudged surfacings")
+    }
+
+    /// Every surfacing at or after `since`, both arms, oldest first.
+    pub fn surfacings_since(&self, since: i64) -> Result<Vec<Surfaced>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT seq, memory_id, session_id, prompt_id, tool_use_id, arm, chars, judgment \
+             FROM surfacings WHERE at >= ?1 ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![since], |r| {
+            Ok(Surfaced {
+                seq: r.get(0)?,
+                memory_id: r.get(1)?,
+                session_id: r.get(2)?,
+                prompt_id: r.get(3)?,
+                tool_use_id: r.get(4)?,
+                withheld: r.get::<_, String>(5)? == "withheld",
+                chars: r.get::<_, i64>(6)?.max(0) as u64,
+                judgment: r.get(7)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<_>>()
+            .context("read surfacings")
+    }
+
+    /// Records one verifier check before surfacing (3.6).
+    pub fn insert_recall_check(&self, memory_id: &str, session_id: &str, held: bool) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO recall_checks (memory_id, session_id, held, at) VALUES (?1, ?2, ?3, ?4)",
+            params![memory_id, session_id, held, now_secs()],
+        )
+        .with_context(|| format!("record recall check of {memory_id}"))?;
+        Ok(())
+    }
+
+    /// Recall checks at or after `since`, and how many failed.
+    pub fn recall_checks_since(&self, since: i64) -> Result<(u64, u64)> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(held = 0), 0) FROM recall_checks WHERE at >= ?1",
+            params![since],
+            |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+        )
+        .context("count recall checks")
     }
 
     pub fn get(&self, id: &str) -> Result<Option<Memory>> {

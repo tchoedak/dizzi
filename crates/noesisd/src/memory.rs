@@ -118,7 +118,7 @@ impl MemoryService {
             if seen.contains(&m.id) || chars + len > max_chars {
                 continue;
             }
-            if self.cfg.verify_on_recall && !self.still_holds(&m, &repo.root)? {
+            if self.cfg.verify_on_recall && !self.still_holds(&m, &repo.root, &t.session_id)? {
                 continue;
             }
             let place = candidates
@@ -167,18 +167,20 @@ impl MemoryService {
 
     /// Re-checks a memory before it surfaces (3.6). A failed check marks it
     /// stale. An unreadable file is an error, not a verdict.
-    fn still_holds(&self, m: &Memory, root: &Path) -> Result<bool> {
+    /// Each check is recorded for the stale rate.
+    fn still_holds(&self, m: &Memory, root: &Path, session_id: &str) -> Result<bool> {
         let Some(spec) = m.verifier.as_deref() else {
             return Ok(true);
         };
-        let v = match Verifier::parse(spec) {
-            Ok(v) => v,
+        let held = match Verifier::parse(spec) {
+            Ok(v) => holds(&v, root)?,
             Err(e) => {
                 log!("memory {} has a bad verifier {spec:?}: {e}", m.id);
-                return Ok(false);
+                false
             }
         };
-        if holds(&v, root)? {
+        self.store.insert_recall_check(&m.id, session_id, held)?;
+        if held {
             return Ok(true);
         }
         self.store.set_state(&m.id, "stale")?;

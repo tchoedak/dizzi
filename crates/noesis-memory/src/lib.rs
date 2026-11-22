@@ -8,6 +8,7 @@ pub mod digest;
 pub mod place;
 pub mod proposal;
 pub mod repo;
+pub mod report;
 pub mod reshape;
 pub mod surface;
 pub mod verifier;

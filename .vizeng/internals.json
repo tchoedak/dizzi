@@ -559,12 +559,16 @@
         "purpose": "Memories keyed by repo and place, with cue, verifier, weight and state; one surfacing row per memory per session, shown or withheld (4.1-4.4).",
         "owns": [
           "memories table",
-          "surfacings table"
+          "surfacings table",
+          "recall_checks table",
+          "sleep_runs table"
         ],
         "does": [
           "active memories of a repo",
           "record a surfacing once per memory per session",
-          "shown/withheld counts"
+          "shown/withheld counts",
+          "record each recall check, for the stale rate",
+          "surfacings and recall checks in a window, for the memory report"
         ],
         "effects": [
           "SQLite (state.db, WAL)"
@@ -1324,6 +1328,49 @@
           "crates/noesis-memory/src"
         ]
       }
+    },
+    {
+      "id": "memory-report",
+      "label": "MemoryReportTransform",
+      "color": "green",
+      "group": "sleep",
+      "shape": "box",
+      "card": {
+        "role": "Transform",
+        "purpose": "Decide whether surfacing helps (memory.md section 6): the withheld comparison over turns, precision, stale rate, store size, surfaced text.",
+        "in": "surfacings + each turn's episodes, stops and next prompt + all memories + recall check counts",
+        "out": "MemoryReport (per-arm turn outcomes, rate differences with a 95% interval once both arms have 20 turns)",
+        "does": "assign each turn the arm of its first surfacing; count outcomes from that call to the end of the turn; recognize corrections by wording",
+        "never": [
+          "read the store, transcripts or the filesystem"
+        ],
+        "paths": [
+          "crates/noesis-memory/src/report.rs"
+        ]
+      }
+    },
+    {
+      "id": "memory-report-asm",
+      "label": "MemoryReportAssembler",
+      "color": "green",
+      "group": "sleep",
+      "shape": "box",
+      "card": {
+        "role": "Orchestrator",
+        "purpose": "Serve memory.report for `noesis eval memory`: gather the report's records and run the seeded-recall fixture.",
+        "in": "MemoryReportRequest (since)",
+        "out": "MemoryReport with seeded recall",
+        "does": "read surfacings, turn episodes and stops, the prompt after each turn from its transcript, recall checks and memories; run the scripted fixture on a scratch repo and store with the live surfacing config and withholding off",
+        "never": [
+          "write the live store",
+          "hide a fixture failure (reported as seeded.error)"
+        ],
+        "fails": "store or transcript read error -> the RPC fails; fixture error -> seeded.error, the rest still reported",
+        "paths": [
+          "crates/noesisd/src/memory_report.rs",
+          "crates/noesis-cli/src/eval_memory.rs"
+        ]
+      }
     }
   ],
   "edges": [
@@ -1822,6 +1869,38 @@
       "to": "worktree-source",
       "label": "repo, files",
       "rel": "calls",
+      "arrow": "end"
+    },
+    {
+      "id": "e-mr1",
+      "from": "cli-entry",
+      "to": "memory-report-asm",
+      "rel": "calls",
+      "label": "memory.report",
+      "arrow": "end"
+    },
+    {
+      "id": "e-mr2",
+      "from": "memory-report-asm",
+      "to": "memory-store",
+      "rel": "reads",
+      "label": "surfacings, checks",
+      "arrow": "end"
+    },
+    {
+      "id": "e-mr3",
+      "from": "memory-report-asm",
+      "to": "memory-report",
+      "rel": "calls",
+      "label": "turns + store",
+      "arrow": "end"
+    },
+    {
+      "id": "e-mr4",
+      "from": "memory-report-asm",
+      "to": "memory-orch",
+      "rel": "calls",
+      "label": "seeded script",
       "arrow": "end"
     }
   ]
