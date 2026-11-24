@@ -1,6 +1,7 @@
 pub mod episodes;
 pub mod feedback;
 pub mod memory;
+pub mod reviews;
 
 use anyhow::{Context, Result};
 use rusqlite::Connection;

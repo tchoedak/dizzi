@@ -104,6 +104,66 @@ pub fn build_sleep_command(
     files: &SleepFiles<'_>,
 ) -> Result<(Command, bool)> {
     let run_dir = files.digest.parent().unwrap_or(repo);
+    let (mut cmd, answer_on_stdout) = read_only_command(
+        cfg,
+        repo,
+        prompt,
+        run_dir,
+        files.schema,
+        files.result,
+        "Read,Grep,Glob",
+    )?;
+    cmd.env("NOESIS_SLEEP_INSTRUCTIONS", files.instructions)
+        .env("NOESIS_SLEEP_DIGEST", files.digest)
+        .env("NOESIS_SLEEP_SCHEMA", files.schema)
+        .env("NOESIS_SLEEP_RESULT", files.result);
+    Ok((cmd, answer_on_stdout))
+}
+
+/// The files of one review run.
+pub struct ReviewFiles<'a> {
+    pub instructions: &'a Path,
+    pub schema: &'a Path,
+    pub result: &'a Path,
+}
+
+/// Git commands a Claude Code reviewer may run: they only read.
+const REVIEW_CLAUDE_TOOLS: &str =
+    "Read,Grep,Glob,Bash(git diff:*),Bash(git show:*),Bash(git log:*),Bash(git status:*)";
+
+/// A read-only, fresh-context reviewer run in `repo` (review.md section 2).
+/// As for sleep, plus the git commands that show the turn's changes.
+pub fn build_review_command(
+    cfg: &FixerConfig,
+    repo: &Path,
+    prompt: &str,
+    files: &ReviewFiles<'_>,
+) -> Result<(Command, bool)> {
+    let run_dir = files.instructions.parent().unwrap_or(repo);
+    let (mut cmd, answer_on_stdout) = read_only_command(
+        cfg,
+        repo,
+        prompt,
+        run_dir,
+        files.schema,
+        files.result,
+        REVIEW_CLAUDE_TOOLS,
+    )?;
+    cmd.env("NOESIS_REVIEW_INSTRUCTIONS", files.instructions)
+        .env("NOESIS_REVIEW_SCHEMA", files.schema)
+        .env("NOESIS_REVIEW_RESULT", files.result);
+    Ok((cmd, answer_on_stdout))
+}
+
+fn read_only_command(
+    cfg: &FixerConfig,
+    repo: &Path,
+    prompt: &str,
+    run_dir: &Path,
+    schema: &Path,
+    result: &Path,
+    claude_tools: &str,
+) -> Result<(Command, bool)> {
     let (mut cmd, answer_on_stdout) = match cfg {
         FixerConfig::Codex { model } => {
             let mut c = Command::new("codex");
@@ -112,9 +172,9 @@ pub fn build_sleep_command(
                 .arg(repo)
                 .args(["-s", "read-only", "--ephemeral"])
                 .arg("--output-schema")
-                .arg(files.schema)
+                .arg(schema)
                 .arg("-o")
-                .arg(files.result);
+                .arg(result);
             if let Some(m) = model {
                 c.args(["-m", m]);
             }
@@ -127,7 +187,7 @@ pub fn build_sleep_command(
                 "-p",
                 "--no-session-persistence",
                 "--allowedTools",
-                "Read,Grep,Glob",
+                claude_tools,
                 "--add-dir",
             ])
             .arg(run_dir);
@@ -138,7 +198,7 @@ pub fn build_sleep_command(
             (c, true)
         }
         FixerConfig::Command { argv } => {
-            let (prog, args) = argv.split_first().context("empty sleeper argv")?;
+            let (prog, args) = argv.split_first().context("empty agent argv")?;
             let mut c = Command::new(prog);
             c.args(args);
             (c, false)
@@ -146,10 +206,6 @@ pub fn build_sleep_command(
     };
     cmd.current_dir(repo)
         .env(HOOKS_OFF_ENV, "off")
-        .env("NOESIS_SLEEP_INSTRUCTIONS", files.instructions)
-        .env("NOESIS_SLEEP_DIGEST", files.digest)
-        .env("NOESIS_SLEEP_SCHEMA", files.schema)
-        .env("NOESIS_SLEEP_RESULT", files.result)
         .stdin(Stdio::null());
     Ok((cmd, answer_on_stdout))
 }

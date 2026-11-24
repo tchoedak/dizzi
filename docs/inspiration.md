@@ -334,6 +334,8 @@ Ordered by expected value / effort, each with its deciding metric:
 4. **Threat appraisal + somatic markers** (6) - prompts per task, near-misses.
 5. **Asymmetric model pair** (11.1-11.2) - defects escaping review.
 
+Item 5 was built next after item 2, on 2026-11-22, ahead of 3 and 4. Measured on 295 past sessions, repeated check and ship commands were 8% of tool calls and about 3% of output tokens (a low ceiling for 3, which mostly needs Phase 2 anyway), and denied tool calls were about 1.2% of calls, nearly all already caught by the host's classifier (4). Turns that edit code are corrected about three times as often as turns that don't, and review targets exactly those. See [review.md section 0](review.md#0-what-the-baseline-says).
+
 ---
 
 ## 18. Teaching signal: human feedback

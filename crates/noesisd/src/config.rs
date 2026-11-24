@@ -5,7 +5,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use noesis_review::Severity;
 use serde::Deserialize;
+
+/// The review hook waits 600s for noesisd; a review must end before that,
+/// leaving time to answer.
+pub const MAX_REVIEW_SECS: u64 = 540;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +33,8 @@ struct RawConfig {
     prediction: PredictionConfig,
     #[serde(default)]
     memory: MemoryConfig,
+    #[serde(default)]
+    review: ReviewConfig,
 }
 
 fn default_base_branch() -> String {
@@ -163,6 +170,47 @@ impl Default for MemoryConfig {
     }
 }
 
+/// Build item 5 (review.md section 5), each an ablation flag
+/// (inspiration 15).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReviewConfig {
+    /// Review turns that edited code with a second model (11.1).
+    pub enabled: bool,
+    /// Share of eligible turns in the withheld arm. 0 reviews all.
+    pub withhold_rate: f64,
+    /// Still review withheld turns, recording findings without waking.
+    pub shadow: bool,
+    /// The least severe finding that wakes the session: `P0` to `P3`.
+    pub wake_at: String,
+    pub timeout_secs: u64,
+    /// Reviews started per day (UTC), both arms counted.
+    pub daily_limit: u32,
+    /// Which headless agent reviews (read-only).
+    pub reviewer: FixerConfig,
+}
+
+impl Default for ReviewConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            withhold_rate: 0.5,
+            shadow: true,
+            wake_at: "P1".into(),
+            timeout_secs: 420,
+            daily_limit: 30,
+            reviewer: FixerConfig::default(),
+        }
+    }
+}
+
+impl ReviewConfig {
+    /// `wake_at` as a severity; `load` has checked it.
+    pub fn wake_severity(&self) -> Severity {
+        Severity::parse(&self.wake_at).unwrap_or(Severity::P1)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// The Noesis repository fixers work on.
@@ -176,6 +224,7 @@ pub struct Config {
     pub fixer: FixerConfig,
     pub prediction: PredictionConfig,
     pub memory: MemoryConfig,
+    pub review: ReviewConfig,
 }
 
 impl Config {
@@ -214,6 +263,29 @@ impl Config {
                 raw.memory.decay
             );
         }
+        if let FixerConfig::Command { argv } = &raw.review.reviewer {
+            if argv.is_empty() {
+                bail!("review.reviewer.kind = \"command\" requires a non-empty argv");
+            }
+        }
+        if !(0.0..=1.0).contains(&raw.review.withhold_rate) {
+            bail!(
+                "review.withhold_rate must be between 0 and 1, got {}",
+                raw.review.withhold_rate
+            );
+        }
+        if Severity::parse(&raw.review.wake_at).is_none() {
+            bail!(
+                "review.wake_at must be P0, P1, P2 or P3, got {:?}",
+                raw.review.wake_at
+            );
+        }
+        if raw.review.timeout_secs == 0 || raw.review.timeout_secs > MAX_REVIEW_SECS {
+            bail!(
+                "review.timeout_secs must be 1 to {MAX_REVIEW_SECS} (the hook waits 600s), got {}",
+                raw.review.timeout_secs
+            );
+        }
         Ok(Config {
             repo,
             base_branch: raw.base_branch,
@@ -225,6 +297,7 @@ impl Config {
             fixer: raw.fixer,
             prediction: raw.prediction,
             memory: raw.memory,
+            review: raw.review,
         })
     }
 
@@ -255,6 +328,37 @@ mod tests {
         assert_eq!(c.worktrees_dir, home.path().join("worktrees"));
         assert_eq!(c.prediction, PredictionConfig::default());
         assert_eq!(c.memory, MemoryConfig::default());
+        assert_eq!(c.review, ReviewConfig::default());
+    }
+
+    #[test]
+    fn review_flags_parse_and_are_checked() {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(
+            home.path().join("config.toml"),
+            "[review]\nwithhold_rate = 0.0\nwake_at = \"P0\"\n[review.reviewer]\nkind = \"claude\"\n",
+        )
+        .unwrap();
+        let r = Config::load(home.path()).unwrap().review;
+        assert_eq!(r.withhold_rate, 0.0);
+        assert_eq!(r.wake_severity(), Severity::P0);
+        assert_eq!(r.reviewer, FixerConfig::Claude { model: None });
+        assert!(r.enabled && r.shadow);
+        for bad in [
+            "withhold_rate = 2.0",
+            "wake_at = \"high\"",
+            "timeout_secs = 0",
+            "timeout_secs = 900",
+            "enable = false",
+            "[review.reviewer]\nkind = \"command\"\nargv = []",
+        ] {
+            fs::write(
+                home.path().join("config.toml"),
+                format!("[review]\n{bad}\n"),
+            )
+            .unwrap();
+            assert!(Config::load(home.path()).is_err(), "{bad}");
+        }
     }
 
     #[test]

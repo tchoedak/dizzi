@@ -6,6 +6,7 @@ pub mod feedback;
 pub mod memory;
 pub mod memory_report;
 pub mod redact;
+pub mod review;
 pub mod server;
 pub mod sleep;
 pub mod sources;

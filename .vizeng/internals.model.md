@@ -26,6 +26,7 @@ paths: crates/noesis-cli/src/hook.rs; crates/noesis-cli/src/episode_hooks.rs
 -> calls ClaudeCodeHookCodecTransform (hook JSON)
 -> calls DaemonRpcClientAdapter (HostEvent)
 -> calls ReflexThreatGate (fallback veto) [weak]
+-> calls ReviewOrchestrator (review.turn)
 
 ## McpToolEntry [Entry]
 group: clients
@@ -426,7 +427,7 @@ paths: crates/noesisd/src/feedback/leak.rs
 ## FixerAgentAdapter [Adapter]
 group: feedback
 purpose: Sole launcher of headless coding agents: fixer runs (workspace-write in a worktree) and sleep runs (read-only in the repo, noesis hooks off).
-does: run `codex exec` (default) or `claude -p` with a timeout; fixers: workspace-write in a worktree; sleepers: `codex exec -s read-only --ephemeral --output-schema`, or `claude -p` with Read, Grep, Glob only
+does: run `codex exec` (default) or `claude -p` with a timeout; fixers: workspace-write in a worktree; sleepers: `codex exec -s read-only --ephemeral --output-schema`, or `claude -p` with Read, Grep, Glob only; build the read-only reviewer run for ReviewOrchestrator (read-only git commands for Claude)
 effects: process spawn; agent provider network via child
 fails: non-zero exit or budget breach -> FixerFailed with log path
 paths: crates/noesisd/src/feedback/fixer.rs
@@ -511,3 +512,39 @@ paths: crates/noesisd/src/memory_report.rs; crates/noesis-cli/src/eval_memory.rs
 -> reads PlaceMemoryStore (surfacings, checks)
 -> calls MemoryReportTransform (turns + store)
 -> calls MemoryOrchestrator (seeded script)
+
+## ReviewRules [Gate]
+group: review
+purpose: Pure second-model review rules (review.md, inspiration 11.1): which stops are reviewed, the fix-turn link, the reviewer's brief and answer, the wake message, the report.
+does: review only turns with edits the evidence gate does not block; never review a claimed turn's later stops or a fix turn; wake only at or above wake_at, worst first; count every claimed turn in its arm (intention to treat)
+never: read the store, transcripts or the filesystem; run the reviewer
+in: a stop's turn events and facts; woken reviews in the session; the reviewer's answer; stored reviews with what followed
+out: eligible or Skip; FixLink; instructions; findings (bad items counted); wake message or none; ReviewReport
+paths: crates/noesis-review/src
+
+## ReviewOrchestrator [Orchestrator]
+group: review
+purpose: Serve review.turn and review.report: claim a turn, draw its arm, run a read-only reviewer on what it changed, wake the session on the reviewed arm.
+does: link a woken continuation as its review's fix turn; claim the turn (one review ever); draw reviewed or withheld with memory's hash draw; write a redacted brief with the turn's base commit and edited files; run the reviewer with a timeout and parse its findings; shadow-review withheld turns without waking
+never: wake on the withheld arm; review Codex turns (no asyncRewake); fail the turn: review is advisory
+in: ReviewRequested from the background Stop hook (noesis hook review, asyncRewake)
+out: ReviewOutcome { wake }; ReviewReport
+effects: runs codex exec -s read-only (or claude -p, or a command); writes ~/.noesis/review/<id>/
+fails: reviewer exit, timeout or bad answer -> recorded as failed or timed-out, logged, no wake; store error -> the RPC fails and the hook prints it
+paths: crates/noesisd/src/review.rs; crates/noesis-cli/src/review_hook.rs; crates/noesis-cli/src/eval_review.rs
+tests: crates/noesisd/tests/review_e2e.rs
+-> calls ReviewRules (facts, answer)
+-> writes ReviewStore (claim, findings)
+-> reads EpisodeLogStore (turn episodes)
+-> calls FixerAgentAdapter (read-only run)
+-> calls SecretRedactionTransform (task, message)
+
+## ReviewStore [Store]
+group: state
+purpose: One row per claimed turn: arm, status, reviewer, files, base, findings, whether it woke, the fix turn.
+owns: reviews table
+does: claim a turn once (unique session, prompt); finish with findings or an error; woken reviews of a session; link a fix turn once; mark running reviews interrupted at startup; reviews in a window
+never: decide eligibility or arms
+effects: SQLite (state.db, WAL)
+fails: SQLite error or unparseable stored JSON -> returned to ReviewOrchestrator
+paths: crates/noesisd/src/store/reviews.rs

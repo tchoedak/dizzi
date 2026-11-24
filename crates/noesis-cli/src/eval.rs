@@ -436,7 +436,11 @@ pub fn print_gate(r: &GateReport, days: u32) {
             format!("{:.0}%", n as f64 * 100.0 / of as f64)
         }
     };
-    println!("last {days} days: {} turns reached Stop", r.turns);
+    println!(
+        "last {}: {} reached Stop",
+        crate::eval_memory::plural(u64::from(days), "day"),
+        crate::eval_memory::plural(r.turns, "turn")
+    );
     println!(
         "  allowed: {} no edits, {} verified, {} other (loop guard from another hook, gate off)",
         r.allowed_no_edits, r.allowed_verified, r.allowed_other

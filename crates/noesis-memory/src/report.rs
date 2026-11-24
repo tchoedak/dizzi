@@ -171,7 +171,7 @@ pub fn turn_outcome(tool_use_id: &str, t: &TurnRecord) -> Option<TurnOutcome> {
 
 /// An edit's summary is its path; a Codex patch lists its paths
 /// space-separated.
-fn edit_paths(summary: &str) -> Vec<&str> {
+pub fn edit_paths(summary: &str) -> Vec<&str> {
     if summary.starts_with('/') {
         vec![summary]
     } else {

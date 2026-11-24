@@ -14,7 +14,8 @@ pub fn render(r: &MemoryReport, days: u32) -> String {
     let mut o = String::new();
     let _ = writeln!(
         o,
-        "last {days} days: {} ({} shown, {} withheld) in {} and {}",
+        "last {}: {} ({} shown, {} withheld) in {} and {}",
+        plural(u64::from(days), "day"),
         plural(r.surfacings_shown + r.surfacings_withheld, "surfacing"),
         r.surfacings_shown,
         r.surfacings_withheld,
@@ -146,7 +147,7 @@ pub fn render(r: &MemoryReport, days: u32) -> String {
     o
 }
 
-fn share(n: u64, of: u64) -> String {
+pub(crate) fn share(n: u64, of: u64) -> String {
     if of == 0 {
         "-".to_string()
     } else {
@@ -154,7 +155,7 @@ fn share(n: u64, of: u64) -> String {
     }
 }
 
-fn plural(n: u64, word: &str) -> String {
+pub(crate) fn plural(n: u64, word: &str) -> String {
     match (n, word) {
         (1, _) => format!("1 {word}"),
         (_, "memory") => format!("{n} memories"),
@@ -162,7 +163,7 @@ fn plural(n: u64, word: &str) -> String {
     }
 }
 
-fn pct(n: u64, of: u64) -> String {
+pub(crate) fn pct(n: u64, of: u64) -> String {
     if of == 0 {
         "-".to_string()
     } else {
@@ -170,7 +171,7 @@ fn pct(n: u64, of: u64) -> String {
     }
 }
 
-fn signed(x: f64) -> String {
+pub(crate) fn signed(x: f64) -> String {
     format!("{:+.0}%", x * 100.0)
 }
 

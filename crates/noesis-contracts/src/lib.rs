@@ -548,6 +548,86 @@ pub struct MemoryReport {
 }
 
 /// JSON-RPC 2.0 framing: one JSON object per line over the Unix socket.
+/// `review.turn`: sent by the background `Stop` hook (review.md section 2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewRequested {
+    pub session_id: String,
+    pub prompt_id: Option<String>,
+    pub stop_hook_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
+}
+
+/// `Some` means wake the session with this message.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReviewOutcome {
+    pub wake: Option<String>,
+}
+
+/// One defect the reviewer reported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Finding {
+    /// `P0` (worst) to `P3`.
+    pub severity: String,
+    pub file: String,
+    pub line: Option<u64>,
+    pub summary: String,
+    pub failure_scenario: String,
+}
+
+/// `review.report` parameters: reviews started at or after `since`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewReportRequest {
+    pub since: i64,
+}
+
+/// A count under a name (a status, a severity).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedCount {
+    pub name: String,
+    pub count: u64,
+}
+
+/// One arm of the review comparison. Every claimed turn counts in its arm,
+/// whatever became of its review.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewArm {
+    pub turns: u64,
+    /// Turns followed by a human prompt, and those that read as corrections.
+    pub next_prompt: u64,
+    pub corrected: u64,
+    /// Turns followed by a human turn, and those that edited a file the
+    /// reviewed turn edited.
+    pub next_turn: u64,
+    pub re_edited: u64,
+    /// Turns with a finding at or above `wake_at`.
+    pub wake_worthy: u64,
+    pub statuses: Vec<NamedCount>,
+    pub findings: Vec<NamedCount>,
+}
+
+/// `noesis eval review` (review.md section 4).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReviewReport {
+    pub reviewed: ReviewArm,
+    pub withheld: ReviewArm,
+    pub sessions: u64,
+    /// Sessions woken, those whose fix turn was linked, and those whose
+    /// fix turn changed code.
+    pub woke: u64,
+    pub fix_linked: u64,
+    pub fix_changed_code: u64,
+    pub skipped_limit: u64,
+    pub invalid_findings: u64,
+    pub median_secs: Option<f64>,
+    pub max_secs: Option<i64>,
+    pub wake_at: String,
+}
+
 pub mod rpc {
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
@@ -570,6 +650,8 @@ pub mod rpc {
     pub const MEMORY_REJECT: &str = "memory.reject";
     pub const MEMORY_SLEEP: &str = "memory.sleep";
     pub const MEMORY_REPORT: &str = "memory.report";
+    pub const REVIEW_TURN: &str = "review.turn";
+    pub const REVIEW_REPORT: &str = "review.report";
 
     pub const PARSE_ERROR: i64 = -32700;
     pub const METHOD_NOT_FOUND: i64 = -32601;

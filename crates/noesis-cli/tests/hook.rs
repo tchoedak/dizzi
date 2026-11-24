@@ -105,3 +105,32 @@ fn hooks_do_nothing_in_sessions_noesis_launched() {
     }
     assert!(!home.path().join("outbox").exists(), "no feedback captured");
 }
+
+/// `noesis hook review` with no daemon: nothing to wake, nothing printed
+/// (the other hooks already report a daemon that is down).
+#[test]
+fn the_review_hook_is_quiet_without_a_daemon_or_for_codex() {
+    let home = tempfile::tempdir().unwrap();
+    for input in [
+        r#"{"session_id": "s", "prompt_id": "p", "hook_event_name": "Stop", "stop_hook_active": false}"#,
+        r#"{"session_id": "s", "turn_id": "t", "hook_event_name": "Stop"}"#,
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_noesis"))
+            .args(["hook", "review"])
+            .env("NOESIS_HOME", home.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{input}");
+        assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{input}");
+    }
+}
