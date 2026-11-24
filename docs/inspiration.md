@@ -336,6 +336,8 @@ Ordered by expected value / effort, each with its deciding metric:
 
 Item 5 was built next after item 2, on 2026-11-22, ahead of 3 and 4. Measured on 295 past sessions, repeated check and ship commands were 8% of tool calls and about 3% of output tokens (a low ceiling for 3, which mostly needs Phase 2 anyway), and denied tool calls were about 1.2% of calls, nearly all already caught by the host's classifier (4). Turns that edit code are corrected about three times as often as turns that don't, and review targets exactly those. See [review.md section 0](review.md#0-what-the-baseline-says).
 
+6. **Intentions** (5.1-5.2), added 2026-11-23 - fire-and-complete rate. 16% of turns end by deferring work, and the next session almost never opens by resuming it ([intentions.md section 0](intentions.md#0-what-the-baseline-says)).
+
 ---
 
 ## 18. Teaching signal: human feedback

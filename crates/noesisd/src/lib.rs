@@ -3,6 +3,7 @@
 pub mod config;
 pub mod episodes;
 pub mod feedback;
+pub mod intentions;
 pub mod memory;
 pub mod memory_report;
 pub mod redact;

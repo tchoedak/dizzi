@@ -13,6 +13,7 @@ use noesis_contracts::{paths, NewFeedback};
 use noesisd::config::Config;
 use noesisd::episodes::EpisodeService;
 use noesisd::feedback::dispatch;
+use noesisd::intentions::IntentionService;
 use noesisd::log;
 use noesisd::memory::MemoryService;
 use noesisd::review::ReviewService;
@@ -20,6 +21,7 @@ use noesisd::server::{create_feedback, handle_conn, Ctx};
 use noesisd::sleep::{spawn_scheduler, SleepService};
 use noesisd::store::episodes::EpisodeStore;
 use noesisd::store::feedback::FeedbackStore;
+use noesisd::store::intentions::IntentionStore;
 use noesisd::store::memory::MemoryStore;
 use noesisd::store::reviews::ReviewStore;
 use noesisd::util::private_dir;
@@ -58,6 +60,10 @@ fn run() -> Result<()> {
         episode_store.clone(),
         cfg.memory.clone(),
     ));
+    let intentions = Arc::new(IntentionService::new(
+        Arc::new(IntentionStore::open(&db)?),
+        cfg.intentions.clone(),
+    ));
     let review_store = Arc::new(ReviewStore::open(&db)?);
     let interrupted = review_store.mark_interrupted()?;
     if interrupted > 0 {
@@ -88,6 +94,7 @@ fn run() -> Result<()> {
         memory,
         sleep,
         review,
+        intentions,
     };
 
     let ingested = ingest_outbox(&home, &ctx)?;
@@ -111,13 +118,14 @@ fn run() -> Result<()> {
     let listener = UnixListener::bind(&sock).with_context(|| format!("bind {}", sock.display()))?;
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
     log!(
-        "listening on {} (repo {}, fixer {:?}, prediction {:?}, memory {:?}, review {:?})",
+        "listening on {} (repo {}, fixer {:?}, prediction {:?}, memory {:?}, review {:?}, intentions {:?})",
         sock.display(),
         cfg.repo.display(),
         cfg.fixer,
         cfg.prediction,
         cfg.memory,
-        cfg.review
+        cfg.review,
+        cfg.intentions
     );
 
     for conn in listener.incoming() {

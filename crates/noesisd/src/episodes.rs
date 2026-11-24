@@ -451,6 +451,7 @@ mod tests {
             prompt_id: Some("p1".into()),
             stop_hook_active: active,
             last_message: None,
+            cwd: None,
         })
         .unwrap()
         .block_reason

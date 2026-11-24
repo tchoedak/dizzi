@@ -190,6 +190,10 @@ pub struct StopRequested {
     /// the host sends it. Recorded for the gate report, never used to allow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_message: Option<String>,
+    /// The session's working directory, for intentions in the final
+    /// message (intentions.md section 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 /// `Some` means block the stop with this reason.
@@ -548,6 +552,87 @@ pub struct MemoryReport {
 }
 
 /// JSON-RPC 2.0 framing: one JSON object per line over the Unix socket.
+/// Something to do later, in one repo, with one cue (intentions.md
+/// section 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Intention {
+    pub id: String,
+    pub repo_id: String,
+    /// `next-session`, `date` or `place`.
+    pub cue_kind: String,
+    /// The date (`YYYY-MM-DD`) or the place; `None` for `next-session`.
+    pub cue: Option<String>,
+    pub text: String,
+    /// `agent` or `human`.
+    pub source: String,
+    /// `shown` or `withheld`.
+    pub arm: String,
+    /// `open`, `done`, `dropped` or `expired`.
+    pub state: String,
+    pub created_session: Option<String>,
+    pub created_at: i64,
+    pub closed_at: Option<i64>,
+    pub reason: Option<String>,
+    pub fires: u32,
+}
+
+/// `intention.add` from the human (`noesis later add`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewIntention {
+    pub cwd: String,
+    /// `YYYY-MM-DD`.
+    pub on: Option<String>,
+    /// A place: `path:<glob>` or `cmd:<prefix>`.
+    pub at: Option<String>,
+    pub text: String,
+}
+
+/// `intention.list`: open intentions in the repo of `cwd` (all repos
+/// without one), or every state with `all`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListIntentions {
+    pub cwd: Option<String>,
+    pub all: bool,
+}
+
+/// `intention.close`: mark an intention `done` or `dropped`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloseIntention {
+    pub id: String,
+    pub state: String,
+    pub reason: Option<String>,
+}
+
+/// `intention.report` parameters: intentions created at or after `since`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntentionReportRequest {
+    pub since: i64,
+}
+
+/// One arm of the intention report.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct IntentionArm {
+    pub created: u64,
+    pub fired: u64,
+    pub open: u64,
+    pub done: u64,
+    pub dropped: u64,
+    pub expired: u64,
+    /// Done within 7 days of first firing, out of `fired`.
+    pub done_within_week: u64,
+    pub median_days_to_done: Option<f64>,
+}
+
+/// `noesis eval intentions` (intentions.md section 6).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct IntentionReport {
+    pub shown: IntentionArm,
+    pub withheld: IntentionArm,
+    pub human: IntentionArm,
+    pub firings: u64,
+    pub sessions_fired: u64,
+}
+
 /// `review.turn`: sent by the background `Stop` hook (review.md section 2).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewRequested {
@@ -652,6 +737,10 @@ pub mod rpc {
     pub const MEMORY_REPORT: &str = "memory.report";
     pub const REVIEW_TURN: &str = "review.turn";
     pub const REVIEW_REPORT: &str = "review.report";
+    pub const INTENTION_ADD: &str = "intention.add";
+    pub const INTENTION_LIST: &str = "intention.list";
+    pub const INTENTION_CLOSE: &str = "intention.close";
+    pub const INTENTION_REPORT: &str = "intention.report";
 
     pub const PARSE_ERROR: i64 = -32700;
     pub const METHOD_NOT_FOUND: i64 = -32601;

@@ -18,6 +18,7 @@ noesis-client.workspace = true
 noesis-contracts.workspace = true
 noesis-episodes.workspace = true
 noesis-memory.workspace = true
+noesis-intentions.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
