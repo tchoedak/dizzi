@@ -35,6 +35,8 @@ struct RawConfig {
     memory: MemoryConfig,
     #[serde(default)]
     review: ReviewConfig,
+    #[serde(default)]
+    intentions: IntentionsConfig,
 }
 
 fn default_base_branch() -> String {
@@ -211,6 +213,34 @@ impl ReviewConfig {
     }
 }
 
+/// Build item 6 (intentions.md), each an ablation flag (inspiration 15).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IntentionsConfig {
+    /// Fire intentions on their cues (5.1, 5.2).
+    pub enabled: bool,
+    /// Ask the agent for `later:` lines and read them at `Stop`.
+    pub capture: bool,
+    /// Share of agent-written intentions withheld; the human's never are.
+    pub withhold_rate: f64,
+    /// Firings before an unclosed intention expires.
+    pub max_fires: u32,
+    /// Intentions fired at one session start.
+    pub max_per_session: u32,
+}
+
+impl Default for IntentionsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            capture: true,
+            withhold_rate: 0.3,
+            max_fires: 3,
+            max_per_session: 5,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// The Noesis repository fixers work on.
@@ -225,6 +255,7 @@ pub struct Config {
     pub prediction: PredictionConfig,
     pub memory: MemoryConfig,
     pub review: ReviewConfig,
+    pub intentions: IntentionsConfig,
 }
 
 impl Config {
@@ -286,6 +317,15 @@ impl Config {
                 raw.review.timeout_secs
             );
         }
+        if !(0.0..=1.0).contains(&raw.intentions.withhold_rate) {
+            bail!(
+                "intentions.withhold_rate must be between 0 and 1, got {}",
+                raw.intentions.withhold_rate
+            );
+        }
+        if raw.intentions.max_fires == 0 || raw.intentions.max_per_session == 0 {
+            bail!("intentions.max_fires and intentions.max_per_session must be at least 1");
+        }
         Ok(Config {
             repo,
             base_branch: raw.base_branch,
@@ -298,6 +338,7 @@ impl Config {
             prediction: raw.prediction,
             memory: raw.memory,
             review: raw.review,
+            intentions: raw.intentions,
         })
     }
 
@@ -329,6 +370,33 @@ mod tests {
         assert_eq!(c.prediction, PredictionConfig::default());
         assert_eq!(c.memory, MemoryConfig::default());
         assert_eq!(c.review, ReviewConfig::default());
+        assert_eq!(c.intentions, IntentionsConfig::default());
+    }
+
+    #[test]
+    fn intention_flags_parse_and_are_checked() {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(
+            home.path().join("config.toml"),
+            "[intentions]\ncapture = false\nmax_fires = 1\n",
+        )
+        .unwrap();
+        let i = Config::load(home.path()).unwrap().intentions;
+        assert!(!i.capture && i.enabled);
+        assert_eq!(i.max_fires, 1);
+        for bad in [
+            "withhold_rate = 1.1",
+            "max_fires = 0",
+            "max_per_session = 0",
+            "fire = true",
+        ] {
+            fs::write(
+                home.path().join("config.toml"),
+                format!("[intentions]\n{bad}\n"),
+            )
+            .unwrap();
+            assert!(Config::load(home.path()).is_err(), "{bad}");
+        }
     }
 
     #[test]

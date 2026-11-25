@@ -16,6 +16,7 @@ anyhow.workspace = true
 noesis-contracts.workspace = true
 noesis-episodes.workspace = true
 noesis-memory.workspace = true
+noesis-intentions.workspace = true
 noesis-review.workspace = true
 regex.workspace = true
 rusqlite.workspace = true

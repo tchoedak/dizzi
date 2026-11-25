@@ -9,16 +9,18 @@ use std::sync::Arc;
 use anyhow::Result;
 use noesis_contracts::rpc::{self, Request, Response, RpcError};
 use noesis_contracts::{
-    CreateFeedbackResult, FeedbackAnchor, FeedbackStatus, GateReportRequest, GetFeedback,
-    HookContext, ListEpisodes, ListFeedback, ListMemories, MemoryRef, MemoryReportRequest,
-    NewFeedback, NewMemory, Pong, ReviewReportRequest, ReviewRequested, SessionStarted,
-    SleepRequest, StatusUpdate, StopRequested, ToolEnded,
+    CloseIntention, CreateFeedbackResult, FeedbackAnchor, FeedbackStatus, GateReportRequest,
+    GetFeedback, HookContext, IntentionReportRequest, ListEpisodes, ListFeedback, ListIntentions,
+    ListMemories, MemoryRef, MemoryReportRequest, NewFeedback, NewIntention, NewMemory, Pong,
+    ReviewReportRequest, ReviewRequested, SessionStarted, SleepRequest, StatusUpdate,
+    StopRequested, ToolEnded,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::episodes::EpisodeService;
 use crate::feedback::dispatch::snapshot_path;
+use crate::intentions::IntentionService;
 use crate::log;
 use crate::memory::MemoryService;
 use crate::review::ReviewService;
@@ -35,6 +37,7 @@ pub struct Ctx {
     pub memory: Arc<MemoryService>,
     pub sleep: Arc<SleepService>,
     pub review: Arc<ReviewService>,
+    pub intentions: Arc<IntentionService>,
 }
 
 pub fn handle_conn(stream: UnixStream, ctx: &Ctx) {
@@ -98,13 +101,33 @@ pub fn handle_line(line: &str, ctx: &Ctx) -> Response {
             .and_then(|u| set_status(ctx, &u).map_err(internal))
             .and_then(to_value),
         rpc::SESSION_START => params::<SessionStarted>(&req.params)
-            .map(|p| ctx.episodes.session_start(&p))
+            .map(|p| session_start(ctx, &p))
             .and_then(to_value),
         rpc::EPISODE_END => params::<ToolEnded>(&req.params)
             .and_then(|p| tool_ended(ctx, p).map_err(internal))
             .and_then(to_value),
         rpc::SESSION_STOP => params::<StopRequested>(&req.params)
-            .and_then(|p| ctx.episodes.stop(&p).map_err(internal))
+            .and_then(|p| {
+                // Intentions are read whatever the gate decides: a blocked
+                // turn repeats its message, and duplicates are skipped.
+                ctx.intentions.on_stop(&p);
+                ctx.episodes.stop(&p).map_err(internal)
+            })
+            .and_then(to_value),
+        rpc::INTENTION_ADD => params::<NewIntention>(&req.params)
+            .and_then(|p| ctx.intentions.add(&p).map_err(internal))
+            .and_then(to_value),
+        rpc::INTENTION_LIST => params::<ListIntentions>(&req.params)
+            .and_then(|p| ctx.intentions.list(&p).map_err(internal))
+            .and_then(to_value),
+        rpc::INTENTION_CLOSE => params::<CloseIntention>(&req.params).and_then(|p| {
+            match ctx.intentions.close(&p).map_err(internal)? {
+                Some(i) => to_value(i),
+                None => Err((rpc::NOT_FOUND, format!("no open intention {}", p.id))),
+            }
+        }),
+        rpc::INTENTION_REPORT => params::<IntentionReportRequest>(&req.params)
+            .and_then(|p| ctx.intentions.report(p.since).map_err(internal))
             .and_then(to_value),
         rpc::EPISODE_LIST => params::<ListEpisodes>(&req.params)
             .and_then(|p| ctx.episodes.list(&p).map_err(internal))
@@ -162,11 +185,23 @@ fn tool_ended(ctx: &Ctx, t: ToolEnded) -> Result<HookContext> {
     // memory arrived.
     let episode = ctx.episodes.tool_ended(t.clone())?;
     let memory = ctx.memory.on_tool_ended(&t);
-    let context = match (episode.context, memory) {
-        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
-        (a, b) => a.or(b),
-    };
-    Ok(HookContext { context })
+    let intentions = ctx.intentions.on_tool_ended(&t);
+    Ok(HookContext {
+        context: join([episode.context, memory, intentions]),
+    })
+}
+
+fn session_start(ctx: &Ctx, s: &SessionStarted) -> HookContext {
+    let episodes = ctx.episodes.session_start(s).context;
+    HookContext {
+        context: join([episodes, ctx.intentions.session_start(s)]),
+    }
+}
+
+/// Context blocks in order, blank-line separated.
+fn join<const N: usize>(parts: [Option<String>; N]) -> Option<String> {
+    let parts: Vec<String> = parts.into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 type RpcResult<T> = std::result::Result<T, (i64, String)>;

@@ -216,6 +216,7 @@ fn stop_requested(h: &HookInput) -> StopRequested {
         prompt_id: h.turn(),
         stop_hook_active: h.stop_hook_active,
         last_message: h.last_assistant_message.clone(),
+        cwd: h.cwd.clone(),
     }
 }
 

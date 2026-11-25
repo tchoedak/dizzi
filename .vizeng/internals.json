@@ -597,18 +597,30 @@
       "group": "state",
       "card": {
         "role": "Store",
-        "purpose": "When-then intentions, open loops and resumption cues (5.1-5.4).",
+        "purpose": "Intentions and their firings, one firing per intention per session.",
         "owns": [
           "intentions table",
-          "open_loops table",
-          "resumption_cues table"
+          "intention_firings table"
+        ],
+        "does": [
+          "insert unless an open one in the repo has the same normalized text",
+          "record a firing once per session and expire at max_fires",
+          "close open or expired ones",
+          "intentions and firings in a window"
         ],
         "effects": [
-          "SQLite"
+          "SQLite (state.db, WAL)"
+        ],
+        "never": [
+          "decide what is due"
+        ],
+        "fails": [
+          "SQLite error -> returned to IntentionOrchestrator"
         ],
         "paths": [
           "crates/noesisd/src/store/intentions.rs"
-        ]
+        ],
+        "notes": "Built (item 6 slice 1): intentions and firings. Open loops (5.3) and resumption cues (5.4) are not built; the edges from Pipeline and Premortem are the original proposal."
       },
       "w": 96,
       "h": 96,
@@ -1471,6 +1483,62 @@
           "crates/noesisd/src/store/reviews.rs"
         ]
       }
+    },
+    {
+      "id": "intention-rules",
+      "label": "IntentionRules",
+      "color": "orange",
+      "group": "intentions",
+      "shape": "box",
+      "card": {
+        "role": "Transform",
+        "purpose": "Pure intention rules (intentions.md, inspiration 5.1-5.2): the lines the agent writes, cues, which intentions are due at a session start, the block shown, the report.",
+        "in": "a final message; an intention's cue and creating session, the session and today's UTC date; intentions with first firings",
+        "out": "later / done / drop / bad lines; due or not; the context block; IntentionReport per arm (agent shown, agent withheld, human)",
+        "does": [
+          "skip lines inside code fences",
+          "next-session cues never fire in the session that wrote them",
+          "dates compare as UTC YYYY-MM-DD"
+        ],
+        "never": [
+          "read the store, git or the filesystem"
+        ],
+        "paths": [
+          "crates/noesis-intentions/src"
+        ]
+      }
+    },
+    {
+      "id": "intention-orch",
+      "label": "IntentionOrchestrator",
+      "color": "orange",
+      "group": "intentions",
+      "shape": "box",
+      "card": {
+        "role": "Orchestrator",
+        "purpose": "Capture later lines at Stop, fire due intentions at session start and place intentions on tool calls, close them on done/drop lines or from the CLI.",
+        "in": "SessionStarted, ToolEnded, StopRequested (with cwd), NewIntention, CloseIntention",
+        "out": "context blocks; Intention; IntentionReport",
+        "does": [
+          "draw an agent intention's arm once at creation (memory's hash draw); never withhold the human's",
+          "fire each at most once per session and expire after max_fires",
+          "skip a later line with a secret or outside a git repo, logged"
+        ],
+        "effects": [
+          "git (repo resolution)"
+        ],
+        "never": [
+          "fail a hook: errors are logged and the session goes on without intentions"
+        ],
+        "fails": "store error -> logged, no block; for the CLI RPCs -> returned",
+        "paths": [
+          "crates/noesisd/src/intentions.rs",
+          "crates/noesis-cli/src/later.rs"
+        ],
+        "tests": [
+          "crates/noesisd/tests/intentions_e2e.rs"
+        ]
+      }
     }
   ],
   "edges": [
@@ -2049,6 +2117,38 @@
       "to": "redaction",
       "rel": "calls",
       "label": "task, message",
+      "arrow": "end"
+    },
+    {
+      "id": "e-in1",
+      "from": "hook-entry",
+      "to": "intention-orch",
+      "rel": "calls",
+      "label": "start, tool, stop",
+      "arrow": "end"
+    },
+    {
+      "id": "e-in2",
+      "from": "intention-orch",
+      "to": "intention-rules",
+      "rel": "calls",
+      "label": "lines, cues",
+      "arrow": "end"
+    },
+    {
+      "id": "e-in3",
+      "from": "intention-orch",
+      "to": "intention-store",
+      "rel": "writes",
+      "label": "intentions, firings",
+      "arrow": "end"
+    },
+    {
+      "id": "e-in4",
+      "from": "intention-orch",
+      "to": "memory-rules",
+      "rel": "calls",
+      "label": "places, draw",
       "arrow": "end"
     }
   ]

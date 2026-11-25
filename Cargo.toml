@@ -5,6 +5,7 @@ members = [
     "crates/noesis-episodes",
     "crates/noesis-memory",
     "crates/noesis-review",
+    "crates/noesis-intentions",
     "crates/noesis-client",
     "crates/noesis-cli",
     "crates/noesisd",
@@ -33,6 +34,7 @@ noesis-client = { path = "crates/noesis-client" }
 noesis-episodes = { path = "crates/noesis-episodes" }
 noesis-memory = { path = "crates/noesis-memory" }
 noesis-review = { path = "crates/noesis-review" }
+noesis-intentions = { path = "crates/noesis-intentions" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

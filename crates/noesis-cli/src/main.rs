@@ -5,6 +5,7 @@ mod eval;
 mod eval_memory;
 mod eval_review;
 mod hook;
+mod later;
 mod review_hook;
 mod transcript;
 mod util;
@@ -17,10 +18,11 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use noesis_client::{ClientError, DaemonClient};
 use noesis_contracts::{
-    paths, rpc, CreateFeedbackResult, Episode, FeedbackAnchor, FeedbackNote, FeedbackSource,
-    FeedbackStatus, GateReport, GateReportRequest, GetFeedback, ListEpisodes, ListFeedback,
-    ListMemories, Memory, MemoryRef, MemoryReport, MemoryReportRequest, NewFeedback, NewMemory,
-    Pong, ReviewReport, ReviewReportRequest, SleepReport, SleepRequest, StatusUpdate,
+    paths, rpc, CloseIntention, CreateFeedbackResult, Episode, FeedbackAnchor, FeedbackNote,
+    FeedbackSource, FeedbackStatus, GateReport, GateReportRequest, GetFeedback, Intention,
+    IntentionReport, IntentionReportRequest, ListEpisodes, ListFeedback, ListIntentions,
+    ListMemories, Memory, MemoryRef, MemoryReport, MemoryReportRequest, NewFeedback, NewIntention,
+    NewMemory, Pong, ReviewReport, ReviewReportRequest, SleepReport, SleepRequest, StatusUpdate,
 };
 
 use crate::episode_hooks::HookKind;
@@ -50,6 +52,11 @@ enum Cmd {
         session: Option<String>,
         #[arg(long, default_value_t = 20)]
         limit: u32,
+    },
+    /// Intentions: things to do later in this repo, on a cue.
+    Later {
+        #[command(subcommand)]
+        action: LaterAction,
     },
     /// Place-indexed memories: add by hand, list, show, reject.
     Memory {
@@ -110,12 +117,52 @@ enum EvalWhat {
         #[arg(long, default_value_t = 14)]
         days: u32,
     },
+    /// Whether intentions get done: created, fired and closed, per arm.
+    /// Reads noesisd's records.
+    Intentions {
+        /// Look back this many days.
+        #[arg(long, default_value_t = 14)]
+        days: u32,
+    },
     /// Whether second-model review changes turns: the reviewed and withheld
     /// arms, findings, wakes and review time. Reads noesisd's records.
     Review {
         /// Look back this many days.
         #[arg(long, default_value_t = 14)]
         days: u32,
+    },
+}
+
+#[derive(Subcommand)]
+enum LaterAction {
+    /// Remember to do something in the current repo: at the next session
+    /// (default), on a date, or when a place is touched. Never withheld.
+    Add {
+        /// Fire at the first session on or after this date (YYYY-MM-DD, UTC).
+        #[arg(long, conflicts_with = "at")]
+        on: Option<String>,
+        /// Fire when a tool call walks into this place: `path:<glob>` or
+        /// `cmd:<command prefix>`.
+        #[arg(long)]
+        at: Option<String>,
+        /// What to do, at most 280 characters.
+        text: Vec<String>,
+    },
+    /// Open intentions of the current repo (every repo with --all-repos;
+    /// every state with --all).
+    List {
+        #[arg(long)]
+        all_repos: bool,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Mark an intention done.
+    Done { id: String },
+    /// Drop an intention that no longer applies.
+    Drop {
+        id: String,
+        #[arg(long)]
+        why: Option<String>,
     },
 }
 
@@ -225,6 +272,7 @@ fn main() -> ExitCode {
         Cmd::Status => run_status(),
         Cmd::Episodes { session, limit } => run_episodes(session, limit),
         Cmd::Memory { action } => run_memory(action),
+        Cmd::Later { action } => run_later(action),
         Cmd::Sleep { days, dry_run } => run_sleep(days, dry_run),
         Cmd::Eval {
             what:
@@ -245,6 +293,9 @@ fn main() -> ExitCode {
         Cmd::Eval {
             what: EvalWhat::Review { days },
         } => run_eval_review(days),
+        Cmd::Eval {
+            what: EvalWhat::Intentions { days },
+        } => run_eval_intentions(days),
     };
     match res {
         Ok(code) => code,
@@ -410,6 +461,73 @@ fn now_secs() -> Result<i64> {
         .duration_since(std::time::UNIX_EPOCH)
         .context("system clock before 1970")?
         .as_secs() as i64)
+}
+
+fn run_eval_intentions(days: u32) -> Result<ExitCode> {
+    let r: IntentionReport = client()?.call(
+        rpc::INTENTION_REPORT,
+        &IntentionReportRequest {
+            since: now_secs()? - i64::from(days) * 86_400,
+        },
+    )?;
+    print!("{}", later::render_report(&r, days));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_later(action: LaterAction) -> Result<ExitCode> {
+    let c = client()?;
+    let cwd = || -> Result<String> { Ok(std::env::current_dir()?.display().to_string()) };
+    match action {
+        LaterAction::Add { on, at, text } => {
+            let text = text.join(" ");
+            if text.trim().is_empty() {
+                bail!("usage: noesis later add [--on YYYY-MM-DD | --at PLACE] <what to do>");
+            }
+            let i: Intention = c.call(
+                rpc::INTENTION_ADD,
+                &NewIntention {
+                    cwd: cwd()?,
+                    on,
+                    at,
+                    text,
+                },
+            )?;
+            print!("added {}", later::render_list(&[i]));
+        }
+        LaterAction::List { all_repos, all } => {
+            let is: Vec<Intention> = c.call(
+                rpc::INTENTION_LIST,
+                &ListIntentions {
+                    cwd: if all_repos { None } else { Some(cwd()?) },
+                    all,
+                },
+            )?;
+            print!("{}", later::render_list(&is));
+        }
+        LaterAction::Done { id } => {
+            let i: Intention = c.call(
+                rpc::INTENTION_CLOSE,
+                &CloseIntention {
+                    id,
+                    state: "done".into(),
+                    reason: None,
+                },
+            )?;
+            println!("{} done", i.id);
+        }
+        LaterAction::Drop { id, why } => {
+            let i: Intention = c.call(
+                rpc::INTENTION_CLOSE,
+                &CloseIntention {
+                    id,
+                    state: "dropped".into(),
+                    reason: why,
+                },
+            )?;
+            println!("{} dropped", i.id);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn run_memory(action: MemoryAction) -> Result<ExitCode> {

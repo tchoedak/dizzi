@@ -64,6 +64,7 @@ fn stop(c: &DaemonClient, active: bool) -> Option<String> {
             prompt_id: Some("p1".into()),
             stop_hook_active: active,
             last_message: Some("Done.".into()),
+            cwd: None,
         },
     )
     .unwrap()

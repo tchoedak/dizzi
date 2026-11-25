@@ -27,6 +27,7 @@ paths: crates/noesis-cli/src/hook.rs; crates/noesis-cli/src/episode_hooks.rs
 -> calls DaemonRpcClientAdapter (HostEvent)
 -> calls ReflexThreatGate (fallback veto) [weak]
 -> calls ReviewOrchestrator (review.turn)
+-> calls IntentionOrchestrator (start, tool, stop)
 
 ## McpToolEntry [Entry]
 group: clients
@@ -222,10 +223,14 @@ notes: Built (item 2 slice 1). Retrieval is place matching in MemoryRecallRules,
 
 ## IntentionStore [Store]
 group: state
-purpose: When-then intentions, open loops and resumption cues (5.1-5.4).
-owns: intentions table; open_loops table; resumption_cues table
-effects: SQLite
+purpose: Intentions and their firings, one firing per intention per session.
+owns: intentions table; intention_firings table
+does: insert unless an open one in the repo has the same normalized text; record a firing once per session and expire at max_fires; close open or expired ones; intentions and firings in a window
+never: decide what is due
+effects: SQLite (state.db, WAL)
+fails: SQLite error -> returned to IntentionOrchestrator
 paths: crates/noesisd/src/store/intentions.rs
+notes: Built (item 6 slice 1): intentions and firings. Open loops (5.3) and resumption cues (5.4) are not built; the edges from Pipeline and Premortem are the original proposal.
 
 ## SessionLedgerStore [Store]
 group: state
@@ -548,3 +553,27 @@ never: decide eligibility or arms
 effects: SQLite (state.db, WAL)
 fails: SQLite error or unparseable stored JSON -> returned to ReviewOrchestrator
 paths: crates/noesisd/src/store/reviews.rs
+
+## IntentionRules [Transform]
+group: intentions
+purpose: Pure intention rules (intentions.md, inspiration 5.1-5.2): the lines the agent writes, cues, which intentions are due at a session start, the block shown, the report.
+does: skip lines inside code fences; next-session cues never fire in the session that wrote them; dates compare as UTC YYYY-MM-DD
+never: read the store, git or the filesystem
+in: a final message; an intention's cue and creating session, the session and today's UTC date; intentions with first firings
+out: later / done / drop / bad lines; due or not; the context block; IntentionReport per arm (agent shown, agent withheld, human)
+paths: crates/noesis-intentions/src
+
+## IntentionOrchestrator [Orchestrator]
+group: intentions
+purpose: Capture later lines at Stop, fire due intentions at session start and place intentions on tool calls, close them on done/drop lines or from the CLI.
+does: draw an agent intention's arm once at creation (memory's hash draw); never withhold the human's; fire each at most once per session and expire after max_fires; skip a later line with a secret or outside a git repo, logged
+never: fail a hook: errors are logged and the session goes on without intentions
+in: SessionStarted, ToolEnded, StopRequested (with cwd), NewIntention, CloseIntention
+out: context blocks; Intention; IntentionReport
+effects: git (repo resolution)
+fails: store error -> logged, no block; for the CLI RPCs -> returned
+paths: crates/noesisd/src/intentions.rs; crates/noesis-cli/src/later.rs
+tests: crates/noesisd/tests/intentions_e2e.rs
+-> calls IntentionRules (lines, cues)
+-> writes IntentionStore (intentions, firings)
+-> calls MemoryRecallRules (places, draw)
