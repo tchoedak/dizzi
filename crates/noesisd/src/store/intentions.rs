@@ -11,6 +11,7 @@ use noesis_contracts::Intention;
 use noesis_intentions::report::Row;
 use rusqlite::{params, Connection, OptionalExtension};
 
+use super::add_column_if_missing;
 use crate::util::now_secs;
 
 const SCHEMA: &str = "
@@ -39,10 +40,20 @@ CREATE TABLE IF NOT EXISTS intention_firings (
     at           INTEGER NOT NULL,
     UNIQUE(intention_id, session_id)
 );
+CREATE TABLE IF NOT EXISTS intention_judge_runs (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at INTEGER NOT NULL,
+    repos      INTEGER NOT NULL,
+    judged     INTEGER NOT NULL,
+    failures   INTEGER NOT NULL
+);
 ";
 
 const COLUMNS: &str = "id, repo_id, cue_kind, cue, text, source, arm, state, created_session, \
-     created_at, closed_at, reason, fires";
+     created_at, closed_at, reason, fires, judgment, judged_at";
+/// How many columns `COLUMNS` selects: queries that add columns after it
+/// read them from here on.
+const NCOL: usize = 15;
 
 fn row_to_intention(r: &rusqlite::Row) -> rusqlite::Result<Intention> {
     Ok(Intention {
@@ -59,7 +70,17 @@ fn row_to_intention(r: &rusqlite::Row) -> rusqlite::Result<Intention> {
         closed_at: r.get(10)?,
         reason: r.get(11)?,
         fires: r.get::<_, i64>(12)?.max(0) as u32,
+        judgment: r.get(13)?,
+        judged_at: r.get(14)?,
     })
+}
+
+/// A fired intention due for judging, with its repo root.
+#[derive(Debug, Clone)]
+pub struct Judgeable {
+    pub intention: Intention,
+    pub root: Option<String>,
+    pub first_fired_at: i64,
 }
 
 /// How a firing was recorded.
@@ -81,6 +102,10 @@ impl IntentionStore {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA).context("migrate intentions")?;
+        add_column_if_missing(&conn, "intentions", "root", "TEXT")?;
+        add_column_if_missing(&conn, "intentions", "judgment", "TEXT")?;
+        add_column_if_missing(&conn, "intentions", "judged_at", "INTEGER")?;
+        add_column_if_missing(&conn, "intentions", "judgment_why", "TEXT")?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -99,7 +124,7 @@ impl IntentionStore {
 
     /// Records a new intention unless an open one in the repo has the same
     /// normalized text. `created_at`, `closed_at` and `fires` are ignored.
-    pub fn insert(&self, i: &Intention, norm: &str) -> Result<bool> {
+    pub fn insert(&self, i: &Intention, norm: &str, root: &str) -> Result<bool> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         let dup: Option<String> = tx
@@ -114,7 +139,8 @@ impl IntentionStore {
         }
         tx.execute(
             "INSERT INTO intentions (id, repo_id, cue_kind, cue, text, norm, source, arm, state, \
-             created_session, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             created_session, created_at, root) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 i.id,
                 i.repo_id,
@@ -126,7 +152,8 @@ impl IntentionStore {
                 i.arm,
                 i.state,
                 i.created_session,
-                now_secs()
+                now_secs(),
+                root
             ],
         )
         .with_context(|| format!("insert intention {}", i.id))?;
@@ -179,13 +206,15 @@ impl IntentionStore {
     }
 
     /// Records a firing in a session, once; the firing that reaches
-    /// `max_fires` expires the intention.
+    /// `max_fires` expires the intention. Records `root` if the intention
+    /// has none (rows from before roots were kept), so it can be judged.
     pub fn fire(
         &self,
         id: &str,
         session_id: &str,
         withheld: bool,
         max_fires: u32,
+        root: &str,
     ) -> Result<Fired> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
@@ -198,8 +227,8 @@ impl IntentionStore {
             return Ok(Fired::Again);
         }
         tx.execute(
-            "UPDATE intentions SET fires = fires + 1 WHERE id = ?1",
-            params![id],
+            "UPDATE intentions SET fires = fires + 1, root = COALESCE(root, ?2) WHERE id = ?1",
+            params![id, root],
         )?;
         let expired = tx.execute(
             "UPDATE intentions SET state = 'expired', closed_at = ?3 \
@@ -230,6 +259,89 @@ impl IntentionStore {
         self.get(id)
     }
 
+    /// Fired intentions still to judge: first fired within the judge
+    /// window before `now`, and not yet judged `done` or `obsolete`.
+    /// Closed ones are judged too, so both arms are judged alike.
+    pub fn judgeable(&self, now: i64, window: i64) -> Result<Vec<Judgeable>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COLUMNS}, root, f.first FROM intentions \
+             JOIN (SELECT intention_id, MIN(at) AS first FROM intention_firings \
+                   GROUP BY intention_id) f ON f.intention_id = intentions.id \
+             WHERE f.first >= ?1 AND (judgment IS NULL OR judgment = 'not-done') \
+             ORDER BY f.first, id"
+        ))?;
+        let rows = stmt.query_map(params![now - window], |r| {
+            Ok(Judgeable {
+                intention: row_to_intention(r)?,
+                root: r.get(NCOL)?,
+                first_fired_at: r.get(NCOL + 1)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<_>>()
+            .context("read intentions to judge")
+    }
+
+    /// Records a judgment. `done` closes an open or expired intention as
+    /// done, `obsolete` drops it; `not-done` changes nothing else.
+    pub fn judge(&self, id: &str, judgment: &str, why: &str) -> Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let now = now_secs();
+        tx.execute(
+            "UPDATE intentions SET judgment = ?2, judged_at = ?3, judgment_why = ?4 WHERE id = ?1",
+            params![id, judgment, now, why],
+        )?;
+        let closed = match judgment {
+            "done" => Some("done"),
+            "obsolete" => Some("dropped"),
+            _ => None,
+        };
+        if let Some(state) = closed {
+            tx.execute(
+                "UPDATE intentions SET state = ?2, closed_at = ?3, reason = ?4 \
+                 WHERE id = ?1 AND state IN ('open', 'expired')",
+                params![id, state, now, format!("judged {judgment}: {why}")],
+            )?;
+        }
+        tx.commit()
+            .with_context(|| format!("judge intention {id}"))?;
+        Ok(())
+    }
+
+    pub fn record_judge_run(&self, repos: u64, judged: u64, failures: u64) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO intention_judge_runs (started_at, repos, judged, failures) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![now_secs(), repos as i64, judged as i64, failures as i64],
+        )
+        .context("record judge run")?;
+        Ok(())
+    }
+
+    pub fn last_judge_run(&self) -> Result<Option<i64>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT MAX(started_at) FROM intention_judge_runs",
+            [],
+            |r| r.get(0),
+        )
+        .context("read last judge run")
+    }
+
+    /// Judge runs since `since`, and how many had a failure.
+    pub fn judge_runs_since(&self, since: i64) -> Result<(u64, u64)> {
+        let conn = self.lock()?;
+        let (n, f): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(failures > 0), 0) FROM intention_judge_runs \
+             WHERE started_at >= ?1",
+            params![since],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((n.max(0) as u64, f.max(0) as u64))
+    }
+
     /// Intentions created since `since`, each with its first firing.
     pub fn since(&self, since: i64) -> Result<Vec<Row>> {
         let conn = self.lock()?;
@@ -241,7 +353,7 @@ impl IntentionStore {
         let rows = stmt.query_map(params![since], |r| {
             Ok(Row {
                 intention: row_to_intention(r)?,
-                first_fired_at: r.get(13)?,
+                first_fired_at: r.get(NCOL)?,
             })
         })?;
         rows.collect::<rusqlite::Result<_>>()
@@ -278,7 +390,35 @@ mod tests {
             closed_at: None,
             reason: None,
             fires: 0,
+            judgment: None,
+            judged_at: None,
         }
+    }
+
+    #[test]
+    fn a_firing_records_a_missing_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = IntentionStore::open(&dir.path().join("state.db")).unwrap();
+        s.insert(&intention("i-000001", "x"), "x", "/old").unwrap();
+        // A row from before roots were kept.
+        s.lock()
+            .unwrap()
+            .execute("UPDATE intentions SET root = NULL", [])
+            .unwrap();
+        s.fire("i-000001", "s1", false, 3, "/r").unwrap();
+        let j = s.judgeable(now_secs(), 86_400).unwrap();
+        assert_eq!(j[0].root.as_deref(), Some("/r"));
+        // A recorded root is kept.
+        s.fire("i-000001", "s2", false, 3, "/elsewhere").unwrap();
+        assert_eq!(
+            s.judgeable(now_secs(), 86_400).unwrap()[0].root.as_deref(),
+            Some("/r")
+        );
+    }
+
+    #[test]
+    fn ncol_matches_columns() {
+        assert_eq!(COLUMNS.split(',').count(), NCOL);
     }
 
     #[test]
@@ -286,18 +426,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = IntentionStore::open(&dir.path().join("state.db")).unwrap();
         assert!(s
-            .insert(&intention("i-000001", "Run it"), "run it")
+            .insert(&intention("i-000001", "Run it"), "run it", "/r")
             .unwrap());
         assert!(!s
-            .insert(&intention("i-000002", "run  it"), "run it")
+            .insert(&intention("i-000002", "run  it"), "run it", "/r")
             .unwrap());
         assert_eq!(
-            s.fire("i-000001", "s1", false, 2).unwrap(),
+            s.fire("i-000001", "s1", false, 2, "/r").unwrap(),
             Fired::New { expired: false }
         );
-        assert_eq!(s.fire("i-000001", "s1", false, 2).unwrap(), Fired::Again);
         assert_eq!(
-            s.fire("i-000001", "s2", true, 2).unwrap(),
+            s.fire("i-000001", "s1", false, 2, "/r").unwrap(),
+            Fired::Again
+        );
+        assert_eq!(
+            s.fire("i-000001", "s2", true, 2, "/r").unwrap(),
             Fired::New { expired: true }
         );
         let i = s.get("i-000001").unwrap().unwrap();
@@ -313,7 +456,7 @@ mod tests {
         assert_eq!((n, sessions.len()), (2, 2));
         // With the first closed, the same text may be added again.
         assert!(s
-            .insert(&intention("i-000003", "Run it"), "run it")
+            .insert(&intention("i-000003", "Run it"), "run it", "/r")
             .unwrap());
         assert_eq!(s.list(Some("r"), false).unwrap().len(), 1);
         assert_eq!(s.list(None, true).unwrap().len(), 2);

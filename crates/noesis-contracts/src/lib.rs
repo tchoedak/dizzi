@@ -574,6 +574,12 @@ pub struct Intention {
     pub closed_at: Option<i64>,
     pub reason: Option<String>,
     pub fires: u32,
+    /// The judge's verdict (intentions.md section 7): `done`, `not-done`
+    /// or `obsolete`.
+    #[serde(default)]
+    pub judgment: Option<String>,
+    #[serde(default)]
+    pub judged_at: Option<i64>,
 }
 
 /// `intention.add` from the human (`noesis later add`).
@@ -620,6 +626,10 @@ pub struct IntentionArm {
     pub expired: u64,
     /// Done within 7 days of first firing, out of `fired`.
     pub done_within_week: u64,
+    /// Fired at least the judge window ago, and of those, judged done
+    /// within it: the comparison (intentions.md section 7).
+    pub matured: u64,
+    pub judged_done: u64,
     pub median_days_to_done: Option<f64>,
 }
 
@@ -631,6 +641,33 @@ pub struct IntentionReport {
     pub human: IntentionArm,
     pub firings: u64,
     pub sessions_fired: u64,
+    pub judge_runs: u64,
+    pub judge_failures: u64,
+}
+
+/// `intention.judge`: run the judge now.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JudgeRequest {
+    pub dry_run: bool,
+}
+
+/// One judgment, as reported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgedIntention {
+    pub id: String,
+    pub judgment: String,
+    pub why: String,
+}
+
+/// What a judge run did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgeReport {
+    pub repos: u64,
+    pub asked: u64,
+    pub judged: Vec<JudgedIntention>,
+    /// Judgments dropped, and repos whose run failed, with why.
+    pub dropped: Vec<String>,
+    pub errors: Vec<String>,
 }
 
 /// `review.turn`: sent by the background `Stop` hook (review.md section 2).
@@ -741,6 +778,7 @@ pub mod rpc {
     pub const INTENTION_LIST: &str = "intention.list";
     pub const INTENTION_CLOSE: &str = "intention.close";
     pub const INTENTION_REPORT: &str = "intention.report";
+    pub const INTENTION_JUDGE: &str = "intention.judge";
 
     pub const PARSE_ERROR: i64 = -32700;
     pub const METHOD_NOT_FOUND: i64 = -32601;

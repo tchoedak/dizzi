@@ -1,7 +1,8 @@
 //! End-to-end: real noesisd binary over its socket. A `later:` line in a
 //! turn's final message becomes an intention that the next session in the
 //! repo is shown at start, a place intention fires on the tool call that
-//! reads its file, and `done:` closes one. It survives a restart.
+//! reads its file, and `done:` closes one. It survives a restart. The judge
+//! (a scripted command here) judges the other one done.
 
 use std::fs;
 use std::path::Path;
@@ -11,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use noesis_client::DaemonClient;
 use noesis_contracts::{
-    rpc, HookContext, Intention, IntentionReport, IntentionReportRequest, ListIntentions, Pong,
-    SessionStarted, StopDecision, StopRequested, ToolEnded,
+    rpc, HookContext, Intention, IntentionReport, IntentionReportRequest, JudgeReport,
+    JudgeRequest, ListIntentions, Pong, SessionStarted, StopDecision, StopRequested, ToolEnded,
 };
 use serde_json::json;
 
@@ -69,6 +70,12 @@ fn stop(c: &DaemonClient, repo: &Path, session: &str, msg: &str) {
         .unwrap();
 }
 
+/// Judges the intention about the flag done, found by its text in the
+/// instructions; the other one is asked about but not answered.
+const JUDGE: &str = r#"id=$(grep 'document the new flag' "$NOESIS_JUDGE_INSTRUCTIONS" | grep -o 'i-[0-9a-f]\{6\}' | head -n 1)
+[ -n "$id" ] || exit 7
+printf '{"judgments": [{"intention": "%s", "judgment": "done", "why": "the guide mentions it"}]}' "$id" > "$NOESIS_JUDGE_RESULT""#;
+
 #[test]
 fn a_later_line_reaches_the_next_session_over_the_socket() {
     let tmp = tempfile::tempdir().unwrap();
@@ -89,8 +96,9 @@ fn a_later_line_reaches_the_next_session_over_the_socket() {
     fs::write(
         home.join("config.toml"),
         format!(
-            "repo = {:?}\n[memory]\nsleep = false\n[prediction]\npredictions = false\n[intentions]\nwithhold_rate = 0.0\n",
-            repo.display().to_string()
+            "repo = {:?}\n[memory]\nsleep = false\n[prediction]\npredictions = false\n[intentions]\nwithhold_rate = 0.0\n[intentions.judge_agent]\nkind = \"command\"\nargv = [\"sh\", \"-c\", {:?}]\n",
+            repo.display().to_string(),
+            JUDGE
         ),
     )
     .unwrap();
@@ -152,4 +160,31 @@ fn a_later_line_reaches_the_next_session_over_the_socket() {
         .unwrap();
     assert_eq!((r.shown.created, r.shown.fired, r.shown.done), (2, 2, 1));
     assert_eq!((r.firings, r.sessions_fired), (2, 1));
+
+    let j: JudgeReport = c
+        .call(rpc::INTENTION_JUDGE, &JudgeRequest { dry_run: false })
+        .unwrap();
+    assert!(j.errors.is_empty(), "{j:?}");
+    assert_eq!((j.repos, j.asked, j.judged.len()), (1, 2, 1), "{j:?}");
+    let all: Vec<Intention> = c
+        .call(
+            rpc::INTENTION_LIST,
+            &ListIntentions {
+                cwd: None,
+                all: true,
+            },
+        )
+        .unwrap();
+    let flag = all.iter().find(|i| i.text.contains("flag")).unwrap();
+    let fuzz = all.iter().find(|i| i.text.contains("fuzz")).unwrap();
+    // The judge closed the flag one; the fuzz one was closed by `done:`.
+    assert_eq!(j.judged[0].id, flag.id);
+    assert_eq!(
+        (flag.judgment.as_deref(), flag.state.as_str()),
+        (Some("done"), "done")
+    );
+    assert_eq!(
+        (fuzz.judgment.as_deref(), fuzz.state.as_str()),
+        (None, "done")
+    );
 }

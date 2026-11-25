@@ -3,6 +3,7 @@
 //! lines the agent writes, cues, which intentions are due, the block shown,
 //! the report. No IO.
 
+pub mod judge;
 pub mod report;
 
 use std::fmt::Write;
@@ -366,6 +367,8 @@ mod tests {
             closed_at: None,
             reason: None,
             fires: 0,
+            judgment: None,
+            judged_at: None,
         };
         let b = render(&[i], false).unwrap();
         assert!(b.contains("- [i-0a1b2c, written 2026-11-22, on 2026-12-03, from the human] Run the gate eval."), "{b}");

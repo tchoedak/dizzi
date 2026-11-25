@@ -5,6 +5,8 @@ use std::collections::HashSet;
 
 use noesis_contracts::{Intention, IntentionArm, IntentionReport};
 
+use crate::judge::JUDGE_WINDOW_SECS;
+
 const WEEK: i64 = 7 * 86_400;
 
 /// An intention with its first firing, if it fired.
@@ -15,7 +17,10 @@ pub struct Row {
 }
 
 /// `firings` and `sessions` are counted by the store over the same window.
-pub fn report(rows: &[Row], firings: u64, sessions: &HashSet<String>) -> IntentionReport {
+/// An intention has matured once its judge window has passed since it
+/// first fired; the judge only judges within it, so a `done` judgment of a
+/// matured intention is one inside the window.
+pub fn report(rows: &[Row], firings: u64, sessions: &HashSet<String>, now: i64) -> IntentionReport {
     let mut r = IntentionReport {
         firings,
         sessions_fired: sessions.len() as u64,
@@ -47,6 +52,10 @@ pub fn report(rows: &[Row], firings: u64, sessions: &HashSet<String>) -> Intenti
             arm.fired += 1;
             if i.state == "done" && i.closed_at.is_some_and(|c| c - first <= WEEK) {
                 arm.done_within_week += 1;
+            }
+            if now - first >= JUDGE_WINDOW_SECS {
+                arm.matured += 1;
+                arm.judged_done += u64::from(i.judgment.as_deref() == Some("done"));
             }
         }
         if let (Some(c), "done") = (i.closed_at, i.state.as_str()) {
@@ -95,6 +104,8 @@ mod tests {
                 closed_at: closed,
                 reason: None,
                 fires: u32::from(fired.is_some()),
+                judgment: None,
+                judged_at: None,
             },
             first_fired_at: fired,
         }
@@ -112,7 +123,13 @@ mod tests {
             row("human", "shown", "dropped", Some(day), Some(day)),
         ];
         let sessions: HashSet<String> = ["s1".to_string(), "s2".to_string()].into();
-        let r = report(&rows, 5, &sessions);
+        let mut rows = rows;
+        rows[0].intention.judgment = Some("done".into());
+        rows[4].intention.judgment = Some("not-done".into());
+        let r = report(&rows, 5, &sessions, 20 * day);
+        assert_eq!((r.shown.matured, r.shown.judged_done), (3, 1));
+        assert_eq!((r.withheld.matured, r.withheld.judged_done), (1, 0));
+        assert_eq!(report(&rows, 5, &sessions, 2 * day).shown.matured, 0);
         assert_eq!((r.shown.created, r.shown.fired, r.shown.done), (4, 3, 2));
         assert_eq!(
             (r.shown.done_within_week, r.shown.expired, r.shown.open),

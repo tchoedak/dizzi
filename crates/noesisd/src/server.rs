@@ -10,10 +10,10 @@ use anyhow::Result;
 use noesis_contracts::rpc::{self, Request, Response, RpcError};
 use noesis_contracts::{
     CloseIntention, CreateFeedbackResult, FeedbackAnchor, FeedbackStatus, GateReportRequest,
-    GetFeedback, HookContext, IntentionReportRequest, ListEpisodes, ListFeedback, ListIntentions,
-    ListMemories, MemoryRef, MemoryReportRequest, NewFeedback, NewIntention, NewMemory, Pong,
-    ReviewReportRequest, ReviewRequested, SessionStarted, SleepRequest, StatusUpdate,
-    StopRequested, ToolEnded,
+    GetFeedback, HookContext, IntentionReportRequest, JudgeRequest, ListEpisodes, ListFeedback,
+    ListIntentions, ListMemories, MemoryRef, MemoryReportRequest, NewFeedback, NewIntention,
+    NewMemory, Pong, ReviewReportRequest, ReviewRequested, SessionStarted, SleepRequest,
+    StatusUpdate, StopRequested, ToolEnded,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -126,6 +126,9 @@ pub fn handle_line(line: &str, ctx: &Ctx) -> Response {
                 None => Err((rpc::NOT_FOUND, format!("no open intention {}", p.id))),
             }
         }),
+        rpc::INTENTION_JUDGE => params::<JudgeRequest>(&req.params)
+            .and_then(|p| ctx.intentions.judge(&p).map_err(internal))
+            .and_then(to_value),
         rpc::INTENTION_REPORT => params::<IntentionReportRequest>(&req.params)
             .and_then(|p| ctx.intentions.report(p.since).map_err(internal))
             .and_then(to_value),
