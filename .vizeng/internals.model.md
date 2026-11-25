@@ -333,14 +333,14 @@ notes: Not built: designed before the code, kept as the plan.
 -> emits SleepCycleOrchestrator (tick) [weak]
 -> emits EventPipelineOrchestrator (tick) [weak]
 
-## ModelProviderAdapter [Adapter] (proposed)
+## ModelProviderAdapter [Adapter]
 group: world
 purpose: Sole caller of LLM APIs behind one provider trait (D5).
 does: messages, tools, streaming; token and cost accounting
 effects: HTTPS to Anthropic and OpenAI
 fails: errors mapped to ModelError {rate_limit, auth, overload, invalid}; retries bounded and logged
-paths: crates/noesisd/src/model/
-notes: Checklist finding: two external systems in one Adapter. Kept as one node with one module per vendor because they share a trait; split if they diverge. Not built: designed before the code, kept as the plan.
+paths: crates/noesis-loop/src/api.rs
+notes: Built 2026-11-24: the Anthropic Messages API over raw HTTP behind the Model trait; OpenAI not yet (D5).
 
 ## HostEventContract [Contract] (proposed)
 group: contracts
@@ -369,15 +369,20 @@ group: contracts
 purpose: Memory: claim text, repo id, place, cue regex, declarative verifier, weight, state, shown/withheld counts; plus NewMemory, ListMemories, MemoryRef.
 paths: crates/noesis-contracts/src/lib.rs
 
-## AgentLoopOrchestrator [Orchestrator] (proposed)
+## AgentLoopOrchestrator [Orchestrator]
 group: phase2
 purpose: Phase 2 own agent loop: rebuild workspace each turn, run frame and fine models (1.x, 11.x).
 does: render WorkspaceHeader; gate tool output; call frame and fine models; send HostEvents to noesisd
-paths: crates/noesis-agent/src/loop.rs
+paths: crates/noesis-loop/src/agent.rs; crates/noesis-cli/src/run.rs
+notes: Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns, tool dispatch, gate continuations, the background review. Not yet: the workspace header, streaming, interrupts.
 -> calls WorkspaceHeaderTransform (WorkspaceHeader) [weak]
 -> calls ToolOutputHabituationTransform (tool output) [weak]
 -> calls ModelProviderAdapter (frame + fine) [weak]
 -> calls DaemonRpcClientAdapter (HostEvent) [weak]
+-> calls ModelProviderAdapter (Messages request)
+-> calls LoopTools (tool call)
+-> writes TranscriptSink (entries)
+-> calls DaemonRpcClientAdapter (hook RPCs)
 
 ## WorkspaceHeaderTransform [Transform] (proposed)
 group: phase2
@@ -593,3 +598,24 @@ tests: crates/noesisd/tests/intentions_e2e.rs
 -> writes IntentionStore (intentions, firings)
 -> calls MemoryRecallRules (places, draw)
 -> calls FixerAgentAdapter (read-only judge)
+
+## LoopTools [Adapter]
+group: loop
+purpose: The own loop's tools: read, write and edit files inside the workspace, and run shell commands under Seatbelt (D6).
+does: refuse paths outside the workspace, symlinks included; edit only on exactly one match; kill a command at its timeout; keep the end of long output
+never: write outside the workspace, temporary directories or tool caches when sandboxed; run bash unconfined off macOS unless --no-sandbox
+in: a tool name and its strict-schema input
+out: Outcome: result text, error flag, exit code, and the call in Claude Code's shape for episodes
+effects: filesystem inside the workspace; process spawn (sandbox-exec /bin/sh)
+fails: any failure -> an error result the model sees
+paths: crates/noesis-loop/src/tools.rs
+tests: crates/noesis-loop/src/tools.rs
+
+## TranscriptSink [Sink]
+group: loop
+purpose: The own loop's session as Claude Code-shaped JSONL, so noesisd's transcript readers work unchanged.
+owns: ~/.noesis/sessions/<session>.jsonl (0600)
+does: human prompts as string user entries; injected text as isMeta entries; RFC 3339 UTC timestamps noesisd parses
+effects: append to a file
+fails: write error -> the turn fails loudly
+paths: crates/noesis-loop/src/transcript.rs

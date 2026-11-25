@@ -1,0 +1,486 @@
+//! The agent's tools: read, write and edit files inside the workspace, and
+//! run shell commands in a sandbox that can write only to the workspace and
+//! temporary directories (D6). Each call is described the way Claude Code
+//! names it, so noesisd records it as the same kind of episode.
+
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+/// Longest tool output returned to the model, from the end.
+pub const MAX_OUTPUT_CHARS: usize = 30_000;
+/// Lines a read returns unless asked for fewer.
+pub const DEFAULT_READ_LINES: usize = 2_000;
+pub const DEFAULT_BASH_SECS: u64 = 120;
+pub const MAX_BASH_SECS: u64 = 600;
+
+/// The tool definitions sent with every request. Strict schemas: the API
+/// guarantees inputs match them.
+pub fn definitions() -> Value {
+    json!([
+        {
+            "name": "read_file",
+            "description": "Read a text file in the workspace. Returns numbered lines. Use offset and limit for long files.",
+            "strict": true,
+            "input_schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path", "offset", "limit"],
+                "properties": {
+                    "path": {"type": "string", "description": "Path relative to the workspace root, or absolute inside it."},
+                    "offset": {"type": ["integer", "null"], "description": "First line to read, 1-based; null for the start."},
+                    "limit": {"type": ["integer", "null"], "description": "Lines to read; null for up to 2000."}
+                }
+            }
+        },
+        {
+            "name": "write_file",
+            "description": "Create or overwrite a file in the workspace with the given content.",
+            "strict": true,
+            "input_schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path", "content"],
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"}
+                }
+            }
+        },
+        {
+            "name": "edit_file",
+            "description": "Replace one exact occurrence of old_string with new_string in a workspace file. old_string must occur exactly once; include enough context to make it unique.",
+            "strict": true,
+            "input_schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path", "old_string", "new_string"],
+                "properties": {
+                    "path": {"type": "string"},
+                    "old_string": {"type": "string"},
+                    "new_string": {"type": "string"}
+                }
+            }
+        },
+        {
+            "name": "bash",
+            "description": "Run a shell command in the workspace root with /bin/sh. It can read anything but write only inside the workspace and temporary directories. Returns the exit code and the end of stdout and stderr combined. Use it for builds, tests, git, grep and listing files.",
+            "strict": true,
+            "input_schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["command", "timeout_secs"],
+                "properties": {
+                    "command": {"type": "string"},
+                    "timeout_secs": {"type": ["integer", "null"], "description": "Seconds before the command is killed; null for 120, at most 600."}
+                }
+            }
+        }
+    ])
+}
+
+pub struct Workspace {
+    /// Canonical.
+    pub root: PathBuf,
+    pub sandbox: bool,
+}
+
+/// What a call did, for the model and for noesisd.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outcome {
+    pub content: String,
+    pub is_error: bool,
+    pub exit_code: Option<i32>,
+    /// Claude Code's name and input shape for the call.
+    pub host_tool: String,
+    pub host_input: Value,
+}
+
+impl Workspace {
+    pub fn new(root: &Path, sandbox: bool) -> anyhow::Result<Self> {
+        let root = fs::canonicalize(root)?;
+        if sandbox && !cfg!(target_os = "macos") {
+            anyhow::bail!(
+                "the bash sandbox needs macOS (sandbox-exec); run with --no-sandbox to run commands unconfined"
+            );
+        }
+        Ok(Self { root, sandbox })
+    }
+
+    /// Resolves a path the model gave, which must stay inside the root,
+    /// following symlinks of whatever part already exists.
+    pub fn resolve(&self, p: &str) -> Result<PathBuf, String> {
+        let raw = Path::new(p);
+        let joined = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            self.root.join(raw)
+        };
+        let mut norm = PathBuf::new();
+        for c in joined.components() {
+            match c {
+                Component::ParentDir => {
+                    norm.pop();
+                }
+                Component::CurDir => {}
+                other => norm.push(other),
+            }
+        }
+        let mut existing = norm.as_path();
+        let mut rest = Vec::new();
+        while !existing.exists() {
+            rest.push(existing.file_name().map(|n| n.to_os_string()));
+            existing = existing
+                .parent()
+                .ok_or_else(|| format!("{p}: no such path"))?;
+        }
+        let mut real = fs::canonicalize(existing).map_err(|e| format!("{p}: {e}"))?;
+        for part in rest.into_iter().rev().flatten() {
+            real.push(part);
+        }
+        if !real.starts_with(&self.root) {
+            return Err(format!(
+                "{p} is outside the workspace {}",
+                self.root.display()
+            ));
+        }
+        Ok(real)
+    }
+
+    pub fn run(&self, name: &str, input: &Value) -> Outcome {
+        let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("");
+        let n = |k: &str| input.get(k).and_then(Value::as_u64);
+        match name {
+            "read_file" => self.read(s("path"), n("offset"), n("limit")),
+            "write_file" => self.write(s("path"), s("content")),
+            "edit_file" => self.edit(s("path"), s("old_string"), s("new_string")),
+            "bash" => self.bash(s("command"), n("timeout_secs")),
+            other => Outcome {
+                content: format!("unknown tool {other}"),
+                is_error: true,
+                exit_code: None,
+                host_tool: other.to_string(),
+                host_input: input.clone(),
+            },
+        }
+    }
+
+    fn file_outcome(tool: &str, path: &Path, r: Result<String, String>) -> Outcome {
+        let (content, is_error) = match r {
+            Ok(c) => (c, false),
+            Err(e) => (e, true),
+        };
+        Outcome {
+            content,
+            is_error,
+            exit_code: None,
+            host_tool: tool.to_string(),
+            host_input: json!({"file_path": path.display().to_string()}),
+        }
+    }
+
+    fn read(&self, p: &str, offset: Option<u64>, limit: Option<u64>) -> Outcome {
+        let path = match self.resolve(p) {
+            Ok(path) => path,
+            Err(e) => return Self::file_outcome("Read", Path::new(p), Err(e)),
+        };
+        let r = fs::read_to_string(&path)
+            .map_err(|e| format!("{p}: {e}"))
+            .map(|text| {
+                let start = offset.unwrap_or(1).max(1) as usize;
+                let take = limit.map_or(DEFAULT_READ_LINES, |l| l as usize);
+                let total = text.lines().count();
+                let mut out: String = text
+                    .lines()
+                    .enumerate()
+                    .skip(start - 1)
+                    .take(take)
+                    .map(|(i, l)| format!("{:>6}\t{l}\n", i + 1))
+                    .collect();
+                if start - 1 + take < total {
+                    out.push_str(&format!("[{total} lines in all; read more with offset]\n"));
+                }
+                if out.is_empty() {
+                    out = "[empty]\n".into();
+                }
+                tail(&out)
+            });
+        Self::file_outcome("Read", &path, r)
+    }
+
+    fn write(&self, p: &str, content: &str) -> Outcome {
+        let path = match self.resolve(p) {
+            Ok(path) => path,
+            Err(e) => return Self::file_outcome("Write", Path::new(p), Err(e)),
+        };
+        let r = path
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| fs::write(&path, content))
+            .map(|()| format!("wrote {} ({} bytes)", p, content.len()))
+            .map_err(|e| format!("{p}: {e}"));
+        Self::file_outcome("Write", &path, r)
+    }
+
+    fn edit(&self, p: &str, old: &str, new: &str) -> Outcome {
+        let path = match self.resolve(p) {
+            Ok(path) => path,
+            Err(e) => return Self::file_outcome("Edit", Path::new(p), Err(e)),
+        };
+        let r = (|| {
+            if old.is_empty() {
+                return Err("old_string is empty; use write_file to create a file".to_string());
+            }
+            let text = fs::read_to_string(&path).map_err(|e| format!("{p}: {e}"))?;
+            match text.matches(old).count() {
+                0 => Err(format!("old_string does not occur in {p}")),
+                1 => {
+                    fs::write(&path, text.replacen(old, new, 1))
+                        .map_err(|e| format!("{p}: {e}"))?;
+                    Ok(format!("edited {p}"))
+                }
+                k => Err(format!(
+                    "old_string occurs {k} times in {p}; include more context to make it unique"
+                )),
+            }
+        })();
+        Self::file_outcome("Edit", &path, r)
+    }
+
+    fn bash(&self, command: &str, timeout: Option<u64>) -> Outcome {
+        let secs = timeout.unwrap_or(DEFAULT_BASH_SECS).clamp(1, MAX_BASH_SECS);
+        let host_input = json!({"command": command});
+        let fail = |e: String| Outcome {
+            content: e,
+            is_error: true,
+            exit_code: None,
+            host_tool: "Bash".into(),
+            host_input: host_input.clone(),
+        };
+        let mut cmd = if self.sandbox {
+            let mut c = Command::new("/usr/bin/sandbox-exec");
+            c.arg("-p").arg(seatbelt_profile(&self.root)).arg("/bin/sh");
+            c
+        } else {
+            Command::new("/bin/sh")
+        };
+        cmd.arg("-c")
+            .arg(format!("exec 2>&1\n{command}"))
+            .current_dir(&self.root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => return fail(format!("could not start the command: {e}")),
+        };
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let reader = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        });
+        let started = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break Some(s),
+                Ok(None) if started.elapsed() >= Duration::from_secs(secs) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(50)),
+                Err(e) => return fail(format!("waiting for the command failed: {e}")),
+            }
+        };
+        let out = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
+        match status {
+            None => Outcome {
+                content: format!("{}\n[killed after {secs}s]", tail(&out)),
+                is_error: true,
+                exit_code: None,
+                host_tool: "Bash".into(),
+                host_input,
+            },
+            Some(st) => {
+                let code = st.code();
+                Outcome {
+                    content: format!(
+                        "{}[exit {}]",
+                        tail(&out),
+                        code.map_or("signal".to_string(), |c| c.to_string())
+                    ),
+                    is_error: code != Some(0),
+                    exit_code: code,
+                    host_tool: "Bash".into(),
+                    host_input,
+                }
+            }
+        }
+    }
+}
+
+/// Seatbelt profile: everything allowed except writing files outside the
+/// workspace, temporary directories and tool caches.
+pub fn seatbelt_profile(root: &Path) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut writable = vec![
+        root.display().to_string(),
+        "/private/tmp".into(),
+        "/private/var/folders".into(),
+        "/dev".into(),
+    ];
+    if let Ok(t) = std::env::var("TMPDIR") {
+        if let Ok(t) = fs::canonicalize(t) {
+            writable.push(t.display().to_string());
+        }
+    }
+    for cache in [".cargo", ".cache", ".npm", ".rustup"] {
+        if !home.is_empty() {
+            writable.push(format!("{home}/{cache}"));
+        }
+    }
+    let paths: String = writable
+        .iter()
+        .map(|p| {
+            format!(
+                " (subpath \"{}\")",
+                p.replace('\\', "\\\\").replace('"', "\\\"")
+            )
+        })
+        .collect();
+    format!("(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*{paths})\n")
+}
+
+/// The end of `s`, at most `MAX_OUTPUT_CHARS` characters.
+fn tail(s: &str) -> String {
+    let n = s.chars().count();
+    if n <= MAX_OUTPUT_CHARS {
+        return s.to_string();
+    }
+    let kept: String = s.chars().skip(n - MAX_OUTPUT_CHARS).collect();
+    format!("[... {} characters cut]\n{kept}", n - MAX_OUTPUT_CHARS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ws(sandbox: bool) -> (tempfile::TempDir, Workspace) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("repo/src")).unwrap();
+        fs::write(dir.path().join("repo/src/a.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        let w = Workspace::new(&dir.path().join("repo"), sandbox).unwrap();
+        (dir, w)
+    }
+
+    #[test]
+    fn files_are_read_written_and_edited_inside_the_root_only() {
+        let (dir, w) = ws(false);
+        let r = w.run(
+            "read_file",
+            &json!({"path": "src/a.rs", "offset": 2, "limit": null}),
+        );
+        assert_eq!(r.content, "     2\tfn b() {}\n");
+        assert_eq!(r.host_tool, "Read");
+        assert!(r.host_input["file_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("repo/src/a.rs"));
+
+        let e = w.run(
+            "edit_file",
+            &json!({"path": "src/a.rs", "old_string": "fn b", "new_string": "fn c"}),
+        );
+        assert!(!e.is_error, "{e:?}");
+        assert_eq!(
+            fs::read_to_string(w.root.join("src/a.rs")).unwrap(),
+            "fn a() {}\nfn c() {}\n"
+        );
+        let twice = w.run(
+            "edit_file",
+            &json!({"path": "src/a.rs", "old_string": "fn ", "new_string": "x"}),
+        );
+        assert!(
+            twice.is_error && twice.content.contains("occurs 2 times"),
+            "{twice:?}"
+        );
+
+        let wr = w.run(
+            "write_file",
+            &json!({"path": "new/dir/b.txt", "content": "hi"}),
+        );
+        assert!(!wr.is_error && w.root.join("new/dir/b.txt").exists());
+
+        for escape in ["../outside.txt", "/etc/hosts", "src/../../x"] {
+            let o = w.run("write_file", &json!({"path": escape, "content": "x"}));
+            assert!(
+                o.is_error && o.content.contains("outside the workspace"),
+                "{escape}: {o:?}"
+            );
+        }
+        std::os::unix::fs::symlink(dir.path(), w.root.join("link")).unwrap();
+        let o = w.run(
+            "write_file",
+            &json!({"path": "link/evil.txt", "content": "x"}),
+        );
+        assert!(o.is_error, "a symlink out is refused: {o:?}");
+    }
+
+    #[test]
+    fn bash_reports_exit_codes_and_timeouts() {
+        let (_d, w) = ws(false);
+        let ok = w.run(
+            "bash",
+            &json!({"command": "echo hi; echo err >&2 # a comment", "timeout_secs": null}),
+        );
+        assert_eq!((ok.exit_code, ok.is_error), (Some(0), false));
+        assert!(
+            ok.content.contains("hi")
+                && ok.content.contains("err")
+                && ok.content.ends_with("[exit 0]")
+        );
+        let bad = w.run("bash", &json!({"command": "exit 3", "timeout_secs": null}));
+        assert_eq!((bad.exit_code, bad.is_error), (Some(3), true));
+        let slow = w.run("bash", &json!({"command": "sleep 5", "timeout_secs": 1}));
+        assert!(
+            slow.is_error && slow.content.contains("[killed after 1s]"),
+            "{slow:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_sandbox_lets_commands_write_only_inside_the_workspace() {
+        let (_dir, w) = ws(true);
+        let inside = w.run(
+            "bash",
+            &json!({"command": "echo x > inside.txt", "timeout_secs": null}),
+        );
+        assert_eq!(inside.exit_code, Some(0), "{inside:?}");
+        // Temporary directories are writable, so the target is in $HOME,
+        // which is not.
+        let target = PathBuf::from(std::env::var("HOME").unwrap()).join(format!(
+            ".noesis-sandbox-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let outside = w.run(
+            "bash",
+            &json!({"command": format!("echo x > {}", target.display()), "timeout_secs": null}),
+        );
+        let escaped = target.exists();
+        let _ = fs::remove_file(&target);
+        assert!(outside.is_error && !escaped, "{outside:?}");
+    }
+
+    #[test]
+    fn long_output_keeps_the_end() {
+        let t = tail(&"a".repeat(MAX_OUTPUT_CHARS + 5));
+        assert!(t.starts_with("[... 5 characters cut]"));
+    }
+}

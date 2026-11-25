@@ -1,0 +1,135 @@
+//! TranscriptSink: the session written as JSONL in Claude Code's shape, so
+//! noesisd's readers (predictions, prompts for sleep and the reports) work
+//! on noesis's own sessions unchanged. Human prompts are `user` entries
+//! with string content; everything noesis injects is marked `isMeta`, so it
+//! is never mistaken for a human prompt.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+
+pub struct Transcript {
+    path: PathBuf,
+    file: File,
+    session_id: String,
+}
+
+impl Transcript {
+    pub fn create(dir: &Path, session_id: &str) -> Result<Self> {
+        fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        let path = dir.join(format!("{session_id}.jsonl"));
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("open {}", path.display()))?;
+        Ok(Self {
+            path,
+            file,
+            session_id: session_id.to_string(),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn write(&mut self, mut entry: Value) -> Result<()> {
+        entry["sessionId"] = json!(self.session_id);
+        entry["timestamp"] = json!(rfc3339(SystemTime::now()));
+        let mut line = serde_json::to_string(&entry)?;
+        line.push('\n');
+        self.file
+            .write_all(line.as_bytes())
+            .and_then(|()| self.file.flush())
+            .with_context(|| format!("write {}", self.path.display()))
+    }
+
+    pub fn human(&mut self, prompt_id: &str, text: &str) -> Result<()> {
+        self.write(json!({"type": "user", "promptId": prompt_id,
+            "message": {"role": "user", "content": text}}))
+    }
+
+    /// A user-role message noesis wrote: tool results, gate feedback, a
+    /// review's findings.
+    pub fn meta(&mut self, prompt_id: &str, content: &Value) -> Result<()> {
+        self.write(
+            json!({"type": "user", "isMeta": true, "promptId": prompt_id,
+            "message": {"role": "user", "content": content}}),
+        )
+    }
+
+    pub fn assistant(&mut self, prompt_id: &str, content: &Value) -> Result<()> {
+        self.write(json!({"type": "assistant", "promptId": prompt_id,
+            "message": {"role": "assistant", "content": content}}))
+    }
+}
+
+/// `2026-11-24T17:59:31.155Z`.
+pub fn rfc3339(t: SystemTime) -> String {
+    let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = d.as_secs() as i64;
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Howard Hinnant's civil-from-days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60,
+        d.subsec_millis()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn timestamps_are_rfc3339_utc() {
+        let t = UNIX_EPOCH + Duration::from_millis(1_795_382_016_155);
+        assert_eq!(rfc3339(t), "2026-11-22T21:13:36.155Z");
+        // noesisd's readers parse what this writes.
+        assert_eq!(
+            noesis_episodes::prompts::parse_rfc3339(&rfc3339(t)),
+            Some(1_795_382_016)
+        );
+    }
+
+    #[test]
+    fn entries_are_claude_shaped_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = Transcript::create(dir.path(), "s1").unwrap();
+        t.human("p1", "fix the bug").unwrap();
+        t.assistant("p1", &json!([{"type": "text", "text": "ok"}]))
+            .unwrap();
+        t.meta("p1", &json!([{"type": "text", "text": "noesis gate: ..."}]))
+            .unwrap();
+        let text = fs::read_to_string(t.path()).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[0]["message"]["content"], "fix the bug");
+        assert_eq!(lines[1]["type"], "assistant");
+        assert_eq!(lines[2]["isMeta"], true);
+        let mode = fs::metadata(t.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}

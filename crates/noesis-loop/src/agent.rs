@@ -1,0 +1,544 @@
+//! AgentLoop (Phase 2 tracer bullet, D3): one session with the model. Each
+//! human prompt runs a turn: request, run the tools the model asks for,
+//! answer with their results, until it ends its turn and noesisd's gate
+//! lets it stop. History is append-only.
+
+use std::io::Write;
+use std::sync::Arc;
+
+use anyhow::Result;
+use noesis_contracts::{ReviewRequested, SessionStarted, StopRequested, ToolEnded};
+use serde_json::{json, Value};
+
+use crate::api::{request, Model, Settings, Usage};
+use crate::harness::Harness;
+use crate::tools::{definitions, Workspace};
+use crate::transcript::Transcript;
+
+/// Model requests in one turn before the loop stops it.
+pub const MAX_STEPS: usize = 200;
+/// Characters of a tool's result echoed to the terminal.
+const ECHO_CHARS: usize = 200;
+
+pub const BASE_SYSTEM: &str = "You are noesis, a coding agent working in a repository on the user's machine. You act through four tools: read_file, write_file, edit_file and bash (sandboxed: it can write only inside the workspace and temporary directories).
+
+Work like a careful senior engineer:
+- Read the relevant code before changing it, and keep changes to what the task needs.
+- After changing code, run the checks that prove the change (tests, build, type check) and report what they showed.
+- If you could not verify something, say so plainly; never claim success you did not observe.
+- If the request is ambiguous in a way that changes the work, ask before starting.
+- End your turn with a short report: what you changed, what you ran and its result, and anything left open.";
+
+/// Where a turn's input came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    Human,
+    /// A review's findings: a continuation, as Claude Code's wake is.
+    Review,
+}
+
+/// How a turn ended.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnEnd {
+    pub text: String,
+    pub prompt_id: String,
+    pub stop_reason: String,
+    pub usage: Usage,
+    pub gate_blocks: u32,
+}
+
+pub struct Agent {
+    model: Arc<dyn Model>,
+    harness: Arc<dyn Harness>,
+    pub workspace: Workspace,
+    pub settings: Settings,
+    pub session_id: String,
+    transcript: Transcript,
+    system: String,
+    messages: Vec<Value>,
+    /// tool_use ids of the last assistant message that got no result,
+    /// answered first in the next user message.
+    unanswered: Vec<String>,
+    pub total: Usage,
+    out: Box<dyn Write + Send>,
+}
+
+impl Agent {
+    pub fn new(
+        model: Arc<dyn Model>,
+        harness: Arc<dyn Harness>,
+        workspace: Workspace,
+        settings: Settings,
+        transcript_dir: &std::path::Path,
+        out: Box<dyn Write + Send>,
+    ) -> Result<Self> {
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let transcript = Transcript::create(transcript_dir, &session_id)?;
+        let context = harness.session_start(&SessionStarted {
+            session_id: session_id.clone(),
+            cwd: Some(workspace.root.display().to_string()),
+        });
+        let mut system = format!(
+            "{BASE_SYSTEM}\n\nThe workspace root is {}.",
+            workspace.root.display()
+        );
+        if let Some(c) = context {
+            system.push_str("\n\n");
+            system.push_str(&c);
+        }
+        Ok(Self {
+            model,
+            harness,
+            workspace,
+            settings,
+            session_id,
+            transcript,
+            system,
+            messages: Vec::new(),
+            unanswered: Vec::new(),
+            total: Usage::default(),
+            out,
+        })
+    }
+
+    pub fn transcript_path(&self) -> std::path::PathBuf {
+        self.transcript.path().to_path_buf()
+    }
+
+    fn say(&mut self, s: &str) {
+        let _ = writeln!(self.out, "{s}");
+        let _ = self.out.flush();
+    }
+
+    /// Results for tool calls the model made but that never ran.
+    fn take_unanswered(&mut self, why: &str) -> Vec<Value> {
+        self.unanswered
+            .drain(..)
+            .map(|id| json!({"type": "tool_result", "tool_use_id": id, "content": why, "is_error": true}))
+            .collect()
+    }
+
+    fn push_user(
+        &mut self,
+        prompt_id: &str,
+        mut content: Vec<Value>,
+        human: Option<&str>,
+    ) -> Result<()> {
+        let mut blocks = self.take_unanswered("not run: the turn ended before this call ran");
+        blocks.append(&mut content);
+        match human {
+            Some(text) if blocks.is_empty() => {
+                self.transcript.human(prompt_id, text)?;
+                self.messages.push(json!({"role": "user", "content": text}));
+            }
+            Some(text) => {
+                // Unanswered calls first, then the prompt.
+                self.transcript.human(prompt_id, text)?;
+                blocks.push(json!({"type": "text", "text": text}));
+                self.messages
+                    .push(json!({"role": "user", "content": blocks}));
+            }
+            None => {
+                let c = Value::Array(blocks);
+                self.transcript.meta(prompt_id, &c)?;
+                self.messages.push(json!({"role": "user", "content": c}));
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs one turn to its end.
+    pub fn turn(&mut self, input: &str, origin: Origin) -> Result<TurnEnd> {
+        let prompt_id = uuid::Uuid::new_v4().to_string();
+        // A review's wake continues the session, as Claude Code's does.
+        let mut stop_hook_active = origin == Origin::Review;
+        match origin {
+            Origin::Human => self.push_user(&prompt_id, vec![], Some(input))?,
+            Origin::Review => self.push_user(
+                &prompt_id,
+                vec![json!({"type": "text", "text": input})],
+                None,
+            )?,
+        }
+        let mut usage = Usage::default();
+        let mut gate_blocks = 0;
+        let tools = definitions();
+        for _ in 0..MAX_STEPS {
+            let body = request(&self.settings, &self.system, &tools, &self.messages);
+            let resp = self.model.send(&body)?;
+            let u = Usage::of(&resp);
+            usage.add(u);
+            self.total.add(u);
+            let content = resp["content"].clone();
+            let blocks = content.as_array().cloned().unwrap_or_default();
+            self.transcript.assistant(&prompt_id, &content)?;
+            self.messages
+                .push(json!({"role": "assistant", "content": content}));
+            for b in &blocks {
+                if b["type"] == "text" {
+                    if let Some(t) = b["text"].as_str() {
+                        self.say(t);
+                    }
+                }
+            }
+            let calls: Vec<&Value> = blocks.iter().filter(|b| b["type"] == "tool_use").collect();
+            self.unanswered = calls
+                .iter()
+                .filter_map(|b| b["id"].as_str().map(str::to_string))
+                .collect();
+            let stop = resp["stop_reason"].as_str().unwrap_or("").to_string();
+            let text: String = blocks
+                .iter()
+                .filter(|b| b["type"] == "text")
+                .filter_map(|b| b["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            match stop.as_str() {
+                "tool_use" => {
+                    let mut results = Vec::new();
+                    let mut notes = Vec::new();
+                    for call in calls {
+                        let (r, note) = self.run_tool(&prompt_id, call);
+                        results.push(r);
+                        notes.extend(note);
+                    }
+                    self.unanswered.clear();
+                    for n in notes {
+                        results.push(json!({"type": "text", "text": n}));
+                    }
+                    self.push_user(&prompt_id, results, None)?;
+                }
+                "max_tokens" if !calls.is_empty() => {
+                    // A call cut off mid-input is never run.
+                    let results = self.take_unanswered(
+                        "not run: your output hit max_tokens before this call was complete; make the call again in smaller steps",
+                    );
+                    self.push_user(&prompt_id, results, None)?;
+                }
+                "refusal" => {
+                    self.say("noesis: the model declined this request (refusal); its tool calls were not run.");
+                    return Ok(TurnEnd {
+                        text,
+                        prompt_id,
+                        stop_reason: stop,
+                        usage,
+                        gate_blocks,
+                    });
+                }
+                _ => {
+                    let reason = self.harness.stop(&StopRequested {
+                        session_id: self.session_id.clone(),
+                        prompt_id: Some(prompt_id.clone()),
+                        stop_hook_active,
+                        last_message: Some(text.clone()),
+                        cwd: Some(self.workspace.root.display().to_string()),
+                    });
+                    match reason {
+                        Some(r) if !stop_hook_active => {
+                            gate_blocks += 1;
+                            self.say(&format!("noesis gate: {r}"));
+                            stop_hook_active = true;
+                            self.push_user(
+                                &prompt_id,
+                                vec![json!({"type": "text", "text": format!("Stop hook feedback (noesis evidence gate): {r}")})],
+                                None,
+                            )?;
+                        }
+                        _ => {
+                            return Ok(TurnEnd {
+                                text,
+                                prompt_id,
+                                stop_reason: stop,
+                                usage,
+                                gate_blocks,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        self.say(&format!(
+            "noesis: stopped the turn after {MAX_STEPS} model requests"
+        ));
+        Ok(TurnEnd {
+            text: String::new(),
+            prompt_id,
+            stop_reason: "max_steps".into(),
+            usage,
+            gate_blocks,
+        })
+    }
+
+    /// Runs one call; returns its result block and any context noesisd adds.
+    fn run_tool(&mut self, prompt_id: &str, call: &Value) -> (Value, Option<String>) {
+        let id = call["id"].as_str().unwrap_or_default().to_string();
+        let name = call["name"].as_str().unwrap_or_default();
+        let input = &call["input"];
+        let label = match name {
+            "bash" => input["command"].as_str().unwrap_or_default().to_string(),
+            _ => input["path"].as_str().unwrap_or_default().to_string(),
+        };
+        let started = std::time::Instant::now();
+        let o = self.workspace.run(name, input);
+        let first: String = o
+            .content
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(ECHO_CHARS)
+            .collect();
+        self.say(&format!(
+            "  · {name} {label}{}",
+            if o.is_error {
+                format!("  [error] {first}")
+            } else {
+                String::new()
+            }
+        ));
+        let note = self.harness.tool_ended(&ToolEnded {
+            session_id: self.session_id.clone(),
+            prompt_id: Some(prompt_id.to_string()),
+            tool_use_id: id.clone(),
+            tool_name: o.host_tool.clone(),
+            tool_input: o.host_input.clone(),
+            outcome: if o.is_error {
+                "fail".into()
+            } else {
+                "ok".into()
+            },
+            exit_code: o.exit_code,
+            output_tail: o
+                .content
+                .chars()
+                .rev()
+                .take(4000)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect(),
+            duration_ms: Some(started.elapsed().as_millis() as u64),
+            cwd: Some(self.workspace.root.display().to_string()),
+            transcript_path: Some(self.transcript.path().display().to_string()),
+            host: Some("noesis".into()),
+        });
+        (
+            json!({"type": "tool_result", "tool_use_id": id, "content": o.content, "is_error": o.is_error}),
+            note,
+        )
+    }
+
+    /// The review request for a finished turn. Its last stop's
+    /// `stop_hook_active`, as Claude Code sends it: set for a woken turn or
+    /// one the gate blocked, so noesisd can link a woken turn as a fix.
+    pub fn review_request(&self, end: &TurnEnd, origin: &Origin) -> ReviewRequested {
+        ReviewRequested {
+            session_id: self.session_id.clone(),
+            prompt_id: Some(end.prompt_id.clone()),
+            stop_hook_active: *origin == Origin::Review || end.gate_blocks > 0,
+            last_message: Some(end.text.clone()),
+            cwd: Some(self.workspace.root.display().to_string()),
+            transcript_path: Some(self.transcript.path().display().to_string()),
+        }
+    }
+
+    pub fn harness(&self) -> Arc<dyn Harness> {
+        self.harness.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use noesis_contracts::SessionStarted;
+
+    /// Answers requests from a script and keeps every request body.
+    struct Scripted {
+        replies: Mutex<Vec<Value>>,
+        seen: Mutex<Vec<Value>>,
+    }
+
+    impl Scripted {
+        fn new(replies: Vec<Value>) -> Arc<Self> {
+            Arc::new(Self {
+                replies: Mutex::new(replies.into_iter().rev().collect()),
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl Model for Scripted {
+        fn send(&self, body: &Value) -> Result<Value> {
+            self.seen.lock().unwrap().push(body.clone());
+            self.replies
+                .lock()
+                .unwrap()
+                .pop()
+                .ok_or_else(|| anyhow::anyhow!("script ran out"))
+        }
+    }
+
+    #[derive(Default)]
+    struct Recorder {
+        tools: Mutex<Vec<ToolEnded>>,
+        stops: Mutex<Vec<StopRequested>>,
+        block_first: bool,
+    }
+
+    impl Harness for Recorder {
+        fn session_start(&self, _: &SessionStarted) -> Option<String> {
+            Some("noesis: write predict: lines".into())
+        }
+        fn tool_ended(&self, t: &ToolEnded) -> Option<String> {
+            self.tools.lock().unwrap().push(t.clone());
+            Some("noesis memory: a note".into())
+        }
+        fn stop(&self, s: &StopRequested) -> Option<String> {
+            let mut stops = self.stops.lock().unwrap();
+            stops.push(s.clone());
+            (self.block_first && stops.len() == 1).then(|| "run the tests".to_string())
+        }
+        fn review(&self, _: &ReviewRequested) -> Option<String> {
+            None
+        }
+    }
+
+    fn reply(stop: &str, content: Value) -> Value {
+        json!({"stop_reason": stop, "content": content,
+            "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}})
+    }
+
+    fn agent(model: Arc<Scripted>, harness: Arc<Recorder>) -> (tempfile::TempDir, Agent) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("repo")).unwrap();
+        let ws = Workspace::new(&dir.path().join("repo"), false).unwrap();
+        let a = Agent::new(
+            model,
+            harness,
+            ws,
+            Settings::default(),
+            &dir.path().join("t"),
+            Box::new(std::io::sink()),
+        )
+        .unwrap();
+        (dir, a)
+    }
+
+    #[test]
+    fn a_turn_runs_tools_returns_results_and_keeps_history_append_only() {
+        let thinking = json!({"type": "thinking", "thinking": "", "signature": "sig-1"});
+        let model = Scripted::new(vec![
+            reply(
+                "tool_use",
+                json!([thinking, {"type": "tool_use", "id": "t1", "name": "bash",
+                "input": {"command": "echo hi > out.txt", "timeout_secs": null}}]),
+            ),
+            reply(
+                "end_turn",
+                json!([{"type": "text", "text": "Wrote out.txt."}]),
+            ),
+        ]);
+        let harness = Arc::new(Recorder::default());
+        let (_d, mut a) = agent(model.clone(), harness.clone());
+        let end = a.turn("make out.txt", Origin::Human).unwrap();
+        assert_eq!(
+            (end.text.as_str(), end.stop_reason.as_str()),
+            ("Wrote out.txt.", "end_turn")
+        );
+        assert_eq!(
+            std::fs::read_to_string(a.workspace.root.join("out.txt")).unwrap(),
+            "hi\n"
+        );
+        assert_eq!(end.usage.input, 20);
+
+        let seen = model.seen.lock().unwrap();
+        assert!(seen[0]["system"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("predict: lines"));
+        let second = seen[1]["messages"].as_array().unwrap();
+        assert_eq!(second.len(), 3);
+        // The thinking block goes back exactly as it came.
+        assert_eq!(second[1]["content"][0], thinking);
+        let results = second[2]["content"].as_array().unwrap();
+        assert_eq!(results[0]["tool_use_id"], "t1");
+        assert_eq!(results[0]["is_error"], false);
+        assert_eq!(results[1]["text"], "noesis memory: a note");
+
+        let tools = harness.tools.lock().unwrap();
+        assert_eq!(
+            (
+                tools[0].tool_name.as_str(),
+                tools[0].tool_input["command"].as_str()
+            ),
+            ("Bash", Some("echo hi > out.txt"))
+        );
+        assert_eq!(tools[0].host.as_deref(), Some("noesis"));
+        let stops = harness.stops.lock().unwrap();
+        assert_eq!(stops[0].last_message.as_deref(), Some("Wrote out.txt."));
+        assert!(!stops[0].stop_hook_active);
+    }
+
+    #[test]
+    fn a_gate_block_continues_the_turn_once() {
+        let model = Scripted::new(vec![
+            reply("end_turn", json!([{"type": "text", "text": "Done."}])),
+            reply("end_turn", json!([{"type": "text", "text": "Tests pass."}])),
+        ]);
+        let harness = Arc::new(Recorder {
+            block_first: true,
+            ..Recorder::default()
+        });
+        let (_d, mut a) = agent(model.clone(), harness.clone());
+        let end = a.turn("fix it", Origin::Human).unwrap();
+        assert_eq!((end.text.as_str(), end.gate_blocks), ("Tests pass.", 1));
+        let stops = harness.stops.lock().unwrap();
+        assert_eq!(stops.len(), 2);
+        assert!(stops[1].stop_hook_active && stops[0].prompt_id == stops[1].prompt_id);
+        let seen = model.seen.lock().unwrap();
+        let feedback = &seen[1]["messages"][2]["content"][0]["text"];
+        assert!(
+            feedback.as_str().unwrap().contains("run the tests"),
+            "{feedback}"
+        );
+    }
+
+    #[test]
+    fn cut_off_and_refused_calls_never_run_and_are_answered() {
+        let model = Scripted::new(vec![
+            reply(
+                "max_tokens",
+                json!([{"type": "tool_use", "id": "t1", "name": "bash",
+                "input": {"command": "touch cut.txt", "timeout_secs": null}}]),
+            ),
+            reply(
+                "refusal",
+                json!([{"type": "tool_use", "id": "t2", "name": "bash",
+                "input": {"command": "touch refused.txt", "timeout_secs": null}}]),
+            ),
+            reply("end_turn", json!([{"type": "text", "text": "ok"}])),
+        ]);
+        let harness = Arc::new(Recorder::default());
+        let (_d, mut a) = agent(model.clone(), harness.clone());
+        let end = a.turn("go", Origin::Human).unwrap();
+        assert_eq!(end.stop_reason, "refusal");
+        assert!(
+            !a.workspace.root.join("cut.txt").exists()
+                && !a.workspace.root.join("refused.txt").exists()
+        );
+        a.turn("next", Origin::Human).unwrap();
+        let seen = model.seen.lock().unwrap();
+        let cut = &seen[1]["messages"][2]["content"][0];
+        assert_eq!(
+            (cut["tool_use_id"].as_str(), cut["is_error"].as_bool()),
+            (Some("t1"), Some(true))
+        );
+        // The refused turn's call is answered before the next prompt.
+        let next = seen[2]["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(next["content"][0]["tool_use_id"], "t2");
+        assert_eq!(next["content"][1]["text"], "next");
+        assert!(harness.tools.lock().unwrap().is_empty());
+    }
+}

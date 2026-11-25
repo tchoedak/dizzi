@@ -1,0 +1,334 @@
+//! End-to-end: the real `noesis run -p` binary against a stub Messages API
+//! and a real noesisd. The turn writes code, the evidence gate blocks the
+//! stop until `make test` passes, the review (a scripted reviewer) wakes the
+//! session, and the woken turn is linked as the review's fix turn.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use noesis_client::DaemonClient;
+use noesis_contracts::{
+    rpc, GateReport, GateReportRequest, Pong, ReviewReport, ReviewReportRequest,
+};
+use serde_json::{json, Value};
+
+struct Daemon(Child);
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
+fn start(home: &Path) -> (Daemon, DaemonClient) {
+    let child = Command::new(env!("CARGO_BIN_EXE_noesisd"))
+        .env("NOESIS_HOME", home)
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let daemon = Daemon(child);
+    let client = DaemonClient::new(home.join("noesisd.sock"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while client.call::<_, Pong>(rpc::PING, &json!({})).is_err() {
+        assert!(Instant::now() < deadline, "noesisd did not start");
+        thread::sleep(Duration::from_millis(50));
+    }
+    (daemon, client)
+}
+
+/// The `noesis` binary, built next to noesisd by `cargo test --workspace`.
+fn noesis_bin() -> PathBuf {
+    let p = Path::new(env!("CARGO_BIN_EXE_noesisd")).with_file_name("noesis");
+    assert!(
+        p.exists(),
+        "{} missing: run cargo test --workspace",
+        p.display()
+    );
+    p
+}
+
+type Seen = Arc<Mutex<Vec<(HashMap<String, String>, Value)>>>;
+
+/// A Messages API that answers each request with the next scripted reply.
+fn stub(replies: Vec<Value>) -> (String, Seen) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let replies = Arc::new(Mutex::new(replies.into_iter().rev().collect::<Vec<_>>()));
+    let s = seen.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let (seen, replies) = (s.clone(), replies.clone());
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut headers = HashMap::new();
+                    loop {
+                        let mut h = String::new();
+                        reader.read_line(&mut h).unwrap();
+                        let h = h.trim_end();
+                        if h.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = h.split_once(':') {
+                            headers.insert(k.trim().to_lowercase(), v.trim().to_string());
+                        }
+                    }
+                    let len: usize = headers
+                        .get("content-length")
+                        .and_then(|l| l.parse().ok())
+                        .unwrap_or(0);
+                    let mut body = vec![0; len];
+                    reader.read_exact(&mut body).unwrap();
+                    let body: Value = serde_json::from_slice(&body).unwrap();
+                    seen.lock().unwrap().push((headers, body));
+                    let reply = replies.lock().unwrap().pop();
+                    let (status, text) = match reply {
+                        Some(r) => ("200 OK", r.to_string()),
+                        None => (
+                            "400 Bad Request",
+                            json!({"error": {"message": "script ran out"}}).to_string(),
+                        ),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{text}",
+                        text.len()
+                    );
+                    if stream.write_all(resp.as_bytes()).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (url, seen)
+}
+
+fn reply(stop: &str, content: Value) -> Value {
+    json!({"id": "msg", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+        "stop_reason": stop, "content": content,
+        "usage": {"input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}})
+}
+
+fn git(repo: &Path, args: &[&str]) {
+    let ok = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+#[test]
+fn noesis_run_works_a_turn_through_the_gate_and_the_review() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Makefile"),
+        "test:\n\t@test -f src/lib.rs && echo ok\n",
+    )
+    .unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", "."]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-qm",
+            "init",
+        ],
+    );
+    let repo = fs::canonicalize(&repo).unwrap();
+    let home = tmp.path().join("h");
+    fs::create_dir_all(&home).unwrap();
+    let reviewer = r#"cat > "$NOESIS_REVIEW_RESULT" <<'EOF'
+{"findings": [{"severity": "P1", "file": "src/lib.rs", "line": 1, "summary": "f is never called.", "failure_scenario": "Nothing uses it."}]}
+EOF"#;
+    fs::write(
+        home.join("config.toml"),
+        format!(
+            "repo = {:?}\n[memory]\nsleep = false\n[review]\nwithhold_rate = 0.0\n[review.reviewer]\nkind = \"command\"\nargv = [\"sh\", \"-c\", {:?}]\n",
+            repo.display().to_string(),
+            reviewer
+        ),
+    )
+    .unwrap();
+    let (_d, c) = start(&home);
+
+    let (url, seen) = stub(vec![
+        reply(
+            "tool_use",
+            json!([
+                {"type": "thinking", "thinking": "", "signature": "sig"},
+                {"type": "tool_use", "id": "toolu_1", "name": "write_file",
+                 "input": {"path": "src/lib.rs", "content": "pub fn f() {}\n"}}
+            ]),
+        ),
+        reply(
+            "end_turn",
+            json!([{"type": "text", "text": "Wrote src/lib.rs."}]),
+        ),
+        reply(
+            "tool_use",
+            json!([
+                {"type": "tool_use", "id": "toolu_2", "name": "bash",
+                 "input": {"command": "make test", "timeout_secs": null}}
+            ]),
+        ),
+        reply(
+            "end_turn",
+            json!([{"type": "text", "text": "Done; make test passes."}]),
+        ),
+        reply(
+            "end_turn",
+            json!([{"type": "text", "text": "Checked the finding: f is the public API, so it stays."}]),
+        ),
+    ]);
+    let out = Command::new(noesis_bin())
+        .args(["run", "-p", "add a library with f", "--no-sandbox"])
+        .current_dir(&repo)
+        .env("NOESIS_HOME", &home)
+        .env("ANTHROPIC_BASE_URL", &url)
+        .env("ANTHROPIC_API_KEY", format!("test-{}", "key"))
+        .env_remove("NOESIS_HOOKS")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stdout.contains("noesis gate:"), "{stdout}");
+    assert!(
+        stdout.contains("Done; make test passes.") && stdout.contains("Checked the finding"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains("noesis review: a second model found something"),
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("src/lib.rs")).unwrap(),
+        "pub fn f() {}\n"
+    );
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 5, "requests: {}", seen.len());
+    let (headers, first) = &seen[0];
+    assert_eq!(headers["anthropic-version"], "2026-10-21");
+    assert_eq!(headers["x-api-key"], "test-key");
+    assert!(headers["anthropic-beta"].contains("server-side-fallback"));
+    let system = first["system"][0]["text"].as_str().unwrap();
+    assert!(
+        system.contains("predict:") && system.contains("later:"),
+        "{system}"
+    );
+    // The gate's feedback reached the model, and the thinking block went
+    // back unchanged.
+    let third = seen[2].1["messages"].as_array().unwrap();
+    assert_eq!(third[1]["content"][0]["signature"], "sig");
+    assert!(third.last().unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Stop hook feedback (noesis evidence gate)"));
+    // The review's findings started the last turn.
+    let last = seen[4].1["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert!(
+        last["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("f is never called."),
+        "{last}"
+    );
+
+    let g: GateReport = c
+        .call(rpc::GATE_REPORT, &GateReportRequest { since: 0 })
+        .unwrap();
+    assert_eq!(g.blocked, 1, "{g:?}");
+    let r: ReviewReport = c
+        .call(rpc::REVIEW_REPORT, &ReviewReportRequest { since: 0 })
+        .unwrap();
+    assert_eq!((r.reviewed.turns, r.woke, r.fix_linked), (1, 1, 1), "{r:?}");
+    // The reviewer's brief carried the human's prompt, read from the
+    // transcript noesis run wrote.
+    let briefs: Vec<PathBuf> = fs::read_dir(home.join("review"))
+        .unwrap()
+        .map(|e| e.unwrap().path().join("instructions.md"))
+        .collect();
+    let brief = fs::read_to_string(&briefs[0]).unwrap();
+    assert!(brief.contains("add a library with f"), "{brief}");
+}
+
+#[test]
+fn the_repl_reads_prompts_until_exit_and_runs_without_a_daemon() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("h");
+    fs::create_dir_all(&home).unwrap();
+    let (url, seen) = stub(vec![
+        reply(
+            "end_turn",
+            json!([{"type": "text", "text": "Hello from the stub."}]),
+        ),
+        reply(
+            "end_turn",
+            json!([{"type": "text", "text": "Second answer."}]),
+        ),
+    ]);
+    let mut child = Command::new(noesis_bin())
+        .args(["run", "--no-sandbox"])
+        .current_dir(tmp.path())
+        .env("NOESIS_HOME", &home)
+        .env("ANTHROPIC_BASE_URL", &url)
+        .env("ANTHROPIC_API_KEY", format!("test-{}", "key"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"hi\n\nsecond\n/exit\nnever sent\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stdout.contains("Hello from the stub.") && stdout.contains("Second answer."),
+        "{stdout}"
+    );
+    assert!(stderr.contains("noesisd is not running"), "{stderr}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.len(),
+        2,
+        "the blank line is skipped and nothing after /exit is sent"
+    );
+    // The second request carries the whole conversation.
+    assert_eq!(seen[1].1["messages"].as_array().unwrap().len(), 3);
+}

@@ -70,6 +70,10 @@ Work left for later is not left to chance. The agent is asked to write `later: <
 
 Memories attach to places in a repo, not to the session start: `noesis memory add --place 'path:src/db/*.rs' "..."` surfaces the note when an agent reads, edits or runs something there, once per session, re-checked first if it has a verifier. A random 30% is withheld so the effect can be measured. When the machine has been idle for 30 minutes, at most once a day, noesisd "sleeps": it digests recent sessions (your corrections, wrong predictions, fail-then-fix loops, gate blocks, `fb:` notes), asks a read-only Codex run for memories, keeps only those that pass its checks, and sends the diff to agent-inbox. `noesis sleep --dry-run` shows what it would do. Design: [memory.md](docs/memory.md).
 
+## Noesis's own loop (Phase 2 tracer bullet)
+
+`noesis run` in a repo starts noesis's own agent: a plain REPL (`noesis run -p "..."` for one prompt). It's Claude Opus 5.5 over the Messages API, with read, write, edit and a sandboxed `bash`, and every mechanism above works the same way through noesisd. It is billed per token through `ANTHROPIC_API_KEY`, not a subscription, and prints the cost of each turn. Design and limits: [agent-loop.md](docs/agent-loop.md).
+
 ## Docs
 
 - [Inspiration](docs/inspiration.md) - the ideas, numbered, with the science behind each and the metric that decides it.
