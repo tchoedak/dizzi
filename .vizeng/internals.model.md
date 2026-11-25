@@ -29,13 +29,14 @@ paths: crates/noesis-cli/src/hook.rs; crates/noesis-cli/src/episode_hooks.rs
 -> calls ReviewOrchestrator (review.turn)
 -> calls IntentionOrchestrator (start, tool, stop)
 
-## McpToolEntry [Entry]
+## McpToolEntry [Entry] (proposed)
 group: clients
 purpose: `noesis mcp`: stdio MCP server exposing predict, recall, intend, premortem, done-check tools to the host model.
 does: validate tool args; forward as RPC requests
 never: implement tool logic locally
 fails: daemon unreachable -> MCP tool error with reason
 paths: crates/noesis-cli/src/mcp.rs
+notes: Not built: designed before the code, kept as the plan.
 -> calls DaemonRpcClientAdapter (tool request)
 
 ## CliEntry [Entry]
@@ -54,7 +55,7 @@ purpose: Sole client of the noesisd Unix socket.
 does: JSON-RPC 2.0 request/response; subscribe to NDJSON event stream
 effects: Unix socket ~/.noesis/noesisd.sock
 fails: connect/timeout -> DaemonUnreachable error, never a default response
-paths: crates/noesis-client/src/rpc.rs
+paths: crates/noesis-client/src/lib.rs
 -> calls NoesisdEntry (JSON-RPC)
 
 ## ClaudeCodeHookCodecTransform [Transform]
@@ -102,13 +103,13 @@ notes: Item 1 slice built as EpisodeService (episodes.rs): records episodes, sco
 -> reads WorkingTreeSource (tree fingerprint)
 -> calls GateReportTransform (turns + stops)
 
-## EventSalienceRouter [Router]
+## EventSalienceRouter [Router] (proposed)
 group: runtime
 purpose: Classify an event as continue, interrupt, escalate effort or ping human (8.1).
 in: HostEventContract + session stats
 out: SalienceRoute + reason
 paths: crates/noesisd/src/salience.rs
-notes: Phase 1 is rules only; a small-model second stage would move into an Orchestrator.
+notes: Phase 1 is rules only; a small-model second stage would move into an Orchestrator. Not built: designed before the code, kept as the plan.
 
 ## PredictionDiffTransform [Transform]
 group: runtime
@@ -125,14 +126,15 @@ in: the turn's episodes (kind, outcome, tree fingerprint) + stop_hook_active; th
 out: Allow | Block + reason
 paths: crates/noesis-episodes/src/gate.rs; crates/noesis-episodes/src/evidence.rs; crates/noesis-episodes/src/tree.rs
 
-## BudgetFatigueGate [Gate]
+## BudgetFatigueGate [Gate] (proposed)
 group: runtime
 purpose: Decide continue, replan or nap from budget use and fatigue signals (13.1-13.3, 2.5).
 in: goal budget, usage, recent surprise and repetition
 out: Continue | Replan | Nap | StopAndInvestigate + reason
 paths: crates/noesisd/src/gates/budget.rs
+notes: Not built: designed before the code, kept as the plan.
 
-## ReflexThreatGate [Gate]
+## ReflexThreatGate [Gate] (proposed)
 group: safety
 purpose: Fast deterministic veto on a proposed action (6.1, 6.3).
 never: call a model; read files or network; depend on noesisd
@@ -140,65 +142,72 @@ in: ProposedAction + caution markers + ThreatRulesPolicy
 out: Allow | Ask | Deny + rule id
 invariants: unknown action kinds on protected paths -> Ask, never Allow
 paths: crates/noesis-reflex/src/gate.rs
+notes: Not built: designed before the code, kept as the plan.
 
-## ThreatRulesPolicy [Policy]
+## ThreatRulesPolicy [Policy] (proposed)
 group: safety
 purpose: Destructive patterns, protected paths, risk tiers, caution dial and ratchet floors (6.1, 6.5, 6.6).
 does: load built-in rules merged with config
 invariants: config can raise but never lower ratchet floors without CLI human confirmation
 paths: crates/noesis-reflex/src/policy.rs
+notes: Not built: designed before the code, kept as the plan.
 -> configures ReflexThreatGate (rules)
 
-## PlanPremortemOrchestrator [Orchestrator]
+## PlanPremortemOrchestrator [Orchestrator] (proposed)
 group: safety
 purpose: For plans above the risk threshold, ask a model why the plan failed a week later (6.2).
 never: run on the per-tool-call hook path
 out: guard tests + rollback plan, recorded as open loops
 fails: model error -> premortem marked missing; high-risk plan then requires human ask
 paths: crates/noesisd/src/premortem.rs
+notes: Not built: designed before the code, kept as the plan.
 -> calls ModelProviderAdapter (premortem)
 -> writes IntentionStore (open loops)
 
-## CautionMarkerStore [Store]
+## CautionMarkerStore [Store] (proposed)
 group: safety
 purpose: Per-location learned caution scores (somatic markers).
 owns: caution_markers table
 does: raise on incidents (reverts, red CI, vetoes); decay on safe outcomes (6.4)
 effects: SQLite
 paths: crates/noesisd/src/store/caution.rs
+notes: Not built: designed before the code, kept as the plan.
 
-## HabitRunOrchestrator [Orchestrator]
+## HabitRunOrchestrator [Orchestrator] (proposed)
 group: habits
 purpose: Run a compiled habit when arbitration allows; record its outcome (7.1-7.3).
 does: ask HabitArbitrationGate; execute via SubprocessExecAdapter; check postconditions; record outcome
 fails: postcondition failure -> outcome recorded as failure, returned to caller, never retried silently
 paths: crates/noesisd/src/habits/run.rs
+notes: Not built: designed before the code, kept as the plan.
 -> calls HabitArbitrationGate (HabitStats)
 -> calls SubprocessExecAdapter (script)
 -> writes HabitStore (outcome)
 
-## HabitArbitrationGate [Gate]
+## HabitArbitrationGate [Gate] (proposed)
 group: habits
 purpose: Choose habit vs deliberation from recent success and prediction match (7.2, 7.3).
 in: HabitStats + recent surprise
 out: UseHabit | Deliberate | Devalue + reason
 paths: crates/noesisd/src/habits/arbitrate.rs
+notes: Not built: designed before the code, kept as the plan.
 
-## HabitStore [Store]
+## HabitStore [Store] (proposed)
 group: habits
 purpose: Compiled habits, their postconditions and run stats.
 owns: habits table; habit_runs table
 effects: SQLite
 paths: crates/noesisd/src/store/habits.rs
+notes: Not built: designed before the code, kept as the plan.
 
-## SubprocessExecAdapter [Adapter]
+## SubprocessExecAdapter [Adapter] (proposed)
 group: habits
 purpose: Sole runner of subprocesses: habit scripts.
 does: run in repo cwd with timeout and output cap
 effects: process spawn; filesystem via child
 fails: timeout or non-zero exit -> ExecResult with status; never treated as success
 paths: crates/noesisd/src/exec.rs
-notes: Memory verifiers are declarative file checks evaluated in-process (memory.md section 4), never subprocesses.
+notes: Memory verifiers are declarative file checks evaluated in-process (memory.md section 4), never subprocesses. Not built: designed before the code, kept as the plan.
 
 ## EpisodeLogStore [Store]
 group: state
@@ -232,12 +241,13 @@ fails: SQLite error -> returned to IntentionOrchestrator
 paths: crates/noesisd/src/store/intentions.rs
 notes: Built (item 6 slice 1): intentions and firings. Open loops (5.3) and resumption cues (5.4) are not built; the edges from Pipeline and Premortem are the original proposal.
 
-## SessionLedgerStore [Store]
+## SessionLedgerStore [Store] (proposed)
 group: state
 purpose: Per-session goal stack, pending predictions and budget usage (1.3, 2.1, 13.1).
 owns: sessions table; predictions table; budgets table
 effects: SQLite
 paths: crates/noesisd/src/store/session.rs
+notes: Not built: designed before the code, kept as the plan.
 
 ## SleepCycleOrchestrator [Orchestrator]
 group: sleep
@@ -293,51 +303,55 @@ effects: ~/.noesis/sleep/<date>-<run>.md (0600); agent-inbox emit --topic noesis
 fails: write failure -> run error; emit failure -> recorded on the run, never dropped
 paths: crates/noesisd/src/sleep.rs
 
-## RepoEventSource [Source]
+## RepoEventSource [Source] (proposed)
 group: world
 purpose: File and git changes in watched repos as events (5.2, 12.3).
 owns: watch registrations; last seen HEAD per repo
 effects: fs watch; git read
 fails: watch overflow -> full rescan event, never dropped silently
 paths: crates/noesisd/src/sources/repo.rs
+notes: Not built: designed before the code, kept as the plan.
 -> emits EventPipelineOrchestrator (RepoEvent)
 
-## GitHubCiSource [Source]
+## GitHubCiSource [Source] (proposed)
 group: world
 purpose: CI status and PR merge events from GitHub (5.2, 6.3).
 owns: poll cursor per repo
 effects: HTTPS to GitHub via gh credentials
 fails: auth or rate limit -> SourceStalled event surfaced in status
 paths: crates/noesisd/src/sources/github.rs
+notes: Not built: designed before the code, kept as the plan.
 -> emits EventPipelineOrchestrator (CiEvent)
 
-## ClockTickSource [Source]
+## ClockTickSource [Source] (proposed)
 group: world
 purpose: Scheduled ticks for sleep cycles and time-based intentions.
 owns: schedule state
 effects: clock
 paths: crates/noesisd/src/sources/clock.rs
+notes: Not built: designed before the code, kept as the plan.
 -> emits SleepCycleOrchestrator (tick) [weak]
 -> emits EventPipelineOrchestrator (tick) [weak]
 
-## ModelProviderAdapter [Adapter]
+## ModelProviderAdapter [Adapter] (proposed)
 group: world
 purpose: Sole caller of LLM APIs behind one provider trait (D5).
 does: messages, tools, streaming; token and cost accounting
 effects: HTTPS to Anthropic and OpenAI
 fails: errors mapped to ModelError {rate_limit, auth, overload, invalid}; retries bounded and logged
 paths: crates/noesisd/src/model/
-notes: Checklist finding: two external systems in one Adapter. Kept as one node with one module per vendor because they share a trait; split if they diverge.
+notes: Checklist finding: two external systems in one Adapter. Kept as one node with one module per vendor because they share a trait; split if they diverge. Not built: designed before the code, kept as the plan.
 
-## HostEventContract [Contract]
+## HostEventContract [Contract] (proposed)
 group: contracts
 purpose: Normalized host event: session, phase (pre/post/prompt/stop), tool, input, output, cwd.
 paths: crates/noesis-contracts/src/event.rs
+notes: Not built: designed before the code, kept as the plan.
 
 ## VerdictContract [Contract]
 group: contracts
 purpose: Decision back to the host: allow | ask | deny, reason, context to inject, warnings.
-paths: crates/noesis-contracts/src/verdict.rs
+paths: crates/noesis-episodes/src/predict.rs
 
 ## EpisodeContract [Contract]
 group: contracts
@@ -347,7 +361,7 @@ paths: crates/noesis-contracts/src/lib.rs
 ## PredictionContract [Contract]
 group: contracts
 purpose: Structured expectation: exit code, failing test ids, files changed, free-text fallback.
-paths: crates/noesis-contracts/src/prediction.rs
+paths: crates/noesis-episodes/src/predict.rs
 notes: Not a contract yet: the prediction travels as text in Episode; its parsed form is noesis_episodes::predict::Prediction.
 
 ## MemoryRecordContract [Contract]
@@ -376,7 +390,7 @@ group: phase2
 purpose: Diff tool output against the previous run, drop unchanged parts, collapse traces (8.2, 8.3).
 paths: crates/noesis-agent/src/habituation.rs
 
-## TraceViewerEntry [Entry]
+## TraceViewerEntry [Entry] (proposed)
 group: feedback
 purpose: `noesis trace`: live local web timeline of episodes; right-click an event to annotate (18.1).
 does: render episode cards; capture FeedbackNote anchored to episode ids; show note status and replies
@@ -384,6 +398,7 @@ never: write stores directly; listen on non-loopback addresses
 effects: HTTP on 127.0.0.1 with token
 fails: daemon unreachable -> banner, notes kept in page until delivered
 paths: crates/noesis-trace/src/main.rs; crates/noesis-trace/web/
+notes: Not built: designed before the code, kept as the plan.
 -> calls DaemonRpcClientAdapter (episodes, notes)
 
 ## FeedbackDispatchOrchestrator [Orchestrator]
@@ -448,7 +463,7 @@ notes: RepoEventSource still reads git directly for watched repos; this adapter 
 ## FeedbackNoteContract [Contract]
 group: contracts
 purpose: Feedback note: comment, episode anchors, window, session, Noesis version and flags, status, reply.
-paths: crates/noesis-contracts/src/feedback.rs
+paths: crates/noesis-contracts/src/lib.rs
 
 ## WorkingTreeSource [Source]
 group: runtime
