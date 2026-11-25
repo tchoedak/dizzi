@@ -6,7 +6,7 @@ Guidance for coding agents (including Noesis's own feedback fixers) working in t
 
 - `docs/inspiration.md`: the numbered ideas (`N.M`). Reference them in commits and PRs.
 - `docs/decisions.md`: system decisions D1-D13. `docs/feedback-loop.md`, `docs/prediction-loop.md`, `docs/memory.md`, `docs/review.md`, `docs/intentions.md`: designs for build items 0, 1, 2, 5 and 6. `docs/spikes/`: what host hook surfaces were verified to do.
-- `.vizeng/internals.model.md`: one card per abstraction (role, contract, effects, failures). Read the card before changing a module; keep names and roles consistent with it. If a change alters roles or relationships, update `.vizeng/internals.json` (vizeng) in the same change.
+- `.vizeng/internals.model.md`: one card per abstraction (role, contract, effects, failures). Cards marked `proposed` are the plan, not code. Read the card before changing a module; keep names and roles consistent with it. If a change alters roles or relationships, update `.vizeng/internals.json` (vizeng) in the same change.
 - Crates:
   - `noesis-contracts`: shared data types and the JSON-RPC framing. Data only.
   - `noesis-episodes`: pure episode rules (classification, predictions, the evidence gate, the live gate report, transcript replay, Codex rollout shapes), shared by noesisd and `noesis eval`. No IO.
@@ -35,6 +35,6 @@ cargo test --workspace
 - **Tests first** for behavior changes. Every new mechanism gets an ablation flag (inspiration 15).
 - **No literal secrets**, even fake ones, anywhere in the repo. Build test secrets at runtime (see `crates/noesisd/src/redact.rs` tests). The leak gate blocks pushes that contain them.
 - **Never copy private session content** from a feedback brief into the repo, commit messages or replies. Synthesize minimal fixtures.
-- **Do not weaken safety code** (`noesis-reflex`, ratchet floors) to satisfy feedback. Flag it instead.
+- **Do not weaken safety code** (the evidence gate, and once built, `noesis-reflex` and ratchet floors) to satisfy feedback. Flag it instead.
 - Docs: no em dashes; use a plain `-`.
 - Commit messages: imperative subject, body explains why. No co-author trailers.
