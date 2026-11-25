@@ -102,7 +102,7 @@ A withheld intention is never shown, so the agent cannot close it. Its outcome h
 - **Failures.** A failed or timed-out run is logged and counted in the report, and the other repos still run.
 - **Limits:**
   - Work that leaves no trace in the repo or the prompts, such as a settings change outside it, is judged `not-done`, on both arms alike.
-  - A repo with no recorded root (intentions from before slice 2) can't be judged unless another of its intentions has one.
+  - An intention created before slice 2 has no recorded repo root. It gets one the next time it fires, and until then it is judged only if another intention in its repo has one.
 
 Not built: the open-loop ledger (5.3). It would count sessions that end with intentions they wrote still open, and then decide from that count whether "done" should be blocked on them.
 

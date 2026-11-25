@@ -131,7 +131,7 @@ impl IntentionService {
             if !due_at_start(&cue, i.created_session.as_deref(), &s.session_id, &today) {
                 continue;
             }
-            if self.fire(&i, &s.session_id)? {
+            if self.fire(&i, &s.session_id, &repo.root)? {
                 fired += 1;
                 if i.arm != "withheld" {
                     shown.push(i);
@@ -142,11 +142,12 @@ impl IntentionService {
     }
 
     /// Records a firing; `true` when it is this session's first.
-    fn fire(&self, i: &Intention, session: &str) -> Result<bool> {
+    fn fire(&self, i: &Intention, session: &str, root: &Path) -> Result<bool> {
         let withheld = i.arm == "withheld";
+        let root = root.display().to_string();
         match self
             .store
-            .fire(&i.id, session, withheld, self.cfg.max_fires)?
+            .fire(&i.id, session, withheld, self.cfg.max_fires, &root)?
         {
             Fired::Again => Ok(false),
             Fired::New { expired } => {
@@ -195,7 +196,10 @@ impl IntentionService {
             let Ok(Cue::Place(place)) = Cue::from_stored(&i.cue_kind, i.cue.as_deref()) else {
                 continue;
             };
-            if place.matches_any(&walked) && self.fire(&i, &t.session_id)? && i.arm != "withheld" {
+            if place.matches_any(&walked)
+                && self.fire(&i, &t.session_id, &repo.root)?
+                && i.arm != "withheld"
+            {
                 shown.push(i);
             }
         }

@@ -206,13 +206,15 @@ impl IntentionStore {
     }
 
     /// Records a firing in a session, once; the firing that reaches
-    /// `max_fires` expires the intention.
+    /// `max_fires` expires the intention. Records `root` if the intention
+    /// has none (rows from before roots were kept), so it can be judged.
     pub fn fire(
         &self,
         id: &str,
         session_id: &str,
         withheld: bool,
         max_fires: u32,
+        root: &str,
     ) -> Result<Fired> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
@@ -225,8 +227,8 @@ impl IntentionStore {
             return Ok(Fired::Again);
         }
         tx.execute(
-            "UPDATE intentions SET fires = fires + 1 WHERE id = ?1",
-            params![id],
+            "UPDATE intentions SET fires = fires + 1, root = COALESCE(root, ?2) WHERE id = ?1",
+            params![id, root],
         )?;
         let expired = tx.execute(
             "UPDATE intentions SET state = 'expired', closed_at = ?3 \
@@ -394,6 +396,27 @@ mod tests {
     }
 
     #[test]
+    fn a_firing_records_a_missing_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = IntentionStore::open(&dir.path().join("state.db")).unwrap();
+        s.insert(&intention("i-000001", "x"), "x", "/old").unwrap();
+        // A row from before roots were kept.
+        s.lock()
+            .unwrap()
+            .execute("UPDATE intentions SET root = NULL", [])
+            .unwrap();
+        s.fire("i-000001", "s1", false, 3, "/r").unwrap();
+        let j = s.judgeable(now_secs(), 86_400).unwrap();
+        assert_eq!(j[0].root.as_deref(), Some("/r"));
+        // A recorded root is kept.
+        s.fire("i-000001", "s2", false, 3, "/elsewhere").unwrap();
+        assert_eq!(
+            s.judgeable(now_secs(), 86_400).unwrap()[0].root.as_deref(),
+            Some("/r")
+        );
+    }
+
+    #[test]
     fn ncol_matches_columns() {
         assert_eq!(COLUMNS.split(',').count(), NCOL);
     }
@@ -409,12 +432,15 @@ mod tests {
             .insert(&intention("i-000002", "run  it"), "run it", "/r")
             .unwrap());
         assert_eq!(
-            s.fire("i-000001", "s1", false, 2).unwrap(),
+            s.fire("i-000001", "s1", false, 2, "/r").unwrap(),
             Fired::New { expired: false }
         );
-        assert_eq!(s.fire("i-000001", "s1", false, 2).unwrap(), Fired::Again);
         assert_eq!(
-            s.fire("i-000001", "s2", true, 2).unwrap(),
+            s.fire("i-000001", "s1", false, 2, "/r").unwrap(),
+            Fired::Again
+        );
+        assert_eq!(
+            s.fire("i-000001", "s2", true, 2, "/r").unwrap(),
             Fired::New { expired: true }
         );
         let i = s.get("i-000001").unwrap().unwrap();
