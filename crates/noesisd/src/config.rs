@@ -227,6 +227,16 @@ pub struct IntentionsConfig {
     pub max_fires: u32,
     /// Intentions fired at one session start.
     pub max_per_session: u32,
+    /// Judge whether fired intentions were done, on both arms (section 7).
+    pub judge: bool,
+    /// The judge runs only after this long with no tool calls...
+    pub judge_idle_minutes: u32,
+    /// ...and at most once in this many hours.
+    pub judge_every_hours: u32,
+    /// Limit for one repo's judge run.
+    pub judge_timeout_secs: u64,
+    /// Which headless agent judges (read-only).
+    pub judge_agent: FixerConfig,
 }
 
 impl Default for IntentionsConfig {
@@ -237,6 +247,11 @@ impl Default for IntentionsConfig {
             withhold_rate: 0.3,
             max_fires: 3,
             max_per_session: 5,
+            judge: true,
+            judge_idle_minutes: 30,
+            judge_every_hours: 20,
+            judge_timeout_secs: 600,
+            judge_agent: FixerConfig::default(),
         }
     }
 }
@@ -322,6 +337,11 @@ impl Config {
                 "intentions.withhold_rate must be between 0 and 1, got {}",
                 raw.intentions.withhold_rate
             );
+        }
+        if let FixerConfig::Command { argv } = &raw.intentions.judge_agent {
+            if argv.is_empty() {
+                bail!("intentions.judge_agent.kind = \"command\" requires a non-empty argv");
+            }
         }
         if raw.intentions.max_fires == 0 || raw.intentions.max_per_session == 0 {
             bail!("intentions.max_fires and intentions.max_per_session must be at least 1");

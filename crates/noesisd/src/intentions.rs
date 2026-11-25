@@ -6,14 +6,21 @@
 //! Not a safety path: a failure is logged and the session goes on without
 //! intentions; it never fails a hook.
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use noesis_contracts::{
-    CloseIntention, Intention, IntentionReport, ListIntentions, NewIntention, SessionStarted,
-    StopRequested, ToolEnded,
+    CloseIntention, Intention, IntentionReport, JudgeReport, JudgeRequest, JudgedIntention,
+    ListIntentions, NewIntention, SessionStarted, StopRequested, ToolEnded,
+};
+use noesis_intentions::judge::{
+    instructions as judge_instructions, parse as parse_judgments, ToJudge, JUDGE_WINDOW_SECS,
+    OUTPUT_SCHEMA,
 };
 use noesis_intentions::report::report;
 use noesis_intentions::{
@@ -24,24 +31,46 @@ use noesis_memory::place::{walked, Place};
 use noesis_memory::surface::withheld;
 
 use crate::config::IntentionsConfig;
+use crate::feedback::fixer::{build_review_command, run_agent, ReviewFiles};
 use crate::log;
 use crate::memory::{resolve_repo, Repo};
+use crate::memory_report::session_prompts;
 use crate::redact::redact;
-use crate::store::intentions::{Fired, IntentionStore};
-use crate::util::now_secs;
+use crate::sleep::slug;
+use crate::store::episodes::EpisodeStore;
+use crate::store::intentions::{Fired, IntentionStore, Judgeable};
+use crate::util::{now_secs, private_dir, write_private};
+
+const SCHEDULER_TICK: Duration = Duration::from_secs(300);
 
 pub struct IntentionService {
     store: Arc<IntentionStore>,
+    episodes: Arc<EpisodeStore>,
     cfg: IntentionsConfig,
+    /// Judge runs go under `<home>/intentions-judge/`.
+    home: PathBuf,
+    /// Where host transcripts are found.
+    user_home: PathBuf,
     repos: Mutex<HashMap<String, Option<Repo>>>,
+    judging: Mutex<()>,
 }
 
 impl IntentionService {
-    pub fn new(store: Arc<IntentionStore>, cfg: IntentionsConfig) -> Self {
+    pub fn new(
+        store: Arc<IntentionStore>,
+        episodes: Arc<EpisodeStore>,
+        cfg: IntentionsConfig,
+        home: PathBuf,
+        user_home: PathBuf,
+    ) -> Self {
         Self {
             store,
+            episodes,
             cfg,
+            home,
+            user_home,
             repos: Mutex::new(HashMap::new()),
+            judging: Mutex::new(()),
         }
     }
 
@@ -219,7 +248,10 @@ impl IntentionService {
                         "shown"
                     };
                     let i = new_intention(&repo.id, &cue, &text, "agent", arm, Some(&s.session_id));
-                    if self.store.insert(&i, &norm)? {
+                    if self
+                        .store
+                        .insert(&i, &norm, &repo.root.display().to_string())?
+                    {
                         log!(
                             "intention {} from {} ({arm}, {})",
                             i.id,
@@ -271,7 +303,10 @@ impl IntentionService {
         };
         let text = n.text.trim().to_string();
         let i = new_intention(&repo.id, &cue, &text, "human", "shown", None);
-        if !self.store.insert(&i, &normalized(&text))? {
+        if !self
+            .store
+            .insert(&i, &normalized(&text), &repo.root.display().to_string())?
+        {
             bail!("an open intention in this repo already says that");
         }
         log!("intention {} added by the human ({})", i.id, cue.describe());
@@ -302,8 +337,202 @@ impl IntentionService {
     pub fn report(&self, since: i64) -> Result<IntentionReport> {
         let rows = self.store.since(since)?;
         let (firings, sessions) = self.store.firings_since(since)?;
-        Ok(report(&rows, firings, &sessions))
+        let mut r = report(&rows, firings, &sessions, now_secs());
+        (r.judge_runs, r.judge_failures) = self.store.judge_runs_since(since)?;
+        Ok(r)
     }
+
+    /// Runs the judge when the machine is idle, it is due, and something
+    /// waits to be judged.
+    pub fn judge_if_due(&self) -> Result<Option<JudgeReport>> {
+        if !(self.cfg.enabled && self.cfg.judge) {
+            return Ok(None);
+        }
+        let now = now_secs();
+        let idle = self.episodes.last_ended_at()?.map_or(true, |t| {
+            now - t >= i64::from(self.cfg.judge_idle_minutes) * 60
+        });
+        let due = self.store.last_judge_run()?.map_or(true, |t| {
+            now - t >= i64::from(self.cfg.judge_every_hours) * 3600
+        });
+        if !(idle && due) || self.store.judgeable(now, JUDGE_WINDOW_SECS)?.is_empty() {
+            return Ok(None);
+        }
+        self.judge(&JudgeRequest { dry_run: false }).map(Some)
+    }
+
+    /// `intention.judge`: judges every intention due for it now, one
+    /// read-only run per repo. A repo whose run fails is reported and the
+    /// others still run.
+    pub fn judge(&self, req: &JudgeRequest) -> Result<JudgeReport> {
+        let _guard = self
+            .judging
+            .try_lock()
+            .map_err(|_| anyhow!("a judge run is already in progress"))?;
+        let now = now_secs();
+        let mut by_repo: BTreeMap<String, Vec<Judgeable>> = BTreeMap::new();
+        for j in self.store.judgeable(now, JUDGE_WINDOW_SECS)? {
+            by_repo
+                .entry(j.intention.repo_id.clone())
+                .or_default()
+                .push(j);
+        }
+        let mut r = JudgeReport {
+            repos: by_repo.len() as u64,
+            ..JudgeReport::default()
+        };
+        let run_dir = self.home.join("intentions-judge").join(now.to_string());
+        for (repo_id, items) in by_repo {
+            r.asked += items.len() as u64;
+            match self.judge_repo(&run_dir, &repo_id, &items) {
+                Ok((judged, dropped)) => {
+                    r.dropped.extend(dropped);
+                    for j in judged {
+                        if !req.dry_run {
+                            self.store.judge(&j.id, &j.judgment, &j.why)?;
+                        }
+                        log!("intention {} judged {}: {}", j.id, j.judgment, j.why);
+                        r.judged.push(JudgedIntention {
+                            id: j.id,
+                            judgment: j.judgment,
+                            why: j.why,
+                        });
+                    }
+                }
+                Err(e) => {
+                    log!("judging intentions in {repo_id} failed: {e:#}");
+                    r.errors.push(format!("{repo_id}: {e:#}"));
+                }
+            }
+        }
+        if !req.dry_run {
+            self.store
+                .record_judge_run(r.repos, r.judged.len() as u64, r.errors.len() as u64)?;
+        }
+        Ok(r)
+    }
+
+    fn judge_repo(
+        &self,
+        run_dir: &Path,
+        repo_id: &str,
+        items: &[Judgeable],
+    ) -> Result<(Vec<noesis_intentions::judge::Judgment>, Vec<String>)> {
+        let root = items
+            .iter()
+            .find_map(|j| j.root.clone())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .ok_or_else(|| anyhow!("no repo root on record that still exists"))?;
+        let since = items.iter().map(|j| j.first_fired_at).min().unwrap_or(0);
+        let prompts = self.prompts_in(repo_id, since)?;
+        let dir = run_dir.join(slug(repo_id));
+        fs::create_dir_all(&dir)
+            .and_then(|()| private_dir(&dir))
+            .with_context(|| format!("create {}", dir.display()))?;
+        let (instr, schema, result, log_path) = (
+            dir.join("instructions.md"),
+            dir.join("schema.json"),
+            dir.join("answer.json"),
+            dir.join("agent.log"),
+        );
+        let to_judge: Vec<ToJudge> = items
+            .iter()
+            .map(|j| ToJudge {
+                intention: j.intention.clone(),
+                first_fired_at: j.first_fired_at,
+            })
+            .collect();
+        let prompt = judge_instructions(&to_judge, &prompts, &schema.display().to_string());
+        write_private(&schema, OUTPUT_SCHEMA)?;
+        write_private(&instr, &prompt)?;
+        let files = ReviewFiles {
+            instructions: &instr,
+            schema: &schema,
+            result: &result,
+        };
+        let (cmd, answer_on_stdout) = build_review_command(
+            &self.cfg.judge_agent,
+            &root,
+            &prompt,
+            &files,
+            "NOESIS_JUDGE",
+        )?;
+        let log_file =
+            File::create(&log_path).with_context(|| format!("create {}", log_path.display()))?;
+        let stdout = if answer_on_stdout {
+            File::create(&result).with_context(|| format!("create {}", result.display()))?
+        } else {
+            log_file.try_clone()?
+        };
+        let timeout = self.cfg.judge_timeout_secs;
+        let run = run_agent(
+            cmd,
+            stdout,
+            log_file,
+            &log_path,
+            Duration::from_secs(timeout),
+        )?;
+        if run.timed_out {
+            bail!(
+                "the judge timed out after {timeout}s (log: {})",
+                log_path.display()
+            );
+        }
+        if !run.success {
+            bail!(
+                "the judge exited {} (log: {})",
+                run.exit,
+                log_path.display()
+            );
+        }
+        let text = fs::read_to_string(&result)
+            .with_context(|| format!("read the judge's answer {}", result.display()))?;
+        let asked: HashSet<String> = items.iter().map(|j| j.intention.id.clone()).collect();
+        parse_judgments(&text, &asked)
+            .map_err(|e| anyhow!("invalid answer ({e}); see {}", result.display()))
+    }
+
+    /// The human's prompts, redacted, in sessions that worked in the repo
+    /// since `since`.
+    fn prompts_in(&self, repo_id: &str, since: i64) -> Result<Vec<(i64, String)>> {
+        let mut sessions: Vec<String> = Vec::new();
+        let mut cwd_repo: HashMap<String, bool> = HashMap::new();
+        for row in self.episodes.since(since)? {
+            let Some(cwd) = row.cwd else { continue };
+            let here = match cwd_repo.get(&cwd) {
+                Some(h) => *h,
+                None => {
+                    let h = self.repo(&cwd)?.is_some_and(|r| r.id == repo_id);
+                    cwd_repo.insert(cwd, h);
+                    h
+                }
+            };
+            if here && !sessions.contains(&row.session_id) {
+                sessions.push(row.session_id);
+            }
+        }
+        let mut out = Vec::new();
+        for s in sessions {
+            for p in session_prompts(&self.episodes, &self.user_home, &s)? {
+                if p.at >= since {
+                    out.push((p.at, redact(&p.text).0));
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+}
+
+/// Checks every few minutes whether the judge is due.
+pub fn spawn_judge_scheduler(svc: Arc<IntentionService>) -> thread::JoinHandle<()> {
+    thread::spawn(move || loop {
+        thread::sleep(SCHEDULER_TICK);
+        if let Err(e) = svc.judge_if_due() {
+            log!("scheduled intention judge failed: {e:#}");
+        }
+    })
 }
 
 fn new_intention(
@@ -329,6 +558,8 @@ fn new_intention(
         closed_at: None,
         reason: None,
         fires: 0,
+        judgment: None,
+        judged_at: None,
     }
 }
 
@@ -361,11 +592,14 @@ mod tests {
             .unwrap();
         assert!(ok.success());
         let repo = fs::canonicalize(&repo).unwrap().display().to_string();
-        let store = Arc::new(IntentionStore::open(&dir.path().join("state.db")).unwrap());
+        let db = dir.path().join("state.db");
+        let store = Arc::new(IntentionStore::open(&db).unwrap());
+        let episodes = Arc::new(EpisodeStore::open(&db).unwrap());
+        let home = dir.path().join("home");
         Fixture {
+            svc: IntentionService::new(store, episodes, cfg, home, dir.path().to_path_buf()),
             _dir: dir,
             repo,
-            svc: IntentionService::new(store, cfg),
         }
     }
 
@@ -421,6 +655,109 @@ mod tests {
                 text: text.into(),
             })
         }
+    }
+
+    /// A judge that answers `judgment` for every intention it was asked
+    /// about, read from its instructions.
+    fn judging(judgment: &str) -> IntentionsConfig {
+        let script = format!(
+            "ids=$(grep -o '^- i-[0-9a-f]*' \"$NOESIS_JUDGE_INSTRUCTIONS\" | cut -c3-)\n\
+             out=''\nfor id in $ids; do out=\"$out{{\\\"intention\\\": \\\"$id\\\", \\\"judgment\\\": \\\"{judgment}\\\", \\\"why\\\": \\\"checked\\\"}},\"; done\n\
+             printf '{{\"judgments\": [%s]}}' \"${{out%,}}\" > \"$NOESIS_JUDGE_RESULT\""
+        );
+        IntentionsConfig {
+            judge_agent: crate::config::FixerConfig::Command {
+                argv: vec!["sh".into(), "-c".into(), script],
+            },
+            ..shown()
+        }
+    }
+
+    #[test]
+    fn the_judge_closes_done_intentions_on_both_arms() {
+        let f = fixture(IntentionsConfig {
+            withhold_rate: 0.5,
+            ..judging("done")
+        });
+        // Two agent intentions; with 0.5 at least the draw is exercised.
+        f.stop(
+            "s1",
+            "later: one thing\nlater: another thing\nlater: a third thing",
+        );
+        f.start("s2");
+        let dry = f.svc.judge(&JudgeRequest { dry_run: true }).unwrap();
+        assert_eq!(
+            (dry.repos, dry.asked, dry.judged.len()),
+            (1, 3, 3),
+            "{dry:?}"
+        );
+        assert!(
+            f.all().iter().all(|i| i.judgment.is_none()),
+            "dry run writes nothing"
+        );
+
+        let r = f
+            .svc
+            .judge_if_due()
+            .unwrap()
+            .expect("idle, due and work waiting");
+        assert!(r.errors.is_empty() && r.dropped.is_empty(), "{r:?}");
+        for i in f.all() {
+            assert_eq!(
+                (i.judgment.as_deref(), i.state.as_str()),
+                (Some("done"), "done"),
+                "{i:?}"
+            );
+        }
+        // Judged done: nothing left to judge, and not due again so soon.
+        assert!(f.svc.judge_if_due().unwrap().is_none());
+        let rep = f.svc.report(0).unwrap();
+        assert_eq!((rep.judge_runs, rep.judge_failures), (1, 0));
+    }
+
+    #[test]
+    fn not_done_stays_judgeable_and_a_failed_judge_is_reported() {
+        let f = fixture(judging("not-done"));
+        f.stop("s1", "later: one thing");
+        f.start("s2");
+        let r = f.svc.judge(&JudgeRequest { dry_run: false }).unwrap();
+        assert_eq!(r.judged[0].judgment, "not-done");
+        let i = &f.all()[0];
+        assert_eq!(
+            (i.judgment.as_deref(), i.state.as_str()),
+            (Some("not-done"), "open")
+        );
+        assert_eq!(
+            f.svc.judge(&JudgeRequest { dry_run: true }).unwrap().asked,
+            1
+        );
+
+        let f = fixture(IntentionsConfig {
+            judge_agent: crate::config::FixerConfig::Command {
+                argv: vec!["sh".into(), "-c".into(), "exit 4".into()],
+            },
+            ..shown()
+        });
+        f.stop("s1", "later: one thing");
+        f.start("s2");
+        let r = f.svc.judge(&JudgeRequest { dry_run: false }).unwrap();
+        assert_eq!(r.errors.len(), 1, "{r:?}");
+        assert!(r.errors[0].contains("the judge exited"), "{r:?}");
+        assert_eq!(f.svc.report(0).unwrap().judge_failures, 1);
+    }
+
+    #[test]
+    fn nothing_fired_means_no_judge_run() {
+        let f = fixture(judging("done"));
+        f.stop("s1", "later: not fired yet");
+        assert!(f.svc.judge_if_due().unwrap().is_none());
+        let off = fixture(IntentionsConfig {
+            judge: false,
+            ..judging("done")
+        });
+        off.stop("s1", "later: x");
+        off.start("s2");
+        assert!(off.svc.judge_if_due().unwrap().is_none());
     }
 
     fn shown() -> IntentionsConfig {

@@ -1,6 +1,8 @@
 # Intentions: remembering to do things later (build item 6)
 
-Status: **slice 1 built 2026-11-23**: capture, firing on cues, completion, the withheld arm, the report. Slice 2 (section 7) judges completion for both arms.
+Status: **slices 1 and 2 built**:
+- Slice 1 (2026-11-23): capture, firing on cues, completion, the withheld arm, the report.
+- Slice 2 (2026-11-24): a read-only judge decides whether each fired intention was done, alike on both arms (section 7).
 Ideas: [inspiration 5.1-5.2](inspiration.md#5-prospective-memory-remembering-to-do-things-later) (intentions as `when <cue> -> then <action>` records evaluated by the harness, on time and event cues), under 15.
 Built on item 2: repo identity, places and the withheld draw are memory's.
 
@@ -8,12 +10,12 @@ Built on item 2: repo identity, places and the withheld draw are memory's.
 
 | Part | Path |
 |---|---|
-| Pure rules: parsing `later:` / `done:` / `drop:` lines, cues, which intentions are due, the block, the report | `crates/noesis-intentions` |
-| Store (`intentions`, `intention_firings`) | `crates/noesisd/src/store/intentions.rs` |
-| Orchestration: capture at `Stop`, firing at session start and on tool calls, completion | `crates/noesisd/src/intentions.rs` |
-| CLI | `noesis later add / list / done / drop`, `noesis eval intentions [--days N]` |
+| Pure rules: parsing `later:` / `done:` / `drop:` lines, cues, which intentions are due, the block, the report, the judge's brief and answer | `crates/noesis-intentions` |
+| Store (`intentions`, `intention_firings`, `intention_judge_runs`) | `crates/noesisd/src/store/intentions.rs` |
+| Orchestration: capture at `Stop`, firing at session start and on tool calls, completion, the judge and its idle scheduler | `crates/noesisd/src/intentions.rs`; the read-only launch in `crates/noesisd/src/feedback/fixer.rs` |
+| CLI | `noesis later add / list / done / drop / judge [--dry-run]`, `noesis eval intentions [--days N]` |
 
-**Deciding metric:** fire-and-complete rate. Of intentions that fired, the share completed within 7 days of their first firing, shown against withheld (section 6).
+**Deciding metric:** fire-and-complete rate. Of agent intentions that fired at least 8 days ago, the share the judge found done within those 8 days, shown against withheld (sections 6 and 7).
 - Secondary: time from creation to done, the share dropped or expired, and firings per intention.
 - **Kill criterion:** if, after 60 agent-written intentions per arm, shown intentions are completed no more often than withheld ones, item 6 is turned off and the reason recorded here.
 
@@ -81,12 +83,28 @@ Over intentions created in the window, per arm (shown and withheld agent intenti
 - done within 7 days of first firing, as a share of those that fired
 - median days from creation to done
 
-In slice 1, a withheld intention can only be closed by the human, since the agent never sees its id. So the comparison is printed but marked unreliable until slice 2.
+- matured (first fired at least 8 days ago), and of those, judged done: **the comparison**, shown minus withheld with a 95% interval once both arms have 20 matured intentions
+- judge runs, and runs with a failure
 
-## 7. Slice 2
+The done / dropped / expired counts also include the agent's own `done:` lines. Only shown intentions can have those, so they stay out of the comparison.
 
-- Sleep judges every fired intention in both arms from the sessions after it fired: `done`, `not-done` or `obsolete`. That makes the comparison fair, the way it judges surfacings.
-- The open-loop ledger (5.3): count sessions that end with intentions they wrote still open, then decide from that count whether "done" should be blocked on them.
+## 7. The judge (slice 2)
+
+A withheld intention is never shown, so the agent cannot close it. Its outcome has to be judged from outside, the same way for both arms:
+- **When.** noesisd checks every 5 minutes. The judge runs once the machine has been idle for 30 minutes, at most once in 20 hours, and only when something waits to be judged.
+- **What it judges.** Every fired intention, in both arms and from both sources, until 8 days after it first fired, unless it has been judged `done` or `obsolete`. Intentions already closed by a `done:` line are judged too, so the shown arm gets no extra signal.
+- **How.** One read-only run per repo (Codex by default), separate from memory's sleep. It gets:
+  - the intentions, with when each was written and first due
+  - the human's prompts in that repo since then, redacted
+
+  It is told to check `git log` since that date, the diff, status and the files concerned. It never sees an intention's arm or source.
+- **Verdicts:** `done`, `not-done` (judged again next run, within the window) or `obsolete`. `done` closes an open or expired intention, and `obsolete` drops it. Judgments of intentions it was not asked about, repeats and unknown values are dropped and reported.
+- **Failures.** A failed or timed-out run is logged and counted in the report, and the other repos still run.
+- **Limits:**
+  - Work that leaves no trace in the repo or the prompts, such as a settings change outside it, is judged `not-done`, on both arms alike.
+  - A repo with no recorded root (intentions from before slice 2) can't be judged unless another of its intentions has one.
+
+Not built: the open-loop ledger (5.3). It would count sessions that end with intentions they wrote still open, and then decide from that count whether "done" should be blocked on them.
 
 ## Config and ablation
 
@@ -97,6 +115,11 @@ capture = true          # ask for and read `later:` lines
 withhold_rate = 0.3     # agent-written only
 max_fires = 3
 max_per_session = 5
+judge = true            # section 7
+judge_idle_minutes = 30
+judge_every_hours = 20
+judge_timeout_secs = 600
+judge_agent = { kind = "codex" }   # or claude, or command
 ```
 
 ## Known risks

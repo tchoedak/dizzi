@@ -131,13 +131,16 @@ pub struct ReviewFiles<'a> {
 const REVIEW_CLAUDE_TOOLS: &str =
     "Read,Grep,Glob,Bash(git diff:*),Bash(git show:*),Bash(git log:*),Bash(git status:*)";
 
-/// A read-only, fresh-context reviewer run in `repo` (review.md section 2).
-/// As for sleep, plus the git commands that show the turn's changes.
+/// A read-only, fresh-context run in `repo` that may also read git: the
+/// reviewer (review.md section 2, env prefix `NOESIS_REVIEW`) and the
+/// intention judge (intentions.md section 7, `NOESIS_JUDGE`). The command
+/// adapter gets `<prefix>_INSTRUCTIONS`, `_SCHEMA` and `_RESULT`.
 pub fn build_review_command(
     cfg: &FixerConfig,
     repo: &Path,
     prompt: &str,
     files: &ReviewFiles<'_>,
+    env_prefix: &str,
 ) -> Result<(Command, bool)> {
     let run_dir = files.instructions.parent().unwrap_or(repo);
     let (mut cmd, answer_on_stdout) = read_only_command(
@@ -149,9 +152,9 @@ pub fn build_review_command(
         files.result,
         REVIEW_CLAUDE_TOOLS,
     )?;
-    cmd.env("NOESIS_REVIEW_INSTRUCTIONS", files.instructions)
-        .env("NOESIS_REVIEW_SCHEMA", files.schema)
-        .env("NOESIS_REVIEW_RESULT", files.result);
+    cmd.env(format!("{env_prefix}_INSTRUCTIONS"), files.instructions)
+        .env(format!("{env_prefix}_SCHEMA"), files.schema)
+        .env(format!("{env_prefix}_RESULT"), files.result);
     Ok((cmd, answer_on_stdout))
 }
 

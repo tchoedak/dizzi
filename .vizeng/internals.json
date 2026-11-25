@@ -600,13 +600,15 @@
         "purpose": "Intentions and their firings, one firing per intention per session.",
         "owns": [
           "intentions table",
-          "intention_firings table"
+          "intention_firings table",
+          "intention_judge_runs table"
         ],
         "does": [
           "insert unless an open one in the repo has the same normalized text",
           "record a firing once per session and expire at max_fires",
           "close open or expired ones",
-          "intentions and firings in a window"
+          "intentions and firings in a window",
+          "intentions due for judging, judgments, judge runs"
         ],
         "effects": [
           "SQLite (state.db, WAL)"
@@ -1498,7 +1500,8 @@
         "does": [
           "skip lines inside code fences",
           "next-session cues never fire in the session that wrote them",
-          "dates compare as UTC YYYY-MM-DD"
+          "dates compare as UTC YYYY-MM-DD",
+          "the judge's brief (no arm or source) and its checked answer"
         ],
         "never": [
           "read the store, git or the filesystem"
@@ -1516,21 +1519,24 @@
       "shape": "box",
       "card": {
         "role": "Orchestrator",
-        "purpose": "Capture later lines at Stop, fire due intentions at session start and place intentions on tool calls, close them on done/drop lines or from the CLI.",
+        "purpose": "Capture later lines at Stop, fire due intentions at session start and place intentions on tool calls, close them on done/drop lines or from the CLI, and judge fired ones on both arms.",
         "in": "SessionStarted, ToolEnded, StopRequested (with cwd), NewIntention, CloseIntention",
         "out": "context blocks; Intention; IntentionReport",
         "does": [
           "draw an agent intention's arm once at creation (memory's hash draw); never withhold the human's",
           "fire each at most once per session and expire after max_fires",
-          "skip a later line with a secret or outside a git repo, logged"
+          "skip a later line with a secret or outside a git repo, logged",
+          "when idle and due, run a read-only judge per repo over fired intentions (both arms, arm hidden) with the repo and the human's prompts; done closes, obsolete drops"
         ],
         "effects": [
-          "git (repo resolution)"
+          "git (repo resolution)",
+          "runs codex exec -s read-only (or claude -p, or a command) for the judge",
+          "writes ~/.noesis/intentions-judge/"
         ],
         "never": [
           "fail a hook: errors are logged and the session goes on without intentions"
         ],
-        "fails": "store error -> logged, no block; for the CLI RPCs -> returned",
+        "fails": "store error -> logged, no block; judge run failure -> logged, counted, other repos still run; for the CLI RPCs -> returned",
         "paths": [
           "crates/noesisd/src/intentions.rs",
           "crates/noesis-cli/src/later.rs"
@@ -2149,6 +2155,14 @@
       "to": "memory-rules",
       "rel": "calls",
       "label": "places, draw",
+      "arrow": "end"
+    },
+    {
+      "id": "e-in5",
+      "from": "intention-orch",
+      "to": "fixer-adapter",
+      "rel": "calls",
+      "label": "read-only judge",
       "arrow": "end"
     }
   ]

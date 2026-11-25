@@ -13,7 +13,7 @@ use noesis_contracts::{paths, NewFeedback};
 use noesisd::config::Config;
 use noesisd::episodes::EpisodeService;
 use noesisd::feedback::dispatch;
-use noesisd::intentions::IntentionService;
+use noesisd::intentions::{spawn_judge_scheduler, IntentionService};
 use noesisd::log;
 use noesisd::memory::MemoryService;
 use noesisd::review::ReviewService;
@@ -62,8 +62,12 @@ fn run() -> Result<()> {
     ));
     let intentions = Arc::new(IntentionService::new(
         Arc::new(IntentionStore::open(&db)?),
+        episode_store.clone(),
         cfg.intentions.clone(),
+        home.clone(),
+        paths::user_home()?,
     ));
+    let _judge = spawn_judge_scheduler(intentions.clone());
     let review_store = Arc::new(ReviewStore::open(&db)?);
     let interrupted = review_store.mark_interrupted()?;
     if interrupted > 0 {

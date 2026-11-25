@@ -371,6 +371,7 @@ dependencies = [
  "noesis-contracts",
  "noesis-memory",
  "regex",
+ "serde_json",
 ]
 
 [[package]]

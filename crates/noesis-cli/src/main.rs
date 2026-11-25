@@ -20,9 +20,10 @@ use noesis_client::{ClientError, DaemonClient};
 use noesis_contracts::{
     paths, rpc, CloseIntention, CreateFeedbackResult, Episode, FeedbackAnchor, FeedbackNote,
     FeedbackSource, FeedbackStatus, GateReport, GateReportRequest, GetFeedback, Intention,
-    IntentionReport, IntentionReportRequest, ListEpisodes, ListFeedback, ListIntentions,
-    ListMemories, Memory, MemoryRef, MemoryReport, MemoryReportRequest, NewFeedback, NewIntention,
-    NewMemory, Pong, ReviewReport, ReviewReportRequest, SleepReport, SleepRequest, StatusUpdate,
+    IntentionReport, IntentionReportRequest, JudgeReport, JudgeRequest, ListEpisodes, ListFeedback,
+    ListIntentions, ListMemories, Memory, MemoryRef, MemoryReport, MemoryReportRequest,
+    NewFeedback, NewIntention, NewMemory, Pong, ReviewReport, ReviewReportRequest, SleepReport,
+    SleepRequest, StatusUpdate,
 };
 
 use crate::episode_hooks::HookKind;
@@ -163,6 +164,13 @@ enum LaterAction {
         id: String,
         #[arg(long)]
         why: Option<String>,
+    },
+    /// Judge now whether fired intentions were done (noesisd also does it
+    /// when idle, once a day).
+    Judge {
+        /// Show the verdicts without recording them.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -514,6 +522,12 @@ fn run_later(action: LaterAction) -> Result<ExitCode> {
                 },
             )?;
             println!("{} done", i.id);
+        }
+        LaterAction::Judge { dry_run } => {
+            let r: JudgeReport = c
+                .with_timeout(std::time::Duration::from_secs(3 * 3600))
+                .call(rpc::INTENTION_JUDGE, &JudgeRequest { dry_run })?;
+            print!("{}", later::render_judge(&r, dry_run));
         }
         LaterAction::Drop { id, why } => {
             let i: Intention = c.call(

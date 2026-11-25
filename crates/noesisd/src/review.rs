@@ -286,7 +286,8 @@ impl ReviewService {
             result: &result,
         };
         let (cmd, answer_on_stdout) =
-            build_review_command(&self.cfg.reviewer, repo, &prompt, &files).map_err(failed)?;
+            build_review_command(&self.cfg.reviewer, repo, &prompt, &files, "NOESIS_REVIEW")
+                .map_err(failed)?;
         let open = |p: &Path| File::create(p).with_context(|| format!("create {}", p.display()));
         let log_file = open(&log_path).map_err(failed)?;
         let stdout = if answer_on_stdout {

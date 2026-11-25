@@ -971,7 +971,7 @@ fn entry<'a>(
         .1
 }
 
-fn slug(repo_id: &str) -> String {
+pub(crate) fn slug(repo_id: &str) -> String {
     repo_id
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
