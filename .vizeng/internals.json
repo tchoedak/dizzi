@@ -904,17 +904,16 @@
         "fails": [
           "errors mapped to ModelError {rate_limit, auth, overload, invalid}; retries bounded and logged"
         ],
-        "notes": "Checklist finding: two external systems in one Adapter. Kept as one node with one module per vendor because they share a trait; split if they diverge. Not built: designed before the code, kept as the plan.",
+        "notes": "Built 2026-11-24: the Anthropic Messages API over raw HTTP behind the Model trait; OpenAI not yet (D5).",
         "paths": [
-          "crates/noesisd/src/model/"
+          "crates/noesis-loop/src/api.rs"
         ]
       },
       "shape": "box",
       "w": 210,
       "h": 100,
       "x": 1629,
-      "y": 576,
-      "status": "proposed"
+      "y": 576
     },
     {
       "id": "c-host-event",
@@ -1013,7 +1012,6 @@
       "id": "agent-loop",
       "label": "AgentLoopOrchestrator",
       "color": "blue",
-      "status": "proposed",
       "group": "phase2",
       "card": {
         "role": "Orchestrator",
@@ -1025,8 +1023,10 @@
           "send HostEvents to noesisd"
         ],
         "paths": [
-          "crates/noesis-agent/src/loop.rs"
-        ]
+          "crates/noesis-loop/src/agent.rs",
+          "crates/noesis-cli/src/run.rs"
+        ],
+        "notes": "Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns, tool dispatch, gate continuations, the background review. Not yet: the workspace header, streaming, interrupts."
       },
       "shape": "box",
       "w": 210,
@@ -1576,6 +1576,66 @@
         ],
         "tests": [
           "crates/noesisd/tests/intentions_e2e.rs"
+        ]
+      }
+    },
+    {
+      "id": "loop-tools",
+      "label": "LoopTools",
+      "color": "blue",
+      "group": "loop",
+      "shape": "box",
+      "card": {
+        "role": "Adapter",
+        "purpose": "The own loop's tools: read, write and edit files inside the workspace, and run shell commands under Seatbelt (D6).",
+        "in": "a tool name and its strict-schema input",
+        "out": "Outcome: result text, error flag, exit code, and the call in Claude Code's shape for episodes",
+        "does": [
+          "refuse paths outside the workspace, symlinks included",
+          "edit only on exactly one match",
+          "kill a command at its timeout",
+          "keep the end of long output"
+        ],
+        "effects": [
+          "filesystem inside the workspace",
+          "process spawn (sandbox-exec /bin/sh)"
+        ],
+        "never": [
+          "write outside the workspace, temporary directories or tool caches when sandboxed",
+          "run bash unconfined off macOS unless --no-sandbox"
+        ],
+        "fails": "any failure -> an error result the model sees",
+        "paths": [
+          "crates/noesis-loop/src/tools.rs"
+        ],
+        "tests": [
+          "crates/noesis-loop/src/tools.rs"
+        ]
+      }
+    },
+    {
+      "id": "loop-transcript",
+      "label": "TranscriptSink",
+      "color": "blue",
+      "group": "loop",
+      "shape": "box",
+      "card": {
+        "role": "Sink",
+        "purpose": "The own loop's session as Claude Code-shaped JSONL, so noesisd's transcript readers work unchanged.",
+        "owns": [
+          "~/.noesis/sessions/<session>.jsonl (0600)"
+        ],
+        "does": [
+          "human prompts as string user entries",
+          "injected text as isMeta entries",
+          "RFC 3339 UTC timestamps noesisd parses"
+        ],
+        "effects": [
+          "append to a file"
+        ],
+        "fails": "write error -> the turn fails loudly",
+        "paths": [
+          "crates/noesis-loop/src/transcript.rs"
         ]
       }
     }
@@ -2196,6 +2256,38 @@
       "to": "fixer-adapter",
       "rel": "calls",
       "label": "read-only judge",
+      "arrow": "end"
+    },
+    {
+      "id": "e-lp1",
+      "from": "agent-loop",
+      "to": "model-adapter",
+      "rel": "calls",
+      "label": "Messages request",
+      "arrow": "end"
+    },
+    {
+      "id": "e-lp2",
+      "from": "agent-loop",
+      "to": "loop-tools",
+      "rel": "calls",
+      "label": "tool call",
+      "arrow": "end"
+    },
+    {
+      "id": "e-lp3",
+      "from": "agent-loop",
+      "to": "loop-transcript",
+      "rel": "writes",
+      "label": "entries",
+      "arrow": "end"
+    },
+    {
+      "id": "e-lp4",
+      "from": "agent-loop",
+      "to": "rpc-client",
+      "rel": "calls",
+      "label": "hook RPCs",
       "arrow": "end"
     }
   ]

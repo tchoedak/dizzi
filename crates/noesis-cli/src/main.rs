@@ -7,6 +7,7 @@ mod eval_review;
 mod hook;
 mod later;
 mod review_hook;
+mod run;
 mod transcript;
 mod util;
 
@@ -53,6 +54,30 @@ enum Cmd {
         session: Option<String>,
         #[arg(long, default_value_t = 20)]
         limit: u32,
+    },
+    /// Noesis's own agent loop (Phase 2 tracer bullet): a REPL in the
+    /// current repo, or one prompt with -p. Calls the Messages API with
+    /// ANTHROPIC_API_KEY, billed per token.
+    Run {
+        /// Run this one prompt, then exit.
+        #[arg(short = 'p', long)]
+        prompt: Option<String>,
+        #[arg(long, default_value = noesis_loop::api::DEFAULT_MODEL)]
+        model: String,
+        /// low, medium, high, xhigh or max.
+        #[arg(long, default_value = noesis_loop::api::DEFAULT_EFFORT)]
+        effort: String,
+        #[arg(long, default_value_t = noesis_loop::api::DEFAULT_MAX_TOKENS)]
+        max_tokens: u32,
+        /// Run shell commands unconfined (required off macOS).
+        #[arg(long)]
+        no_sandbox: bool,
+        /// Do not talk to noesisd: no episodes, gate, memory, intentions or review.
+        #[arg(long)]
+        no_daemon: bool,
+        /// Skip the second-model review after each turn.
+        #[arg(long)]
+        no_review: bool,
     },
     /// Intentions: things to do later in this repo, on a cue.
     Later {
@@ -281,6 +306,25 @@ fn main() -> ExitCode {
         Cmd::Episodes { session, limit } => run_episodes(session, limit),
         Cmd::Memory { action } => run_memory(action),
         Cmd::Later { action } => run_later(action),
+        Cmd::Run {
+            prompt,
+            model,
+            effort,
+            max_tokens,
+            no_sandbox,
+            no_daemon,
+            no_review,
+        } => run_agent(run::RunArgs {
+            prompt,
+            settings: noesis_loop::api::Settings {
+                model,
+                effort,
+                max_tokens,
+            },
+            sandbox: !no_sandbox,
+            daemon: !no_daemon,
+            review: !no_review && !no_daemon,
+        }),
         Cmd::Sleep { days, dry_run } => run_sleep(days, dry_run),
         Cmd::Eval {
             what:
@@ -469,6 +513,18 @@ fn now_secs() -> Result<i64> {
         .duration_since(std::time::UNIX_EPOCH)
         .context("system clock before 1970")?
         .as_secs() as i64)
+}
+
+fn run_agent(args: run::RunArgs) -> Result<ExitCode> {
+    if !matches!(
+        args.settings.effort.as_str(),
+        "low" | "medium" | "high" | "xhigh" | "max"
+    ) {
+        bail!("--effort must be low, medium, high, xhigh or max");
+    }
+    let home = paths::noesis_home()?;
+    let socket = paths::socket_path(&home);
+    run::run(args, &home, socket).map(ExitCode::from)
 }
 
 fn run_eval_intentions(days: u32) -> Result<ExitCode> {

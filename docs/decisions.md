@@ -74,6 +74,8 @@ Covers: 2.x (predictions, evidence-gated done via the stop hook), 3.x/4.x (memor
 
 **Why:** we get ablation data on real work within weeks, and Phase 2 is designed against measured needs rather than guesses.
 
+**Amended 2026-11-24: Phase 2 starts now, as a tracer bullet** ([agent-loop.md](agent-loop.md)). Phase 1 data arrives slowly, about 1 or 2 hooked sessions a day. The spike already shows the host is the limit for 1.1, 8.2, 8.3 and 13.3. So `noesis run` tests the Phase 2 bet directly, on real tasks side by side with Claude Code. Phase 1 keeps running and measuring.
+
 ---
 
 ## D4. Storage - Proposed: SQLite + append-only episode logs
@@ -88,6 +90,8 @@ Covers: 2.x (predictions, evidence-gated done via the stop hook), 3.x/4.x (memor
 
 ## D5. Model providers - Proposed: provider-agnostic from day one
 
+Built so far (2026-11-24): one provider, the Anthropic Messages API over raw HTTP (`crates/noesis-loop/src/api.rs`, behind the `Model` trait). OpenAI comes when the asymmetric pair moves into the loop.
+
 - Our own thin provider trait: messages, tools, streaming, token accounting, cost.
 - First providers: Anthropic and OpenAI (needed for the asymmetric pair, 11.1).
 - Routing is config plus the scoreboard (11.2), never hardcoded model names in logic.
@@ -98,6 +102,7 @@ Covers: 2.x (predictions, evidence-gated done via the stop hook), 3.x/4.x (memor
 
 - **Phase 1:** inherit the host harness's sandbox; Noesis adds the threat layer on top (6.x).
 - **Phase 2:** own OS-level sandbox (Seatbelt / Landlock + seccomp) and one git worktree per deliberative thread (9.2).
+  - Built 2026-11-24: Seatbelt for `noesis run`'s `bash`. Writes are allowed only in the workspace, temporary directories and tool caches. Linux refuses to run without `--no-sandbox` until Landlock is built.
 
 ---
 
