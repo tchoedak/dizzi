@@ -510,11 +510,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "noesis-bench"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "noesis-cli"
 version = "0.0.1"
 dependencies = [
  "anyhow",
  "clap",
+ "noesis-bench",
  "noesis-client",
  "noesis-contracts",
  "noesis-episodes",

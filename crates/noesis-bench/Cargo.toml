@@ -1,0 +1,15 @@
+[package]
+name = "noesis-bench"
+description = "Pure rules for noesis's ablation runner (D9): tasks from git history, the prompt, run metrics and the report"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

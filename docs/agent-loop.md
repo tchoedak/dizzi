@@ -33,6 +33,7 @@ A tracer bullet tests the Phase 2 bet directly: is noesis's own loop good enough
 ### The loop
 
 - **The request.** Default model `claude-opus-5-5` with adaptive thinking and effort `high`, `max_tokens` 16000, non-streaming. Prompt caching is automatic (`cache_control` on the request). `fallbacks: "default"` is set for the models that support it, so a policy decline is retried on a fallback model chosen by category.
+- **The repository's instructions.** The system prompt carries the workspace's `AGENTS.md` (else `CLAUDE.md`), with lines that are only `@<path>` replaced by that file, cut at 20,000 characters, as Claude Code and Codex read them.
 - **History is append-only.** The model's content goes back exactly as it came, thinking blocks included. That's what preserved thinking requires.
 - **`tool_use`.** The loop runs each call, then sends back all results in one user message. Context noesisd adds after a call (a surprise, a memory, an intention) follows them as text.
 - **`max_tokens` with a call in it.** The calls are not run; each gets an error result asking the model to retry in smaller steps.

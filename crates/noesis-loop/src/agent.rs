@@ -31,6 +31,43 @@ Work like a careful senior engineer:
 - If the request is ambiguous in a way that changes the work, ask before starting.
 - End your turn with a short report: what you changed, what you ran and its result, and anything left open.";
 
+/// Characters of a repository's agent instructions put in the system prompt.
+pub const MAX_INSTRUCTIONS_CHARS: usize = 20_000;
+
+/// The repository's instructions for agents, as Claude Code and Codex read
+/// them: `AGENTS.md`, else `CLAUDE.md`, at the workspace root. A line that is
+/// only `@<path>` is replaced by that file, one level deep. A file that cannot
+/// be read is named in place of its content, not skipped silently.
+pub fn project_instructions(root: &std::path::Path) -> Option<(String, String)> {
+    let name = ["AGENTS.md", "CLAUDE.md"]
+        .into_iter()
+        .find(|n| root.join(n).is_file())?;
+    let text = std::fs::read_to_string(root.join(name)).ok()?;
+    let mut out = String::new();
+    for line in text.lines() {
+        match line
+            .trim()
+            .strip_prefix('@')
+            .filter(|p| !p.is_empty() && !p.contains(' '))
+        {
+            Some(include) => match std::fs::read_to_string(root.join(include)) {
+                Ok(t) => out.push_str(&t),
+                Err(e) => out.push_str(&format!("[{include} could not be read: {e}]")),
+            },
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    let total = out.chars().count();
+    if total > MAX_INSTRUCTIONS_CHARS {
+        out = out.chars().take(MAX_INSTRUCTIONS_CHARS).collect();
+        out.push_str(&format!(
+            "\n[cut at {MAX_INSTRUCTIONS_CHARS} of {total} characters; read {name} for the rest]"
+        ));
+    }
+    Some((name.to_string(), out))
+}
+
 /// Where a turn's input came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Origin {
@@ -93,6 +130,11 @@ impl Agent {
             "{BASE_SYSTEM}\n\nThe workspace root is {}.",
             workspace.root.display()
         );
+        if let Some((name, text)) = project_instructions(&workspace.root) {
+            system.push_str(&format!(
+                "\n\nThe repository's instructions for agents ({name}):\n\n{text}"
+            ));
+        }
         if let Some(c) = context {
             system.push_str("\n\n");
             system.push_str(&c);
@@ -786,5 +828,60 @@ mod tests {
         assert!(
             t.contains("\"subtype\":\"noesis_gated\"") && t.contains("\"rule\":\"repeat-read\"")
         );
+    }
+
+    #[test]
+    fn the_repos_agent_instructions_go_in_the_system_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(project_instructions(dir.path()), None);
+        std::fs::write(dir.path().join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
+        std::fs::write(
+            dir.path().join("AGENTS.md"),
+            "Run `make test`.\n@docs/style.md\n@gone.md\n",
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join("docs")).unwrap();
+        std::fs::write(dir.path().join("docs/style.md"), "No em dashes.").unwrap();
+        let (name, text) = project_instructions(dir.path()).unwrap();
+        assert_eq!(name, "AGENTS.md");
+        assert!(
+            text.contains("Run `make test`.") && text.contains("No em dashes."),
+            "{text}"
+        );
+        assert!(text.contains("[gone.md could not be read"), "{text}");
+        std::fs::remove_file(dir.path().join("AGENTS.md")).unwrap();
+        std::fs::write(
+            dir.path().join("AGENTS.md"),
+            "x".repeat(MAX_INSTRUCTIONS_CHARS + 10),
+        )
+        .unwrap();
+        let (_, text) = project_instructions(dir.path()).unwrap();
+        assert!(
+            text.ends_with("read AGENTS.md for the rest]"),
+            "{}",
+            &text[text.len() - 80..]
+        );
+
+        let model = Scripted::new(vec![reply(
+            "end_turn",
+            json!([{"type": "text", "text": "ok"}]),
+        )]);
+        let (_d, mut a) = agent(model.clone(), Arc::new(Recorder::default()));
+        std::fs::write(a.workspace.root.join("AGENTS.md"), "Use uv.").unwrap();
+        // Read at session start: a fresh agent in this workspace sees it.
+        let ws = Workspace::new(&a.workspace.root, false).unwrap();
+        let b = Agent::new(
+            model.clone(),
+            Arc::new(Recorder::default()),
+            ws,
+            Settings::default(),
+            &_d.path().join("t2"),
+            Box::new(std::io::sink()),
+        )
+        .unwrap();
+        assert!(b
+            .system
+            .contains("The repository's instructions for agents (AGENTS.md):\n\nUse uv."));
+        a.turn("hi", Origin::Human).unwrap();
     }
 }

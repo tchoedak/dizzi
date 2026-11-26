@@ -632,3 +632,21 @@ does: human prompts as string user entries; injected text as isMeta entries; RFC
 effects: append to a file
 fails: write error -> the turn fails loudly
 paths: crates/noesis-loop/src/transcript.rs
+
+## BenchRunner [Orchestrator]
+group: bench
+purpose: The ablation runner (D9): turn a repository's history into screened tasks, run each with every arm, record and report (docs/bench.md).
+does: clone the repository; never touch the human's checkout; screen commits: the suite fails at the start, passes at the commit twice; run each (task, arm, repeat) in its own worktree, with a budget and a time limit; score: the suite passes and no existing test file changed
+effects: git clones and worktrees under ~/.noesis/bench; runs noesis run and claude as child processes; appends bench/results.jsonl
+fails: an arm that cannot run -> outcome error, kept apart from task failures; a damaged transcript -> error, never a cheap run
+paths: crates/noesis-cli/src/bench.rs
+tests: crates/noesis-cli/tests/bench.rs
+-> calls BenchRules (select, prompt, metrics)
+-> calls AgentLoopOrchestrator (noesis run -p)
+
+## BenchRules [Transform]
+group: bench
+purpose: Pure rules for the runner: which commits make tasks, the prompt every arm gets, run metrics from transcripts and Claude Code's JSON, the per-arm and paired report.
+effects: none
+paths: crates/noesis-bench/src
+tests: crates/noesis-bench/src
