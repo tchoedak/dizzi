@@ -236,6 +236,7 @@ EOF"#;
     assert_eq!(headers["anthropic-version"], "2026-10-21");
     assert_eq!(headers["x-api-key"], "test-key");
     assert!(headers["anthropic-beta"].contains("server-side-fallback"));
+    assert!(headers["anthropic-beta"].contains("mid-conversation-system-clear-at"));
     let system = first["system"][0]["text"].as_str().unwrap();
     assert!(
         system.contains("predict:") && system.contains("later:"),
@@ -244,18 +245,39 @@ EOF"#;
     // The gate's feedback reached the model, and the thinking block went
     // back unchanged.
     let third = seen[2].1["messages"].as_array().unwrap();
-    assert_eq!(third[1]["content"][0]["signature"], "sig");
-    assert!(third.last().unwrap()["content"][0]["text"]
+    assert_eq!(third[2]["content"][0]["signature"], "sig");
+    assert!(third[third.len() - 2]["content"][0]["text"]
         .as_str()
         .unwrap()
         .contains("Stop hook feedback (noesis evidence gate)"));
+    // Every request ends with the workspace header, rendered from what the
+    // loop saw: the gate's request knows the edit and no check yet.
+    let header = |i: usize| {
+        let last = seen[i].1["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            (last["role"].as_str(), last["clear_at"].as_str()),
+            (Some("system"), Some("next_user_message"))
+        );
+        last["content"].as_str().unwrap().to_string()
+    };
+    let h = header(2);
+    assert!(h.contains("goal: add a library with f"), "{h}");
+    assert!(
+        h.contains("evidence: code changed since the last passing check"),
+        "{h}"
+    );
+    assert!(h.contains("sandbox: OFF") && h.contains("git: "), "{h}");
+    let h = header(4);
+    assert!(h.contains("now: answering a second model's review"), "{h}");
+    assert!(h.contains("last check: `make test` passed"), "{h}");
     // The review's findings started the last turn.
-    let last = seen[4].1["messages"]
-        .as_array()
-        .unwrap()
-        .last()
-        .unwrap()
-        .clone();
+    let msgs = seen[4].1["messages"].as_array().unwrap();
+    let last = msgs[msgs.len() - 2].clone();
     assert!(
         last["content"][0]["text"]
             .as_str()
@@ -348,5 +370,6 @@ fn the_repl_reads_prompts_until_exit_and_runs_without_a_daemon() {
         "the blank line is skipped and nothing after /exit is sent"
     );
     // The second request carries the whole conversation.
-    assert_eq!(seen[1].1["messages"].as_array().unwrap().len(), 3);
+    // prompt, header, reply, prompt, header
+    assert_eq!(seen[1].1["messages"].as_array().unwrap().len(), 5);
 }

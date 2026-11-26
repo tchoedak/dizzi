@@ -1,6 +1,6 @@
 # Noesis's own agent loop (Phase 2, tracer bullet)
 
-Status: **tracer bullet built 2026-11-24**: `noesis run`. Next: the workspace header (section 5).
+Status: **tracer bullet built 2026-11-24**: `noesis run`. The workspace header (section 5) was added 2026-11-25.
 Decision: [D3](decisions.md#d3-phasing-host-inside-existing-harnesses-first---accepted) was amended on 2026-11-24 to start Phase 2 now, as a tracer bullet judged on real tasks. Before, it waited for Phase 1 data.
 
 ## Why now
@@ -26,6 +26,7 @@ A tracer bullet tests the Phase 2 bet directly: is noesis's own loop good enough
 | TranscriptSink | `crates/noesis-loop/src/transcript.rs` | `~/.noesis/sessions/<session>.jsonl`, mode 0600, in Claude Code's shape, so noesisd's readers (predictions, prompts, sleep, the reports) work unchanged. Injected text is `isMeta`. Each response is recorded with the model that answered, its stop reason and its usage, so a report can price a session. |
 | Harness | `crates/noesis-loop/src/harness.rs` | noesisd over the same RPCs the hooks send. |
 | AgentLoop | `crates/noesis-loop/src/agent.rs` | The turn loop. |
+| WorkspaceHeader | `crates/noesis-loop/src/header.rs` | The header's ledger and renderer (pure), and the git read for its body state (section 5). |
 | REPL | `crates/noesis-cli/src/run.rs` | Input, background review, cost lines. |
 
 ### The loop
@@ -38,6 +39,7 @@ A tracer bullet tests the Phase 2 bet directly: is noesis's own loop good enough
 - **End of turn.** The loop asks noesisd's gate whether the turn may stop.
   - A block comes back to the model as "Stop hook feedback", and the next stop carries `stop_hook_active`, as in Claude Code.
   - After the turn, it goes to `review.turn` in the background. Findings start a continuation with `stop_hook_active`, and that turn also goes to review, which is how noesisd links it as the fix turn.
+- **The workspace header.** Before every request the loop renders the header and adds it after the last user message (section 5).
 - **Cost.** Each turn prints tokens (input, cache reads and writes, output) and an estimate in dollars at list price, for the turn and for the session.
 
 ### Not in the tracer bullet
@@ -61,6 +63,37 @@ The tracer bullet stays if, on real tasks the human brings, it can work through 
 
 This is recorded per task by hand to start with; an eval runner (D9) comes once there are enough tasks.
 
-## 5. Next: the workspace header (1.1)
+## 5. The workspace header (1.1, 1.4, 12.3)
 
-The first mechanism only an own loop can have: each request carries a compact header rendered from the session's state, rather than letting old tool output pile up in the history. The design comes next. Preserved thinking requires the history to stay append-only, so the header has to come as a mid-conversation system message, not as an edit to earlier turns.
+Decided 2026-11-25: the header is added **without pruning**. Old tool output stays in the history, so the header does not shrink context; it tests one question, whether a compact, fresh statement of the session's state keeps the model on track. Dropping old tool results (a nap, 13.3) was set aside: it would cost the prompt cache and the earlier thinking on every nap.
+
+### What it says
+
+Rendered fresh before every model request from what the loop observed, never accumulated, and hard-capped at 1500 characters (1.4); long items are cut, never allowed to grow it.
+
+| Line | From |
+|---|---|
+| `goal` | The current turn's human prompt. A review's wake keeps the human's goal and adds `now: answering a second model's review`. |
+| `session began with` | The session's first prompt, from the second turn on. |
+| `turn · request · context` | The turn and request count, and the last request's input size (input plus cache reads and writes): the session's fatigue. |
+| `edited this session` | Files changed through `write_file` and `edit_file`, newest first, 8 shown. |
+| `last check` | The last check command (a test, build, lint or type check, by the evidence gate's classifier), how it ended and how many requests ago. A piped check is judged by its output, as the gate does; if the output says neither, it is `unclear`. |
+| `evidence` | Whether the last code edit is covered by a passing check after it. Prose edits do not count, as in the gate. |
+| `git`, `sandbox` | Body state (12.3): branch and ahead/behind, changed and untracked counts, or why git could not say; the sandbox mode. |
+
+### How it is sent
+
+- **A turn-scoped system message.** The header is `{"role": "system", "clear_at": "next_user_message", "content": ...}` after the last user message (beta `mid-conversation-system-clear-at-2026-08-21`). The model sees only the newest copy. Earlier copies stay in the history byte for byte, so it stays append-only, the cache keeps matching and earlier thinking stays valid; a cleared copy costs no input tokens.
+- **Models without it** (Claude Sonnet 5 and older) get the header as a text block at the end of the user message instead. Those copies do render and cost tokens, which is the documented fallback.
+- **A failed request.** A system message cannot be followed by a user message, so a header whose request failed is removed before the next prompt. No response was made with it in view, so nothing depends on it.
+- **The transcript** records each header as a `system` entry (`subtype: noesis_header`), which no reader takes for a prompt.
+- **Ablation:** `noesis run --no-header`.
+
+### How it is judged
+
+With the rest of the tracer bullet (section "How it is judged"): on real tasks, the same task with and without `--no-header`, comparing completion, corrections and cost. The header's own cost is small by construction, since only one copy renders per request.
+
+### Not yet
+
+- noesisd's state in the header: open predictions, due intentions, active memories. noesisd still adds those as text after tool results.
+- Hypotheses and parent intent beyond the session's first prompt (1.1), which need the model to state them.

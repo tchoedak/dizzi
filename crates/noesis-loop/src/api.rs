@@ -11,6 +11,9 @@ pub const API_VERSION: &str = "2026-10-21";
 /// Refusal fallbacks: on a policy decline the API reruns the request on a
 /// fallback model it picks by category.
 pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
+/// Turn-scoped system messages (`clear_at: "next_user_message"`), which
+/// carry the workspace header.
+pub const CLEAR_AT_BETA: &str = "mid-conversation-system-clear-at-2026-08-21";
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 pub const DEFAULT_EFFORT: &str = "high";
 /// Non-streaming requests: large enough not to cut a turn off, small enough
@@ -49,6 +52,23 @@ pub fn supports_fallbacks(model: &str) -> bool {
             | "claude-opus-5-5"
             | "claude-opus-5"
             | "claude-sonnet-5-5"
+    )
+}
+
+/// Models that accept `role: "system"` messages in `messages`, and with the
+/// beta, `clear_at`. Elsewhere the header goes as a text block in the user
+/// message, as the API docs advise.
+pub fn supports_turn_scoped_system(model: &str) -> bool {
+    matches!(
+        model,
+        "claude-fable-5-2"
+            | "claude-fable-5-1"
+            | "claude-fable-5"
+            | "claude-opus-5-5"
+            | "claude-opus-5"
+            | "claude-opus-4-8"
+            | "claude-sonnet-5-5"
+            | "claude-haiku-5-5"
     )
 }
 
@@ -110,7 +130,10 @@ impl Model for Anthropic {
                 .set("content-type", "application/json")
                 .set("x-api-key", &self.key)
                 .set("anthropic-version", API_VERSION)
-                .set("anthropic-beta", FALLBACK_BETA)
+                .set(
+                    "anthropic-beta",
+                    &format!("{FALLBACK_BETA},{CLEAR_AT_BETA}"),
+                )
                 .send_json(body.clone());
             let wait = match res {
                 Ok(r) => return r.into_json::<Value>().context("read the API response"),
@@ -218,6 +241,8 @@ mod tests {
         assert!(request(&haiku, "s", &tools, &msgs)
             .get("fallbacks")
             .is_none());
+        assert!(supports_turn_scoped_system("claude-opus-5-5"));
+        assert!(!supports_turn_scoped_system("claude-sonnet-5"));
     }
 
     #[test]

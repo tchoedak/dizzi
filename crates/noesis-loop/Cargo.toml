@@ -11,13 +11,13 @@ rust-version.workspace = true
 anyhow.workspace = true
 noesis-client.workspace = true
 noesis-contracts.workspace = true
+noesis-episodes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ureq = { version = "2", features = ["json"] }
 uuid.workspace = true
 
 [dev-dependencies]
-noesis-episodes.workspace = true
 tempfile.workspace = true
 
 [lints]
