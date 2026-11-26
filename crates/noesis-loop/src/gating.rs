@@ -533,6 +533,33 @@ mod tests {
     }
 
     #[test]
+    fn a_new_diagnostic_survives_when_the_rerun_fold_is_not_worth_it() {
+        // A small rerun: folding saves under MIN_SAVING, so the gate falls
+        // back to the flood pass. The new diagnostic is not near-identical
+        // to its neighbours, so it is kept.
+        let mut g = OutputGate::default();
+        let mut before: String = (0..30).map(|i| format!("chunk {i} done\n")).collect();
+        before.push_str("summary: ok\n[exit 0]");
+        let after = before.replace(
+            "chunk 29 done\n",
+            "chunk 29 done\nwarning: disk almost full on /dev/disk3\n",
+        );
+        g.admit(1, "bash", &bash("./sync.sh"), None, &before, false);
+        let a = g.admit(2, "bash", &bash("./sync.sh"), None, &after, false);
+        assert!(
+            a.content
+                .contains("warning: disk almost full on /dev/disk3"),
+            "{}",
+            a.content
+        );
+        assert!(
+            a.content.ends_with("summary: ok\n[exit 0]"),
+            "{}",
+            a.content
+        );
+    }
+
+    #[test]
     fn terminal_control_is_stripped() {
         assert_eq!(
             strip_terminal("\x1b[32mok\x1b[0m\n10%\r50%\r100%\nend\r\n"),
