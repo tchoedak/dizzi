@@ -30,11 +30,12 @@ pub fn definitions() -> Value {
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["path", "offset", "limit"],
+                "required": ["path", "offset", "limit", "full_output"],
                 "properties": {
                     "path": {"type": "string", "description": "Path relative to the workspace root, or absolute inside it."},
                     "offset": {"type": ["integer", "null"], "description": "First line to read, 1-based; null for the start."},
-                    "limit": {"type": ["integer", "null"], "description": "Lines to read; null for up to 2000."}
+                    "limit": {"type": ["integer", "null"], "description": "Lines to read; null for up to 2000."},
+                    "full_output": {"type": ["boolean", "null"], "description": "true to see the whole output; null lets noesis fold what you have already seen (an unchanged reread, the unchanged lines of a rerun)."}
                 }
             }
         },
@@ -74,10 +75,11 @@ pub fn definitions() -> Value {
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["command", "timeout_secs"],
+                "required": ["command", "timeout_secs", "full_output"],
                 "properties": {
                     "command": {"type": "string"},
-                    "timeout_secs": {"type": ["integer", "null"], "description": "Seconds before the command is killed; null for 120, at most 600."}
+                    "timeout_secs": {"type": ["integer", "null"], "description": "Seconds before the command is killed; null for 120, at most 600."},
+                    "full_output": {"type": ["boolean", "null"], "description": "true to see the whole output; null lets noesis fold what you have already seen (an unchanged reread, the unchanged lines of a rerun)."}
                 }
             }
         }

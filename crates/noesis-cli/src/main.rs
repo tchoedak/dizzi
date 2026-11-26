@@ -82,6 +82,10 @@ enum Cmd {
         /// header's ablation).
         #[arg(long)]
         no_header: bool,
+        /// Pass every tool output to the model whole (the output gate's
+        /// ablation).
+        #[arg(long)]
+        no_gating: bool,
     },
     /// Intentions: things to do later in this repo, on a cue.
     Later {
@@ -319,6 +323,7 @@ fn main() -> ExitCode {
             no_daemon,
             no_review,
             no_header,
+            no_gating,
         } => run_agent(run::RunArgs {
             prompt,
             settings: noesis_loop::api::Settings {
@@ -330,6 +335,7 @@ fn main() -> ExitCode {
             daemon: !no_daemon,
             review: !no_review && !no_daemon,
             header: !no_header,
+            gating: !no_gating,
         }),
         Cmd::Sleep { days, dry_run } => run_sleep(days, dry_run),
         Cmd::Eval {

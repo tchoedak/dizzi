@@ -11,6 +11,7 @@ use noesis_contracts::{ReviewRequested, SessionStarted, StopRequested, ToolEnded
 use serde_json::{json, Value};
 
 use crate::api::{request, supports_turn_scoped_system, Model, Settings, Usage};
+use crate::gating::OutputGate;
 use crate::harness::Harness;
 use crate::header::{self, Body, Ledger};
 use crate::tools::{definitions, Workspace};
@@ -67,6 +68,10 @@ pub struct Agent {
     /// Send the workspace header before each request (1.1). The ablation
     /// flag: `noesis run --no-header`.
     pub header: bool,
+    /// What of each tool output enters the conversation (8.2, 8.3).
+    pub gate: OutputGate,
+    /// The ablation flag: `noesis run --no-gating`.
+    pub gating: bool,
 }
 
 impl Agent {
@@ -106,6 +111,8 @@ impl Agent {
             out,
             ledger: Ledger::default(),
             header: true,
+            gate: OutputGate::default(),
+            gating: true,
         })
     }
 
@@ -380,8 +387,30 @@ impl Agent {
             transcript_path: Some(self.transcript.path().display().to_string()),
             host: Some("noesis".into()),
         });
+        // The gate changes only the model's copy: noesisd and the header
+        // saw the raw output above.
+        let content = if self.gating {
+            let file = o.host_input["file_path"].as_str();
+            let a = self
+                .gate
+                .admit(self.ledger.step, name, input, file, &o.content, o.is_error);
+            if let Some(rule) = a.rule {
+                if let Err(e) = self.transcript.gated(
+                    prompt_id,
+                    &id,
+                    rule.as_str(),
+                    o.content.chars().count(),
+                    a.content.chars().count(),
+                ) {
+                    self.say(&format!("noesis: could not record a gated output: {e:#}"));
+                }
+            }
+            a.content
+        } else {
+            o.content.clone()
+        };
         (
-            json!({"type": "tool_result", "tool_use_id": id, "content": o.content, "is_error": o.is_error}),
+            json!({"type": "tool_result", "tool_use_id": id, "content": content, "is_error": o.is_error}),
             note,
         )
     }
@@ -704,5 +733,58 @@ mod tests {
         let msgs = seen[1]["messages"].as_array().unwrap();
         assert!(msgs.iter().all(|m| m["role"] == "user"), "{msgs:?}");
         assert_eq!(msgs.len(), 2);
+    }
+
+    #[test]
+    fn the_gate_folds_the_models_copy_of_a_reread_but_noesisd_sees_it_raw() {
+        let read = |id: &str| {
+            reply(
+                "tool_use",
+                json!([{"type": "tool_use", "id": id, "name": "read_file",
+                "input": {"path": "big.rs", "offset": null, "limit": null, "full_output": null}}]),
+            )
+        };
+        let model = Scripted::new(vec![
+            read("t1"),
+            read("t2"),
+            reply("end_turn", json!([{"type": "text", "text": "Read it."}])),
+            read("t3"),
+            reply("end_turn", json!([{"type": "text", "text": "Again."}])),
+        ]);
+        let harness = Arc::new(Recorder::default());
+        let (_d, mut a) = agent(model.clone(), harness.clone());
+        std::fs::write(a.workspace.root.join("big.rs"), "fn f() {}\n".repeat(100)).unwrap();
+        a.turn("read big.rs twice", Origin::Human).unwrap();
+        a.gating = false;
+        a.turn("and once more", Origin::Human).unwrap();
+        let seen = model.seen.lock().unwrap();
+        let result = |req: usize| {
+            let msgs = seen[req]["messages"].as_array().unwrap();
+            msgs[msgs.len() - 2]["content"][0]["content"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(
+            result(1).contains("fn f() {}"),
+            "the first read passes whole"
+        );
+        assert!(
+            result(2).starts_with("[unchanged since you read this file (1 request ago)"),
+            "{}",
+            result(2)
+        );
+        // --no-gating: the third read passes whole.
+        assert!(result(4).contains("fn f() {}"));
+        let tools = harness.tools.lock().unwrap();
+        assert!(
+            tools[1].output_tail.contains("fn f() {}"),
+            "noesisd gets the raw output"
+        );
+        assert_eq!(a.gate.stats.gated_calls, 1);
+        let t = std::fs::read_to_string(a.transcript_path()).unwrap();
+        assert!(
+            t.contains("\"subtype\":\"noesis_gated\"") && t.contains("\"rule\":\"repeat-read\"")
+        );
     }
 }

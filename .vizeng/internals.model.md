@@ -374,9 +374,9 @@ group: phase2
 purpose: Phase 2 own agent loop: rebuild workspace each turn, run frame and fine models (1.x, 11.x).
 does: render WorkspaceHeader; gate tool output; call frame and fine models; send HostEvents to noesisd
 paths: crates/noesis-loop/src/agent.rs; crates/noesis-cli/src/run.rs
-notes: Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns, tool dispatch, gate continuations, the background review; the workspace header added 2026-11-25. Not yet: tool-output gating, streaming, interrupts.
+notes: Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns, tool dispatch, gate continuations, the background review; the workspace header and the output gate added 2026-11-25. Not yet: streaming, interrupts.
 -> calls WorkspaceHeaderTransform (Ledger -> header)
--> calls ToolOutputHabituationTransform (tool output) [weak]
+-> calls OutputGatePolicy (raw output -> admitted)
 -> calls ModelProviderAdapter (frame + fine) [weak]
 -> calls DaemonRpcClientAdapter (HostEvent) [weak]
 -> calls ModelProviderAdapter (Messages request)
@@ -396,10 +396,17 @@ paths: crates/noesis-loop/src/header.rs
 tests: crates/noesis-loop/src/header.rs; crates/noesis-loop/src/agent.rs; crates/noesisd/tests/run_e2e.rs
 notes: Built 2026-11-25 without pruning (docs/agent-loop.md section 5): sent as a turn-scoped system message so only the newest copy renders. Ablation: noesis run --no-header.
 
-## ToolOutputHabituationTransform [Transform] (proposed)
+## OutputGatePolicy [Policy]
 group: phase2
-purpose: Diff tool output against the previous run, drop unchanged parts, collapse traces (8.2, 8.3).
-paths: crates/noesis-agent/src/habituation.rs
+purpose: Decide what of each tool output enters the conversation (8.2 sensory gating, 8.3 habituation).
+does: unchanged reread -> pointer to the earlier read; rerun -> only lines changed from the previous run, plus its last lines; flood of near-identical lines -> first and last; strip terminal control
+never: gate what noesisd, the evidence gate or the header see; fold anything the model has not been shown (the history is never pruned)
+in: the call, its resolved file, its raw output
+out: Admitted: the model's copy and the rule that changed it
+effects: none: pure, with session memory of what was shown
+paths: crates/noesis-loop/src/gating.rs
+tests: crates/noesis-loop/src/gating.rs; crates/noesis-loop/src/agent.rs
+notes: Built 2026-11-25 (docs/agent-loop.md section 6). Not yet: stack traces collapsed to novel frames. Ablation: noesis run --no-gating; per call full_output: true.
 
 ## TraceViewerEntry [Entry] (proposed)
 group: feedback

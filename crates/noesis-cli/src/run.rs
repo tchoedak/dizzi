@@ -14,6 +14,7 @@ use anyhow::{Context, Result};
 use noesis_client::DaemonClient;
 use noesis_loop::agent::{Agent, Origin, TurnEnd};
 use noesis_loop::api::{Anthropic, Settings, Usage};
+use noesis_loop::gating::GateStats;
 use noesis_loop::harness::{Daemon, Detached, Harness};
 use noesis_loop::tools::Workspace;
 
@@ -27,6 +28,7 @@ pub struct RunArgs {
     pub daemon: bool,
     pub review: bool,
     pub header: bool,
+    pub gating: bool,
 }
 
 enum Input {
@@ -71,6 +73,18 @@ pub fn cost_line(turn: &Usage, total: &Usage, model: &str) -> String {
     )
 }
 
+/// Tool output produced and admitted this session (the 8.2 metric), shown
+/// once the gate has changed something.
+pub fn gate_line(s: &GateStats) -> Option<String> {
+    (s.gated_calls > 0).then(|| {
+        let pct = 100.0 * (1.0 - s.admitted as f64 / s.raw.max(1) as f64);
+        format!(
+            "[tool output: {} of {} chars admitted ({pct:.0}% held back), {} calls gated]",
+            s.admitted, s.raw, s.gated_calls
+        )
+    })
+}
+
 pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     let cwd = std::env::current_dir().context("current directory")?;
     let workspace = Workspace::new(&workspace_root(&cwd), args.sandbox)?;
@@ -89,13 +103,15 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         Box::new(std::io::stdout()),
     )?;
     agent.header = args.header;
+    agent.gating = args.gating;
     eprintln!(
-        "noesis run · {} · effort {} · {} · sandbox {} · header {} · transcript {}",
+        "noesis run · {} · effort {} · {} · sandbox {} · header {} · gating {} · transcript {}",
         agent.settings.model,
         agent.settings.effort,
         agent.workspace.root.display(),
         if args.sandbox { "on" } else { "OFF" },
         if args.header { "on" } else { "off" },
+        if args.gating { "on" } else { "off" },
         agent.transcript_path().display()
     );
 
@@ -105,6 +121,9 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
             "{}",
             cost_line(&end.usage, &agent.total, &agent.settings.model)
         );
+        if let Some(g) = gate_line(&agent.gate.stats) {
+            eprintln!("{g}");
+        }
         let first = end.stop_reason.clone();
         // Every turn goes to review: noesisd reviews the human's turns and
         // links a woken one to the review that woke it.
@@ -124,6 +143,9 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
                     "{}",
                     cost_line(&end.usage, &agent.total, &agent.settings.model)
                 );
+                if let Some(g) = gate_line(&agent.gate.stats) {
+                    eprintln!("{g}");
+                }
             }
         }
         return Ok(if first == "refusal" { 3 } else { 0 });
@@ -176,6 +198,9 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
             "{}",
             cost_line(&end.usage, &agent.total, &agent.settings.model)
         );
+        if let Some(g) = gate_line(&agent.gate.stats) {
+            eprintln!("{g}");
+        }
         if args.review {
             let harness = agent.harness();
             let req = agent.review_request(&end, &origin);
@@ -213,6 +238,16 @@ mod tests {
             "{line}"
         );
         assert!(cost_line(&u, &u, "other").contains("price unknown"));
+        assert_eq!(gate_line(&GateStats::default()), None);
+        let g = GateStats {
+            raw: 40_000,
+            admitted: 10_000,
+            gated_calls: 3,
+        };
+        assert_eq!(
+            gate_line(&g).unwrap(),
+            "[tool output: 10000 of 40000 chars admitted (75% held back), 3 calls gated]"
+        );
     }
 
     #[test]

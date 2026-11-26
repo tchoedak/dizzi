@@ -4,6 +4,7 @@
 
 pub mod agent;
 pub mod api;
+pub mod gating;
 pub mod harness;
 pub mod header;
 pub mod tools;
