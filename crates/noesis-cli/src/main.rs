@@ -1,5 +1,6 @@
 //! `noesis`: CliEntry, HookEntry and (later) McpToolEntry.
 
+mod bench;
 mod episode_hooks;
 mod eval;
 mod eval_memory;
@@ -86,6 +87,12 @@ enum Cmd {
         /// ablation).
         #[arg(long)]
         no_gating: bool,
+    },
+    /// The ablation runner (D9, docs/bench.md): tasks from git history, run
+    /// by each arm, compared.
+    Bench {
+        #[command(subcommand)]
+        action: BenchCmd,
     },
     /// Intentions: things to do later in this repo, on a cue.
     Later {
@@ -337,6 +344,7 @@ fn main() -> ExitCode {
             header: !no_header,
             gating: !no_gating,
         }),
+        Cmd::Bench { action } => run_bench(action),
         Cmd::Sleep { days, dry_run } => run_sleep(days, dry_run),
         Cmd::Eval {
             what:
@@ -525,6 +533,131 @@ fn now_secs() -> Result<i64> {
         .duration_since(std::time::UNIX_EPOCH)
         .context("system clock before 1970")?
         .as_secs() as i64)
+}
+
+#[derive(Subcommand)]
+enum BenchCmd {
+    /// Turn a repository's history into screened tasks. Clones it into
+    /// ~/.noesis/bench/repos; the checkout given is only read.
+    Mine {
+        /// The repository to read (a local checkout).
+        source: PathBuf,
+        /// Path prefixes that hold tests (repeatable), e.g. tests/unit/.
+        #[arg(long = "tests", required = true)]
+        tests: Vec<String>,
+        /// Path prefixes that hold code (repeatable), e.g. src/.
+        #[arg(long = "code", required = true)]
+        code: Vec<String>,
+        /// The whole suite, run from the repository root.
+        #[arg(long)]
+        test_cmd: String,
+        /// Name for the clone and its tasks (default: the directory name).
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        max_tasks: usize,
+        /// Commits changing more lines of code are left out.
+        #[arg(long, default_value_t = 400)]
+        max_code_lines: u32,
+    },
+    /// Run every task with every arm, skipping runs already recorded.
+    Run {
+        /// Only this repository's tasks.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Only these task ids (repeatable).
+        #[arg(long = "task")]
+        tasks: Vec<String>,
+        /// Comma-separated: full, no-header, no-gating, claude.
+        #[arg(long, default_value = "full,no-header,no-gating,claude")]
+        arms: String,
+        #[arg(long, default_value_t = 2)]
+        repeats: u32,
+        /// Runs at a time.
+        #[arg(long, default_value_t = 3)]
+        jobs: usize,
+        /// Stop starting runs once the noesis run arms have spent this many
+        /// dollars at list price in this invocation.
+        #[arg(long, default_value_t = 25.0)]
+        max_cost: f64,
+        /// Minutes before a run is stopped.
+        #[arg(long, default_value_t = 20)]
+        timeout_mins: u64,
+        #[arg(long, default_value = noesis_loop::api::DEFAULT_MODEL)]
+        model: String,
+        /// Run the noesis run arms' shell commands unconfined (required off
+        /// macOS).
+        #[arg(long)]
+        no_sandbox: bool,
+    },
+    /// The comparison of the recorded runs, as markdown.
+    Report,
+}
+
+fn run_bench(action: BenchCmd) -> Result<ExitCode> {
+    let b = bench::Bench::new(&paths::noesis_home()?);
+    match action {
+        BenchCmd::Mine {
+            source,
+            tests,
+            code,
+            test_cmd,
+            name,
+            max_tasks,
+            max_code_lines,
+        } => bench::mine(
+            &b,
+            &bench::MineArgs {
+                source,
+                name,
+                layout: noesis_bench::task::Layout {
+                    tests,
+                    code,
+                    max_code_lines,
+                },
+                test_cmd,
+                max_tasks,
+            },
+        )?,
+        BenchCmd::Run {
+            repo,
+            tasks,
+            arms,
+            repeats,
+            jobs,
+            max_cost,
+            timeout_mins,
+            model,
+            no_sandbox,
+        } => {
+            let arms = arms
+                .split(',')
+                .map(|a| {
+                    noesis_bench::record::Arm::parse(a.trim())
+                        .with_context(|| format!("unknown arm {a:?}"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            bench::run(
+                &b,
+                bench::RunArgs {
+                    repo,
+                    tasks,
+                    arms,
+                    repeats,
+                    jobs,
+                    max_cost,
+                    timeout: std::time::Duration::from_secs(timeout_mins * 60),
+                    noesis_bin: std::env::current_exe().context("the noesis binary")?,
+                    claude_bin: std::env::var("NOESIS_BENCH_CLAUDE")
+                        .unwrap_or_else(|_| "claude".into()),
+                    model,
+                    no_sandbox,
+                },
+            )?
+        }
+        BenchCmd::Report => print!("{}", bench::report(&b)?),
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn run_agent(args: run::RunArgs) -> Result<ExitCode> {

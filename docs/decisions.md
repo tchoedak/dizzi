@@ -121,11 +121,13 @@ Built so far (2026-11-24): one provider, the Anthropic Messages API over raw HTT
 
 ---
 
-## D9. Evaluation harness - Proposed
+## D9. Evaluation harness - Partly accepted
 
 - **Replay corpus:** past real sessions with known outcomes, converted to Noesis episodes.
 - **Ablation runner:** same task set, one mechanism toggled at a time, results compared on the metric listed for that idea in inspiration.md.
 - Lives in-repo under `eval/`; Python allowed for analysis only (D1).
+
+**Amended 2026-11-25: the ablation runner is built** as `noesis bench` ([bench.md](bench.md)), in Rust like the rest (`noesis-bench` for the pure rules, the CLI for the effects), not under `eval/`. Its tasks come from the human's repositories' git history with the tests shown to the agent, and its data stays in `~/.noesis/bench/`, since those repositories are private. The replay corpus is still proposed; `noesis eval` already replays past sessions for the Phase 1 baselines.
 
 ---
 

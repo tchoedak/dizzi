@@ -5,7 +5,7 @@ Guidance for coding agents (including Noesis's own feedback fixers) working in t
 ## Map
 
 - `docs/inspiration.md`: the numbered ideas (`N.M`). Reference them in commits and PRs.
-- `docs/decisions.md`: system decisions D1-D13. `docs/feedback-loop.md`, `docs/prediction-loop.md`, `docs/memory.md`, `docs/review.md`, `docs/intentions.md`: designs for build items 0, 1, 2, 5 and 6. `docs/spikes/`: what host hook surfaces were verified to do.
+- `docs/decisions.md`: system decisions D1-D13. `docs/feedback-loop.md`, `docs/prediction-loop.md`, `docs/memory.md`, `docs/review.md`, `docs/intentions.md`: designs for build items 0, 1, 2, 5 and 6. `docs/agent-loop.md`: the Phase 2 loop; `docs/bench.md`: the ablation runner. `docs/spikes/`: what host hook surfaces were verified to do.
 - `.vizeng/internals.model.md`: one card per abstraction (role, contract, effects, failures). Cards marked `proposed` are the plan, not code. Read the card before changing a module; keep names and roles consistent with it. If a change alters roles or relationships, update `.vizeng/internals.json` (vizeng) in the same change.
 - Crates:
   - `noesis-contracts`: shared data types and the JSON-RPC framing. Data only.
@@ -13,9 +13,10 @@ Guidance for coding agents (including Noesis's own feedback fixers) working in t
   - `noesis-memory`: pure place-indexed memory rules (places, globs, verifiers, selection, the withheld draw) and sleep's pure parts (digest, proposal checks, the memory diff, reshaping) and the memory report's arithmetic. No IO.
   - `noesis-review`: pure second-model review rules (eligibility, the fix-turn link, the reviewer's brief and answer, the wake message, the report). No IO.
   - `noesis-intentions`: pure intention rules (`later:` / `done:` / `drop:` lines, cues, which are due, the block, the report). No IO.
+  - `noesis-bench`: pure rules for the ablation runner (`docs/bench.md`): which commits make tasks, the prompt, run metrics from transcripts, the report. No IO.
   - `noesis-loop`: noesis's own agent loop (Phase 2 tracer bullet, `docs/agent-loop.md`): the Messages API client, the sandboxed tools, the transcript, the loop. Talks to noesisd only through `noesis-client`.
   - `noesis-client`: the only client of the noesisd Unix socket.
-  - `noesis-cli`: the `noesis` binary (hook entry points, `noesis run`, `noesis fb`, `noesis episodes`, `noesis eval false-done`, `noesis eval gate`, `noesis eval memory`, `noesis eval review`, `noesis eval intentions`, `noesis hook review`, `noesis later`, `noesis memory`, `noesis sleep`, `noesis status`).
+  - `noesis-cli`: the `noesis` binary (hook entry points, `noesis run`, `noesis fb`, `noesis episodes`, `noesis eval false-done`, `noesis eval gate`, `noesis eval memory`, `noesis eval review`, `noesis eval intentions`, `noesis bench`, `noesis hook review`, `noesis later`, `noesis memory`, `noesis sleep`, `noesis status`).
   - `noesisd`: the daemon. Composition root in `src/main.rs`; feedback loop in `src/feedback/`; memory in `src/memory.rs`, sleep in `src/sleep.rs`, the memory report in `src/memory_report.rs`, review in `src/review.rs`, and intentions in `src/intentions.rs`. Sessions noesisd launches for sleep and review run with `NOESIS_HOOKS=off`.
 
 ## Commands

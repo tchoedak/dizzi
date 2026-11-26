@@ -74,6 +74,8 @@ Memories attach to places in a repo, not to the session start: `noesis memory ad
 
 `noesis run` in a repo starts noesis's own agent: a plain REPL (`noesis run -p "..."` for one prompt). It's Claude Opus 5.5 over the Messages API, with read, write, edit and a sandboxed `bash`, and every mechanism above works the same way through noesisd. It is billed per token through `ANTHROPIC_API_KEY`, not a subscription, and prints the cost of each turn. Design and limits: [agent-loop.md](docs/agent-loop.md).
 
+`noesis bench` measures it: `mine` turns a repository's history into tasks (a past commit's tests put back, the code reset), `run` gives each task to `noesis run` with and without each mechanism and to Claude Code, and `report` compares solve rate, cost, requests and tool output. Design and what it can and cannot decide: [bench.md](docs/bench.md).
+
 ## Docs
 
 - [Inspiration](docs/inspiration.md) - the ideas, numbered, with the science behind each and the metric that decides it.
