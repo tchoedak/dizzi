@@ -443,7 +443,28 @@ pub struct RunArgs {
 struct Shared {
     queue: Vec<(Task, Arm, u32)>,
     spent: f64,
+    /// API runs started and not yet finished, and finished.
+    in_flight: u32,
+    api_done: u32,
     stopped: bool,
+}
+
+/// What an API run is expected to cost before any has finished.
+const FIRST_RUN_ESTIMATE: f64 = 1.0;
+
+impl Shared {
+    /// Whether one more API run fits: what is spent, plus what the runs in
+    /// flight and this one are expected to spend (the mean so far), stays
+    /// within the budget. Runs in flight are reserved, so parallel workers
+    /// cannot all start on the last dollars.
+    fn fits(&self, max_cost: f64) -> bool {
+        let estimate = if self.api_done > 0 {
+            self.spent / f64::from(self.api_done)
+        } else {
+            FIRST_RUN_ESTIMATE
+        };
+        self.spent + f64::from(self.in_flight + 1) * estimate <= max_cost
+    }
 }
 
 /// Runs every (task, arm, repeat) not yet in `results.jsonl`, repeats
@@ -487,6 +508,8 @@ pub fn run(b: &Bench, a: RunArgs) -> Result<()> {
     let shared = Arc::new(Mutex::new(Shared {
         queue,
         spent: 0.0,
+        in_flight: 0,
+        api_done: 0,
         stopped: false,
     }));
     let results = Arc::new(Mutex::new(()));
@@ -502,7 +525,12 @@ pub fn run(b: &Bench, a: RunArgs) -> Result<()> {
                         let mut s = shared.lock().expect("bench queue");
                         if s.stopped {
                             None
-                        } else if s.spent >= args.max_cost {
+                        } else if s
+                            .queue
+                            .last()
+                            .is_some_and(|(_, arm, _)| arm.noesis_flags().is_some())
+                            && !s.fits(args.max_cost)
+                        {
                             if !s.queue.is_empty() {
                                 eprintln!(
                                     "budget reached (${:.2}); stopping with {} runs left",
@@ -513,7 +541,14 @@ pub fn run(b: &Bench, a: RunArgs) -> Result<()> {
                             s.stopped = true;
                             None
                         } else {
-                            s.queue.pop()
+                            let next = s.queue.pop();
+                            if next
+                                .as_ref()
+                                .is_some_and(|(_, arm, _)| arm.noesis_flags().is_some())
+                            {
+                                s.in_flight += 1;
+                            }
+                            next
                         }
                     };
                     let Some((t, arm, rep)) = next else {
@@ -549,7 +584,10 @@ pub fn run(b: &Bench, a: RunArgs) -> Result<()> {
                         }
                     );
                     if arm.noesis_flags().is_some() {
-                        shared.lock().expect("bench queue").spent += r.cost_usd.unwrap_or(0.0);
+                        let mut s = shared.lock().expect("bench queue");
+                        s.spent += r.cost_usd.unwrap_or(0.0);
+                        s.in_flight -= 1;
+                        s.api_done += 1;
                     }
                     let _guard = results.lock().expect("results lock");
                     let mut f = OpenOptions::new()
@@ -606,8 +644,23 @@ fn run_one(b: &Bench, a: &RunArgs, t: &Task, arm: Arm, rep: u32) -> Result<RunRe
                 .env_remove("NOESIS_HOOKS");
             let ran = run_cmd(c, a.timeout)?;
             let transcripts: Vec<PathBuf> = fs::read_dir(home.join("sessions"))
-                .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).collect())
+                .map(|d| {
+                    d.filter_map(|e| e.ok().map(|e| e.path()))
+                        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+                        .collect()
+                })
                 .unwrap_or_default();
+            // A fresh home holds exactly this run's session. Anything else
+            // is an error: a run with no transcript must not read as free.
+            if transcripts.len() != 1 && !ran.timed_out {
+                rec.outcome = Outcome::Error;
+                rec.detail = format!(
+                    "expected one transcript in {}, found {}: {}",
+                    home.join("sessions").display(),
+                    transcripts.len(),
+                    last_lines(&ran.out, DETAIL_LINES)
+                );
+            }
             if let Some(tp) = transcripts.first() {
                 let m = record::transcript_metrics(&fs::read_to_string(tp)?)
                     .map_err(|e| anyhow!("{}: {e}", tp.display()))?;
@@ -707,6 +760,15 @@ fn run_one(b: &Bench, a: &RunArgs, t: &Task, arm: Arm, rep: u32) -> Result<RunRe
     }
     let s = suite(&w.dir, &t.test_cmd)?;
     fs::write(out_dir.join("suite.log"), &s.out)?;
+    if s.timed_out {
+        // The suite, not the agent, ran out of time: not a task failure.
+        rec.outcome = Outcome::Error;
+        rec.detail = format!(
+            "the suite timed out while scoring, after {}s",
+            SUITE_TIMEOUT.as_secs()
+        );
+        return Ok(rec);
+    }
     if s.code == Some(0) {
         rec.outcome = Outcome::Solved;
     } else {
@@ -763,6 +825,30 @@ mod tests {
         assert!(under_tests("tests/conftest.py", &t));
         assert!(under_tests("tests/unit/other.py", &t));
         assert!(!under_tests("src/a.py", &t));
+    }
+
+    #[test]
+    fn the_budget_reserves_runs_in_flight() {
+        let mut s = Shared {
+            queue: vec![],
+            spent: 0.0,
+            in_flight: 0,
+            api_done: 0,
+            stopped: false,
+        };
+        // Before any run finishes, each is reserved at the first estimate.
+        assert!(s.fits(3.0));
+        s.in_flight = 2;
+        assert!(s.fits(3.0));
+        s.in_flight = 3;
+        assert!(!s.fits(3.0), "a fourth run in flight would pass $3");
+        // Then at the mean so far: $2 over 4 runs is $0.50 each.
+        s.in_flight = 1;
+        s.api_done = 4;
+        s.spent = 2.0;
+        assert!(s.fits(3.0));
+        s.in_flight = 2;
+        assert!(!s.fits(3.0));
     }
 
     #[test]

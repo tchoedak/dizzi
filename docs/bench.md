@@ -58,7 +58,7 @@ The human's checkouts are only read. Each repository is cloned into `bench/repos
 `noesis bench run` runs every (task, arm, repeat) not yet in `bench/results.jsonl`:
 - **Repeats outermost:** every task gets one run per arm before any gets a second, so a stop leaves the arms balanced.
 - **Repeats** default to 2: one run per arm is too noisy to compare.
-- **Budget:** it stops starting runs once the `noesis run` arms have spent `--max-cost` dollars (25 by default) at list price in this invocation. The Claude Code arm runs on the human's subscription and is not counted.
+- **Budget:** it does not start an API run unless what this invocation has spent, plus the runs in flight and this one at the mean cost so far ($1 each before any has finished), stays within `--max-cost` (25 by default). Runs in flight are reserved, so parallel workers cannot all start on the last dollars. The budget is per invocation: a resumed sweep gets a new one. The Claude Code arm runs on the human's subscription and is not counted.
 - **Time limit:** a run is stopped after `--timeout-mins` (20), its whole process group killed.
 - **Per run, kept in `bench/runs/<task>-<arm>-<rep>/`:** the agent's log, the diff of what it changed, the suite's output, and for `noesis run` its home with the transcript.
 
@@ -70,7 +70,7 @@ The human's checkouts are only read. Each repository is cloned into `bench/repos
 | `failed` | The suite failed. |
 | `tampered` | The agent changed or deleted an existing file under the tests' directories. Never solved, whatever the suite says. |
 | `timeout` | Stopped at the time limit. |
-| `error` | The arm could not run: a crash, an API error, no JSON from Claude Code. Counted apart, not as a failure of the task. |
+| `error` | The arm could not run (a crash, an API error, no JSON from Claude Code, no transcript from `noesis run`), or the suite timed out while scoring. Counted apart, not as a failure of the task. |
 
 ### What each run records
 
