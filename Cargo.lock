@@ -572,6 +572,7 @@ dependencies = [
  "noesis-client",
  "noesis-contracts",
  "noesis-episodes",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

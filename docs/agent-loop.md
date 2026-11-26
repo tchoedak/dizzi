@@ -1,6 +1,6 @@
 # Noesis's own agent loop (Phase 2, tracer bullet)
 
-Status: **tracer bullet built 2026-11-24**: `noesis run`. The workspace header (section 5) was added 2026-11-25.
+Status: **tracer bullet built 2026-11-24**: `noesis run`. The workspace header (section 5) and the output gate (section 6) were added 2026-11-25.
 Decision: [D3](decisions.md#d3-phasing-host-inside-existing-harnesses-first---accepted) was amended on 2026-11-24 to start Phase 2 now, as a tracer bullet judged on real tasks. Before, it waited for Phase 1 data.
 
 ## Why now
@@ -26,6 +26,7 @@ A tracer bullet tests the Phase 2 bet directly: is noesis's own loop good enough
 | TranscriptSink | `crates/noesis-loop/src/transcript.rs` | `~/.noesis/sessions/<session>.jsonl`, mode 0600, in Claude Code's shape, so noesisd's readers (predictions, prompts, sleep, the reports) work unchanged. Injected text is `isMeta`. Each response is recorded with the model that answered, its stop reason and its usage, so a report can price a session. |
 | Harness | `crates/noesis-loop/src/harness.rs` | noesisd over the same RPCs the hooks send. |
 | AgentLoop | `crates/noesis-loop/src/agent.rs` | The turn loop. |
+| OutputGate | `crates/noesis-loop/src/gating.rs` | What of each tool output enters the conversation (section 6). Pure. |
 | WorkspaceHeader | `crates/noesis-loop/src/header.rs` | The header's ledger and renderer (pure), and the git read for its body state (section 5). |
 | REPL | `crates/noesis-cli/src/run.rs` | Input, background review, cost lines. |
 
@@ -39,6 +40,7 @@ A tracer bullet tests the Phase 2 bet directly: is noesis's own loop good enough
 - **End of turn.** The loop asks noesisd's gate whether the turn may stop.
   - A block comes back to the model as "Stop hook feedback", and the next stop carries `stop_hook_active`, as in Claude Code.
   - After the turn, it goes to `review.turn` in the background. Findings start a continuation with `stop_hook_active`, and that turn also goes to review, which is how noesisd links it as the fix turn.
+- **The output gate.** Each tool result passes through the gate before it enters the conversation (section 6). noesisd, the evidence gate and the header see the raw output.
 - **The workspace header.** Before every request the loop renders the header and adds it after the last user message (section 5).
 - **Cost.** Each turn prints tokens (input, cache reads and writes, output) and an estimate in dollars at list price, for the turn and for the session.
 
@@ -97,3 +99,39 @@ With the rest of the tracer bullet (section "How it is judged"): on real tasks, 
 
 - noesisd's state in the header: open predictions, due intentions, active memories. noesisd still adds those as text after tool results.
 - Hypotheses and parent intent beyond the session's first prompt (1.1), which need the model to state them.
+
+## 6. The output gate (8.2, 8.3)
+
+Tool output is the bulk of a coding session's context: a test suite rerun after a one-line fix repeats thousands of lines the model has already read. The gate decides what of each output enters the conversation.
+
+**Why it is safe here.** The history is never pruned (section 5), so anything the model was shown earlier is still above in the conversation. The gate only ever folds what the model has already seen, and says where it is.
+
+### The rules
+
+| Rule | When | What enters |
+|---|---|---|
+| Repeat read | `read_file` of the same file and range whose content is unchanged since an earlier read this session | A pointer: unchanged since the read N requests ago, still above. |
+| Repeat run | `bash` with the same command as an earlier call | The lines that are new since that run, with runs of unchanged lines folded to a count, and always its last 3 lines (the summary and `[exit N]`). If nothing is new, it says the output is the same, with the last lines. |
+| Flood | Any `bash` output with 5 or more consecutive lines that differ only in numbers (progress, chunk counters, parameterized test names) | The first two and last line of each run, with a count. |
+
+- **What counts as unchanged in a rerun.** Lines are compared with what changes on every run masked: durations, long numbers (timestamps, pids), hex ids (build hashes), temporary directory names and UUIDs. Small numbers stay meaningful, so a changed count or line number is news. Lines are matched as a multiset, so interleaved parallel output still matches.
+- **Terminal control** (ANSI escapes, `\r` redraws) is stripped from `bash` output.
+- **Never worth a note.** A gated version must save at least 200 characters, or the raw output passes.
+- **Every gated output says how to see all of it:** `full_output: true` on the call, a field on `read_file` and `bash`.
+- **Only the model's copy changes.** noesisd's episodes, the evidence gate, predictions and the workspace header see the raw output.
+- **Recorded:** each gated call is a `system` entry in the transcript (`subtype: noesis_gated`, with the rule and raw and admitted sizes). After a turn the CLI prints the session's admitted share: `[tool output: X of Y chars admitted (Z% held back), N calls gated]`.
+- **Ablation:** `noesis run --no-gating`.
+
+### What it did on real output
+
+Two runs of this repo's `cargo test --workspace` with nothing changed between them (43,233 characters each, 2026-11-25): the second entered as 3,830 characters, 91% held back. What remained was the lines that really differ between runs: per-run random ids and lines interleaved differently by parallel tests. Its summary and exit status were kept.
+
+### Metric and kill criterion
+
+**Metric (8):** tool output admitted per task, from the transcript's `noesis_gated` entries, against the same tasks under `--no-gating`. The gate is kept only if the gated runs do not need more requests or more corrections to finish: folding that makes the model reread with `full_output` more often than it saves is a loss.
+
+### Not yet
+
+- **Stack traces collapsed to novel frames** (8.3).
+- **A salience router** (8.1) deciding which output interrupts.
+

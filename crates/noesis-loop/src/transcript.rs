@@ -74,6 +74,22 @@ impl Transcript {
         )
     }
 
+    /// A tool output the gate changed: which rule, and how much it held back.
+    pub fn gated(
+        &mut self,
+        prompt_id: &str,
+        tool_use_id: &str,
+        rule: &str,
+        raw: usize,
+        admitted: usize,
+    ) -> Result<()> {
+        self.write(
+            json!({"type": "system", "subtype": "noesis_gated", "isMeta": true,
+            "promptId": prompt_id, "toolUseId": tool_use_id, "rule": rule,
+            "rawChars": raw, "admittedChars": admitted}),
+        )
+    }
+
     /// One Messages API response, with the fields Claude Code records: the
     /// model that actually answered (a refusal fallback may change it), the
     /// stop reason and the usage, so a report can price the session.

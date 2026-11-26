@@ -1026,7 +1026,7 @@
           "crates/noesis-loop/src/agent.rs",
           "crates/noesis-cli/src/run.rs"
         ],
-        "notes": "Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns, tool dispatch, gate continuations, the background review; the workspace header added 2026-11-25. Not yet: tool-output gating, streaming, interrupts."
+        "notes": "Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns, tool dispatch, gate continuations, the background review; the workspace header and the output gate added 2026-11-25. Not yet: streaming, interrupts."
       },
       "shape": "box",
       "w": 210,
@@ -1071,16 +1071,35 @@
     },
     {
       "id": "output-habituation",
-      "label": "ToolOutputHabituationTransform",
+      "label": "OutputGatePolicy",
       "color": "blue",
-      "status": "proposed",
       "group": "phase2",
       "card": {
-        "role": "Transform",
-        "purpose": "Diff tool output against the previous run, drop unchanged parts, collapse traces (8.2, 8.3).",
+        "role": "Policy",
+        "purpose": "Decide what of each tool output enters the conversation (8.2 sensory gating, 8.3 habituation).",
+        "in": "the call, its resolved file, its raw output",
+        "out": "Admitted: the model's copy and the rule that changed it",
+        "does": [
+          "unchanged reread -> pointer to the earlier read",
+          "rerun -> only lines changed from the previous run, plus its last lines",
+          "flood of near-identical lines -> first and last",
+          "strip terminal control"
+        ],
+        "never": [
+          "gate what noesisd, the evidence gate or the header see",
+          "fold anything the model has not been shown (the history is never pruned)"
+        ],
+        "effects": [
+          "none: pure, with session memory of what was shown"
+        ],
         "paths": [
-          "crates/noesis-agent/src/habituation.rs"
-        ]
+          "crates/noesis-loop/src/gating.rs"
+        ],
+        "tests": [
+          "crates/noesis-loop/src/gating.rs",
+          "crates/noesis-loop/src/agent.rs"
+        ],
+        "notes": "Built 2026-11-25 (docs/agent-loop.md section 6). Not yet: stack traces collapsed to novel frames. Ablation: noesis run --no-gating; per call full_output: true."
       },
       "shape": "box",
       "w": 210,
@@ -1984,8 +2003,7 @@
       "from": "agent-loop",
       "to": "output-habituation",
       "rel": "calls",
-      "label": "tool output",
-      "style": "dotted",
+      "label": "raw output -> admitted",
       "arrow": "end"
     },
     {
