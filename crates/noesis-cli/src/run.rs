@@ -211,4 +211,24 @@ mod tests {
         );
         assert!(cost_line(&u, &u, "other").contains("price unknown"));
     }
+
+    #[test]
+    fn the_cost_line_shows_a_session_total_above_a_dollar() {
+        let turn = Usage {
+            input: 1500,
+            output: 200,
+            cache_read: 12_000,
+            cache_write: 0,
+        };
+        // 0.80 input + 0.60 output + 0.20 cache read + 0.20 cache write.
+        let total = Usage {
+            input: 200_000,
+            output: 30_000,
+            cache_read: 1_000_000,
+            cache_write: 40_000,
+        };
+        let line = cost_line(&turn, &total, "claude-opus-5-5");
+        assert!(line.contains("· ~$0.01 |"), "{line}");
+        assert!(line.ends_with("| session ~$1.80]"), "{line}");
+    }
 }

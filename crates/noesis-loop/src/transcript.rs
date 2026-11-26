@@ -65,9 +65,14 @@ impl Transcript {
         )
     }
 
-    pub fn assistant(&mut self, prompt_id: &str, content: &Value) -> Result<()> {
+    /// One Messages API response, with the fields Claude Code records: the
+    /// model that actually answered (a refusal fallback may change it), the
+    /// stop reason and the usage, so a report can price the session.
+    pub fn assistant(&mut self, prompt_id: &str, response: &Value) -> Result<()> {
         self.write(json!({"type": "assistant", "promptId": prompt_id,
-            "message": {"role": "assistant", "content": content}}))
+            "message": {"id": response["id"], "role": "assistant",
+                "model": response["model"], "content": response["content"],
+                "stop_reason": response["stop_reason"], "usage": response["usage"]}}))
     }
 }
 
@@ -117,8 +122,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut t = Transcript::create(dir.path(), "s1").unwrap();
         t.human("p1", "fix the bug").unwrap();
-        t.assistant("p1", &json!([{"type": "text", "text": "ok"}]))
-            .unwrap();
+        t.assistant(
+            "p1",
+            &json!({"id": "msg_1", "model": "claude-opus-5-5", "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "ok"}],
+                "usage": {"input_tokens": 3, "output_tokens": 2}}),
+        )
+        .unwrap();
         t.meta("p1", &json!([{"type": "text", "text": "noesis gate: ..."}]))
             .unwrap();
         let text = fs::read_to_string(t.path()).unwrap();
@@ -128,6 +138,11 @@ mod tests {
             .collect();
         assert_eq!(lines[0]["message"]["content"], "fix the bug");
         assert_eq!(lines[1]["type"], "assistant");
+        let m = &lines[1]["message"];
+        assert_eq!(m["content"][0]["text"], "ok");
+        assert_eq!(m["model"], "claude-opus-5-5");
+        assert_eq!(m["stop_reason"], "end_turn");
+        assert_eq!(m["usage"]["output_tokens"], 2);
         assert_eq!(lines[2]["isMeta"], true);
         let mode = fs::metadata(t.path()).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
