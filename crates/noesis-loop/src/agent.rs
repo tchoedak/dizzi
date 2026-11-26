@@ -10,8 +10,9 @@ use anyhow::Result;
 use noesis_contracts::{ReviewRequested, SessionStarted, StopRequested, ToolEnded};
 use serde_json::{json, Value};
 
-use crate::api::{request, Model, Settings, Usage};
+use crate::api::{request, supports_turn_scoped_system, Model, Settings, Usage};
 use crate::harness::Harness;
+use crate::header::{self, Body, Ledger};
 use crate::tools::{definitions, Workspace};
 use crate::transcript::Transcript;
 
@@ -61,6 +62,11 @@ pub struct Agent {
     unanswered: Vec<String>,
     pub total: Usage,
     out: Box<dyn Write + Send>,
+    /// What the workspace header is rendered from.
+    ledger: Ledger,
+    /// Send the workspace header before each request (1.1). The ablation
+    /// flag: `noesis run --no-header`.
+    pub header: bool,
 }
 
 impl Agent {
@@ -98,6 +104,8 @@ impl Agent {
             unanswered: Vec::new(),
             total: Usage::default(),
             out,
+            ledger: Ledger::default(),
+            header: true,
         })
     }
 
@@ -124,6 +132,12 @@ impl Agent {
         mut content: Vec<Value>,
         human: Option<&str>,
     ) -> Result<()> {
+        // A header no response followed (its request failed): a system
+        // message cannot be followed by a user message, and no thinking was
+        // made with it in view, so it goes.
+        if self.messages.last().is_some_and(|m| m["role"] == "system") {
+            self.messages.pop();
+        }
         let mut blocks = self.take_unanswered("not run: the turn ended before this call ran");
         blocks.append(&mut content);
         match human {
@@ -147,11 +161,40 @@ impl Agent {
         Ok(())
     }
 
+    /// The workspace header for the next request: a turn-scoped system
+    /// message where the model has them, so only the newest copy renders and
+    /// earlier ones stay in place at no cost; elsewhere a text block at the
+    /// end of the user message.
+    fn push_header(&mut self, prompt_id: &str) -> Result<()> {
+        let body = Body::gather(&self.workspace.root, self.workspace.sandbox);
+        let text = header::render(&self.ledger, &body);
+        self.transcript.header(prompt_id, &text)?;
+        if supports_turn_scoped_system(&self.settings.model) {
+            self.messages
+                .push(json!({"role": "system", "clear_at": "next_user_message", "content": text}));
+            return Ok(());
+        }
+        let Some(last) = self.messages.last_mut().filter(|m| m["role"] == "user") else {
+            anyhow::bail!("the workspace header must follow a user message");
+        };
+        if let Some(t) = last["content"].as_str().map(str::to_string) {
+            last["content"] = json!([{"type": "text", "text": t}]);
+        }
+        if let Some(blocks) = last["content"].as_array_mut() {
+            blocks.push(json!({"type": "text", "text": text}));
+        }
+        Ok(())
+    }
+
     /// Runs one turn to its end.
     pub fn turn(&mut self, input: &str, origin: Origin) -> Result<TurnEnd> {
         let prompt_id = uuid::Uuid::new_v4().to_string();
         // A review's wake continues the session, as Claude Code's does.
         let mut stop_hook_active = origin == Origin::Review;
+        match origin {
+            Origin::Human => self.ledger.human_turn(input),
+            Origin::Review => self.ledger.review_turn(),
+        }
         match origin {
             Origin::Human => self.push_user(&prompt_id, vec![], Some(input))?,
             Origin::Review => self.push_user(
@@ -164,9 +207,14 @@ impl Agent {
         let mut gate_blocks = 0;
         let tools = definitions();
         for _ in 0..MAX_STEPS {
+            self.ledger.request();
+            if self.header {
+                self.push_header(&prompt_id)?;
+            }
             let body = request(&self.settings, &self.system, &tools, &self.messages);
             let resp = self.model.send(&body)?;
             let u = Usage::of(&resp);
+            self.ledger.context(u.input + u.cache_read + u.cache_write);
             usage.add(u);
             self.total.add(u);
             let content = resp["content"].clone();
@@ -296,6 +344,16 @@ impl Agent {
                 String::new()
             }
         ));
+        let mut seen = o.host_input.clone();
+        if let Some(rel) = o.host_input["file_path"].as_str().and_then(|p| {
+            std::path::Path::new(p)
+                .strip_prefix(&self.workspace.root)
+                .ok()
+        }) {
+            seen["file_path"] = json!(rel.display().to_string());
+        }
+        self.ledger
+            .call(&o.host_tool, &seen, o.is_error, o.exit_code, &o.content);
         let note = self.harness.tool_ended(&ToolEnded {
             session_id: self.session_id.clone(),
             prompt_id: Some(prompt_id.to_string()),
@@ -459,10 +517,11 @@ mod tests {
             .unwrap()
             .contains("predict: lines"));
         let second = seen[1]["messages"].as_array().unwrap();
-        assert_eq!(second.len(), 3);
+        // prompt, header, reply, results, header
+        assert_eq!(second.len(), 5);
         // The thinking block goes back exactly as it came.
-        assert_eq!(second[1]["content"][0], thinking);
-        let results = second[2]["content"].as_array().unwrap();
+        assert_eq!(second[2]["content"][0], thinking);
+        let results = second[3]["content"].as_array().unwrap();
         assert_eq!(results[0]["tool_use_id"], "t1");
         assert_eq!(results[0]["is_error"], false);
         assert_eq!(results[1]["text"], "noesis memory: a note");
@@ -498,7 +557,7 @@ mod tests {
         assert_eq!(stops.len(), 2);
         assert!(stops[1].stop_hook_active && stops[0].prompt_id == stops[1].prompt_id);
         let seen = model.seen.lock().unwrap();
-        let feedback = &seen[1]["messages"][2]["content"][0]["text"];
+        let feedback = &seen[1]["messages"][3]["content"][0]["text"];
         assert!(
             feedback.as_str().unwrap().contains("run the tests"),
             "{feedback}"
@@ -530,15 +589,120 @@ mod tests {
         );
         a.turn("next", Origin::Human).unwrap();
         let seen = model.seen.lock().unwrap();
-        let cut = &seen[1]["messages"][2]["content"][0];
+        let cut = &seen[1]["messages"][3]["content"][0];
         assert_eq!(
             (cut["tool_use_id"].as_str(), cut["is_error"].as_bool()),
             (Some("t1"), Some(true))
         );
         // The refused turn's call is answered before the next prompt.
-        let next = seen[2]["messages"].as_array().unwrap().last().unwrap();
+        let msgs = seen[2]["messages"].as_array().unwrap();
+        let next = &msgs[msgs.len() - 2];
         assert_eq!(next["content"][0]["tool_use_id"], "t2");
         assert_eq!(next["content"][1]["text"], "next");
         assert!(harness.tools.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn every_request_ends_with_a_fresh_turn_scoped_header_and_history_stays_append_only() {
+        let model = Scripted::new(vec![
+            reply(
+                "tool_use",
+                json!([{"type": "tool_use", "id": "t1", "name": "write_file",
+                "input": {"path": "src/lib.rs", "content": "pub fn f() {}\n"}}]),
+            ),
+            reply(
+                "tool_use",
+                json!([{"type": "tool_use", "id": "t2", "name": "bash",
+                "input": {"command": "make test", "timeout_secs": null}}]),
+            ),
+            reply("end_turn", json!([{"type": "text", "text": "Done."}])),
+            reply("end_turn", json!([{"type": "text", "text": "Second."}])),
+        ]);
+        let (_d, mut a) = agent(model.clone(), Arc::new(Recorder::default()));
+        std::fs::create_dir_all(a.workspace.root.join("src")).unwrap();
+        std::fs::write(
+            a.workspace.root.join("Makefile"),
+            "test:\n\t@test -f src/lib.rs\n",
+        )
+        .unwrap();
+        a.turn("add f", Origin::Human).unwrap();
+        a.turn("now g", Origin::Human).unwrap();
+        let seen = model.seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        for (i, req) in seen.iter().enumerate() {
+            let msgs = req["messages"].as_array().unwrap();
+            let last = msgs.last().unwrap();
+            assert_eq!(
+                (last["role"].as_str(), last["clear_at"].as_str()),
+                (Some("system"), Some("next_user_message")),
+                "request {i}"
+            );
+            assert_eq!(msgs[msgs.len() - 2]["role"], "user", "request {i}");
+            // Append-only: each request extends the one before it.
+            if i > 0 {
+                let prev = seen[i - 1]["messages"].as_array().unwrap();
+                assert_eq!(&msgs[..prev.len()], &prev[..], "request {i}");
+            }
+        }
+        let header = |i: usize| {
+            seen[i]["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(header(0).contains("goal: add f") && header(0).contains("last check: none yet"));
+        assert!(
+            header(1).contains("edited this session (newest first): src/lib.rs"),
+            "{}",
+            header(1)
+        );
+        assert!(header(1).contains("evidence: code changed since the last passing check"));
+        assert!(header(2).contains("passed, 1 request ago"), "{}", header(2));
+        assert!(header(2).contains("evidence: the last code edit is covered by a passing check"));
+        assert!(
+            header(3).contains("goal: now g") && header(3).contains("session began with: add f")
+        );
+        assert!(
+            header(3).contains("turn 2 · request 4 · context 10 tokens"),
+            "{}",
+            header(3)
+        );
+        // The transcript keeps each header as a system entry.
+        let t = std::fs::read_to_string(a.transcript_path()).unwrap();
+        assert_eq!(t.matches("\"subtype\":\"noesis_header\"").count(), 4);
+    }
+
+    #[test]
+    fn without_turn_scoped_system_messages_the_header_ends_the_user_message() {
+        let model = Scripted::new(vec![reply(
+            "end_turn",
+            json!([{"type": "text", "text": "ok"}]),
+        )]);
+        let (_d, mut a) = agent(model.clone(), Arc::new(Recorder::default()));
+        a.settings.model = "claude-sonnet-5".into();
+        a.turn("hello", Origin::Human).unwrap();
+        let seen = model.seen.lock().unwrap();
+        let msgs = seen[0]["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        let content = msgs[0]["content"].as_array().unwrap();
+        assert_eq!(content[0]["text"], "hello");
+        assert!(content[1]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("noesis workspace header"));
+    }
+
+    #[test]
+    fn a_failed_request_leaves_no_header_before_the_next_prompt_and_the_flag_turns_it_off() {
+        // The script is empty: the first request fails.
+        let model = Scripted::new(vec![]);
+        let (_d, mut a) = agent(model.clone(), Arc::new(Recorder::default()));
+        assert!(a.turn("first", Origin::Human).is_err());
+        a.header = false;
+        assert!(a.turn("second", Origin::Human).is_err());
+        let seen = model.seen.lock().unwrap();
+        let msgs = seen[1]["messages"].as_array().unwrap();
+        assert!(msgs.iter().all(|m| m["role"] == "user"), "{msgs:?}");
+        assert_eq!(msgs.len(), 2);
     }
 }

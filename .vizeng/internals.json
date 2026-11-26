@@ -1026,7 +1026,7 @@
           "crates/noesis-loop/src/agent.rs",
           "crates/noesis-cli/src/run.rs"
         ],
-        "notes": "Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns, tool dispatch, gate continuations, the background review. Not yet: the workspace header, streaming, interrupts."
+        "notes": "Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns, tool dispatch, gate continuations, the background review; the workspace header added 2026-11-25. Not yet: tool-output gating, streaming, interrupts."
       },
       "shape": "box",
       "w": 210,
@@ -1038,15 +1038,30 @@
       "id": "workspace-header",
       "label": "WorkspaceHeaderTransform",
       "color": "blue",
-      "status": "proposed",
       "group": "phase2",
       "card": {
         "role": "Transform",
-        "purpose": "Render the capped workspace header from session ledger state (1.1, 1.4, 12.3).",
-        "out": "WorkspaceHeader within chunk budget",
+        "purpose": "Render the capped workspace header from what the loop observed (1.1, 1.4, 12.3).",
+        "in": "Ledger (goal, turn, edits, last check, context size) and Body (git status, sandbox)",
+        "out": "header text, at most 1500 characters",
+        "does": [
+          "track edits and checks with the evidence gate's classifiers",
+          "judge piped checks by their output",
+          "read git status for body state"
+        ],
+        "effects": [
+          "Body::gather runs git status; the ledger and renderer are pure"
+        ],
+        "fails": "git unavailable -> shown in the header, not hidden",
         "paths": [
-          "crates/noesis-agent/src/workspace.rs"
-        ]
+          "crates/noesis-loop/src/header.rs"
+        ],
+        "tests": [
+          "crates/noesis-loop/src/header.rs",
+          "crates/noesis-loop/src/agent.rs",
+          "crates/noesisd/tests/run_e2e.rs"
+        ],
+        "notes": "Built 2026-11-25 without pruning (docs/agent-loop.md section 5): sent as a turn-scoped system message so only the newest copy renders. Ablation: noesis run --no-header."
       },
       "shape": "box",
       "w": 210,
@@ -1961,8 +1976,7 @@
       "from": "agent-loop",
       "to": "workspace-header",
       "rel": "calls",
-      "label": "WorkspaceHeader",
-      "style": "dotted",
+      "label": "Ledger -> header",
       "arrow": "end"
     },
     {

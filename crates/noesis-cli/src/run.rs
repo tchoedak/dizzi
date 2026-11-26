@@ -26,6 +26,7 @@ pub struct RunArgs {
     pub sandbox: bool,
     pub daemon: bool,
     pub review: bool,
+    pub header: bool,
 }
 
 enum Input {
@@ -87,12 +88,14 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         &home.join("sessions"),
         Box::new(std::io::stdout()),
     )?;
+    agent.header = args.header;
     eprintln!(
-        "noesis run · {} · effort {} · {} · sandbox {} · transcript {}",
+        "noesis run · {} · effort {} · {} · sandbox {} · header {} · transcript {}",
         agent.settings.model,
         agent.settings.effort,
         agent.workspace.root.display(),
         if args.sandbox { "on" } else { "OFF" },
+        if args.header { "on" } else { "off" },
         agent.transcript_path().display()
     );
 

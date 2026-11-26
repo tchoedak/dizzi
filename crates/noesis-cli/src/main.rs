@@ -78,6 +78,10 @@ enum Cmd {
         /// Skip the second-model review after each turn.
         #[arg(long)]
         no_review: bool,
+        /// Do not send the workspace header before each request (the
+        /// header's ablation).
+        #[arg(long)]
+        no_header: bool,
     },
     /// Intentions: things to do later in this repo, on a cue.
     Later {
@@ -314,6 +318,7 @@ fn main() -> ExitCode {
             no_sandbox,
             no_daemon,
             no_review,
+            no_header,
         } => run_agent(run::RunArgs {
             prompt,
             settings: noesis_loop::api::Settings {
@@ -324,6 +329,7 @@ fn main() -> ExitCode {
             sandbox: !no_sandbox,
             daemon: !no_daemon,
             review: !no_review && !no_daemon,
+            header: !no_header,
         }),
         Cmd::Sleep { days, dry_run } => run_sleep(days, dry_run),
         Cmd::Eval {

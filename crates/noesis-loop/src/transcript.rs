@@ -65,6 +65,15 @@ impl Transcript {
         )
     }
 
+    /// The workspace header sent with a request. A system entry, so no
+    /// reader takes it for a prompt.
+    pub fn header(&mut self, prompt_id: &str, text: &str) -> Result<()> {
+        self.write(
+            json!({"type": "system", "subtype": "noesis_header", "isMeta": true,
+            "promptId": prompt_id, "content": text}),
+        )
+    }
+
     /// One Messages API response, with the fields Claude Code records: the
     /// model that actually answered (a refusal fallback may change it), the
     /// stop reason and the usage, so a report can price the session.

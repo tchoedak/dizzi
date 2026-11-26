@@ -374,8 +374,8 @@ group: phase2
 purpose: Phase 2 own agent loop: rebuild workspace each turn, run frame and fine models (1.x, 11.x).
 does: render WorkspaceHeader; gate tool output; call frame and fine models; send HostEvents to noesisd
 paths: crates/noesis-loop/src/agent.rs; crates/noesis-cli/src/run.rs
-notes: Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns, tool dispatch, gate continuations, the background review. Not yet: the workspace header, streaming, interrupts.
--> calls WorkspaceHeaderTransform (WorkspaceHeader) [weak]
+notes: Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns, tool dispatch, gate continuations, the background review; the workspace header added 2026-11-25. Not yet: tool-output gating, streaming, interrupts.
+-> calls WorkspaceHeaderTransform (Ledger -> header)
 -> calls ToolOutputHabituationTransform (tool output) [weak]
 -> calls ModelProviderAdapter (frame + fine) [weak]
 -> calls DaemonRpcClientAdapter (HostEvent) [weak]
@@ -384,11 +384,17 @@ notes: Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns
 -> writes TranscriptSink (entries)
 -> calls DaemonRpcClientAdapter (hook RPCs)
 
-## WorkspaceHeaderTransform [Transform] (proposed)
+## WorkspaceHeaderTransform [Transform]
 group: phase2
-purpose: Render the capped workspace header from session ledger state (1.1, 1.4, 12.3).
-out: WorkspaceHeader within chunk budget
-paths: crates/noesis-agent/src/workspace.rs
+purpose: Render the capped workspace header from what the loop observed (1.1, 1.4, 12.3).
+does: track edits and checks with the evidence gate's classifiers; judge piped checks by their output; read git status for body state
+in: Ledger (goal, turn, edits, last check, context size) and Body (git status, sandbox)
+out: header text, at most 1500 characters
+effects: Body::gather runs git status; the ledger and renderer are pure
+fails: git unavailable -> shown in the header, not hidden
+paths: crates/noesis-loop/src/header.rs
+tests: crates/noesis-loop/src/header.rs; crates/noesis-loop/src/agent.rs; crates/noesisd/tests/run_e2e.rs
+notes: Built 2026-11-25 without pruning (docs/agent-loop.md section 5): sent as a turn-scoped system message so only the newest copy renders. Ablation: noesis run --no-header.
 
 ## ToolOutputHabituationTransform [Transform] (proposed)
 group: phase2
