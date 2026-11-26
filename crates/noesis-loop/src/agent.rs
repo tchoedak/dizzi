@@ -171,7 +171,7 @@ impl Agent {
             self.total.add(u);
             let content = resp["content"].clone();
             let blocks = content.as_array().cloned().unwrap_or_default();
-            self.transcript.assistant(&prompt_id, &content)?;
+            self.transcript.assistant(&prompt_id, &resp)?;
             self.messages
                 .push(json!({"role": "assistant", "content": content}));
             for b in &blocks {

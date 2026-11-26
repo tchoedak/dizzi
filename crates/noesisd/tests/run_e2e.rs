@@ -280,6 +280,24 @@ EOF"#;
         .collect();
     let brief = fs::read_to_string(&briefs[0]).unwrap();
     assert!(brief.contains("add a library with f"), "{brief}");
+    // Every response is recorded with its model and usage, so a report can
+    // price the session from the transcript.
+    let sessions: Vec<PathBuf> = fs::read_dir(home.join("sessions"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(sessions.len(), 1);
+    let replies: Vec<Value> = fs::read_to_string(&sessions[0])
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|e| e["type"] == "assistant")
+        .collect();
+    assert_eq!(replies.len(), 5);
+    for r in &replies {
+        assert_eq!(r["message"]["model"], "claude-opus-5-5", "{r}");
+        assert_eq!(r["message"]["usage"]["output_tokens"], 20, "{r}");
+    }
 }
 
 #[test]
