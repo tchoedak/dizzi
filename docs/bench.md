@@ -1,6 +1,6 @@
 # The ablation runner (D9)
 
-Status: **built 2026-11-25** as `noesis bench`. First task set: Veil.
+Status: **built 2026-11-25** as `noesis bench`. Task sets: Veil, sift, rummage, o-llm (20 tasks each).
 
 `noesis run` has three things no one has measured: the loop itself, the workspace header ([agent-loop.md](agent-loop.md) section 5) and the output gate (section 6). Live use brings 1 or 2 sessions a day, so live data would take months. The runner answers the narrower questions in an afternoon: what does each mechanism cost or save on the same tasks, and does it break anything.
 
@@ -33,6 +33,10 @@ Every rejected commit is recorded with its reason in `bench/rejected/<repo>.json
 ### The environment
 
 The suite runs in one environment per repository, not one per commit. Veil's history moved from Poetry to uv, and today's `pyproject.toml` does not describe its old commits. So its tasks run with a venv built once from today's lock without the project itself (`uv sync --group test --no-install-project`), and `python -m pytest` imports each worktree's own code. A commit whose code needs other dependency versions fails screening and is left out.
+
+Each repository's suite runs the way its own CI runs it: the same dependency groups, markers and paths. Where CI gets credentials from its secrets, the bench passes dummy values, so tests that only need a key to be set pass and tests that really call a service fail screening. Tests that depend on the CI's Linux environment (GNU `timeout`, a case-sensitive filesystem) are deselected by name. The per-repository setup lives with the task sets, outside the repo: `bench/setup/envs.sh` rebuilds every environment.
+
+- **Unset `VIRTUAL_ENV`** before building an environment: Poetry installs into an inherited one, wherever it points. The runner removes it from every suite it runs.
 
 ### Isolation
 
@@ -100,6 +104,6 @@ noesis bench report
 
 ## Not yet
 
-- **Other repositories** (oaic, sift, rummage, o-llm, dyno): each needs its layout and suite command.
+- **oaic** (5 commits, too little history).
 - **An arm with noesisd** (the evidence gate, predictions) against the same tasks.
 - **Statistics beyond means and the paired counts.**
