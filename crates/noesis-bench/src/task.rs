@@ -129,7 +129,7 @@ mod tests {
     fn layout() -> Layout {
         Layout {
             tests: vec!["tests/unit/".into()],
-            code: vec!["veil/".into()],
+            code: vec!["app/".into()],
             max_code_lines: 300,
         }
     }
@@ -146,8 +146,8 @@ mod tests {
     fn a_commit_with_code_and_tests_is_a_task_and_others_say_why_not() {
         let s = select(
             &[
-                c("veil/a.py", 'M', 40),
-                c("veil/b.py", 'A', 20),
+                c("app/a.py", 'M', 40),
+                c("app/b.py", 'A', 20),
                 c("tests/unit/test_a.py", 'M', 30),
                 c("tests/unit/fixtures/x.json", 'A', 5),
                 c("tests/unit/test_old.py", 'D', 10),
@@ -157,7 +157,7 @@ mod tests {
             &layout(),
         )
         .unwrap();
-        assert_eq!(s.code_files, vec!["veil/a.py", "veil/b.py"]);
+        assert_eq!(s.code_files, vec!["app/a.py", "app/b.py"]);
         assert_eq!(s.code_lines, 60);
         assert_eq!(
             s.test_files,
@@ -165,7 +165,7 @@ mod tests {
         );
         assert_eq!(s.deleted_tests, vec!["tests/unit/test_old.py"]);
         assert_eq!(
-            select(&[c("veil/a.py", 'M', 4)], &layout()),
+            select(&[c("app/a.py", 'M', 4)], &layout()),
             Err("no tests added or changed".into())
         );
         assert_eq!(
@@ -176,7 +176,7 @@ mod tests {
             Err("no code changed".into())
         );
         assert!(select(
-            &[c("tests/unit/t.py", 'M', 4), c("veil/a.py", 'M', 301)],
+            &[c("tests/unit/t.py", 'M', 4), c("app/a.py", 'M', 301)],
             &layout()
         )
         .unwrap_err()
@@ -186,8 +186,8 @@ mod tests {
     #[test]
     fn the_prompt_names_the_tests_the_command_and_the_rule() {
         let t = Task {
-            id: "veil-abc1234".into(),
-            repo: "veil".into(),
+            id: "app-abc1234".into(),
+            repo: "app".into(),
             commit: "abc".into(),
             base: "def".into(),
             intent: intent(
@@ -195,7 +195,7 @@ mod tests {
             ),
             test_files: vec!["tests/unit/test_retry.py".into()],
             deleted_tests: vec![],
-            code_files: vec!["veil/llm.py".into()],
+            code_files: vec!["app/llm.py".into()],
             code_lines: 40,
             test_cmd: "uv run pytest tests/unit -q".into(),
         };
@@ -215,7 +215,7 @@ mod tests {
             "{p}"
         );
         assert!(
-            !p.contains("veil/llm.py"),
+            !p.contains("app/llm.py"),
             "the solution's files are not given away"
         );
     }
