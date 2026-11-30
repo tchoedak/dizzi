@@ -729,7 +729,10 @@ fn run_one(b: &Bench, a: &RunArgs, t: &Task, arm: Arm, rep: u32) -> Result<RunRe
                         rec.cost_usd = m.cost_usd;
                         rec.requests = m.turns;
                         rec.usage = m.usage;
+                        // Stopped by an error (a usage limit, an API error):
+                        // the arm did not run the task, so it is not scored.
                         if m.is_error {
+                            rec.outcome = Outcome::Error;
                             rec.detail = format!("claude ended with an error: {}", m.result);
                         }
                     }

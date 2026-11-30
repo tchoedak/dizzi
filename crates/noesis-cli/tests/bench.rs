@@ -297,4 +297,48 @@ fn bench_mines_screens_runs_scores_and_reports() {
     assert!(md.contains("3 runs over 1 tasks."), "{md}");
     assert!(md.contains("| full | 1 | 1 (100%) |"), "{md}");
     assert!(md.contains("| no-gating | 1 | -100 pts |"), "{md}");
+
+    // Claude Code that stops on an error (here its usage limit) did not run
+    // the task: an error, not a failure of the task.
+    let results_path = home.join("bench/results.jsonl");
+    let kept: String = fs::read_to_string(&results_path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.contains("\"arm\":\"claude\""))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(&results_path, kept).unwrap();
+    fs::write(
+        &claude,
+        "#!/bin/sh\necho '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"num_turns\":1,\"total_cost_usd\":0,\"result\":\"You have hit your limit\"}'\n",
+    )
+    .unwrap();
+    let out = noesis(
+        &home,
+        &url,
+        &run_args,
+        &[("NOESIS_BENCH_CLAUDE", claude.to_str().unwrap())],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let last: Value = serde_json::from_str(
+        fs::read_to_string(&results_path)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        (last["arm"].as_str(), last["outcome"].as_str()),
+        (Some("claude"), Some("error")),
+        "{last}"
+    );
+    assert!(
+        last["detail"].as_str().unwrap().contains("hit your limit"),
+        "{last}"
+    );
 }
