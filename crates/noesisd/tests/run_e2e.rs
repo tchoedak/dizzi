@@ -96,15 +96,22 @@ fn stub(replies: Vec<Value>) -> (String, Seen) {
                     let body: Value = serde_json::from_slice(&body).unwrap();
                     seen.lock().unwrap().push((headers, body));
                     let reply = replies.lock().unwrap().pop();
-                    let (status, text) = match reply {
-                        Some(r) => ("200 OK", r.to_string()),
+                    let (status, ctype, text) = match reply {
+                        // `{"raw": ...}` is sent as is: a broken stream.
+                        Some(r) if r.get("raw").is_some() => (
+                            "200 OK",
+                            "text/event-stream",
+                            r["raw"].as_str().unwrap().to_string(),
+                        ),
+                        Some(r) => ("200 OK", "text/event-stream", noesis_loop::sse::encode(&r)),
                         None => (
                             "400 Bad Request",
+                            "application/json",
                             json!({"error": {"message": "script ran out"}}).to_string(),
                         ),
                     };
                     let resp = format!(
-                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{text}",
+                        "HTTP/1.1 {status}\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\n\r\n{text}",
                         text.len()
                     );
                     if stream.write_all(resp.as_bytes()).is_err() {
@@ -415,4 +422,63 @@ fn the_bash_tool_does_not_see_the_api_key() {
     let sent = seen[1].1.to_string();
     assert!(sent.contains("key=[] token=[] home=["), "{sent}");
     assert!(!sent.contains(&key), "the key reached the model: {sent}");
+}
+
+#[test]
+fn a_stream_that_breaks_is_sent_again_and_only_the_whole_answer_is_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("h");
+    fs::create_dir_all(&home).unwrap();
+    let answer = reply(
+        "end_turn",
+        json!([{"type": "text", "text": "The whole answer."}]),
+    );
+    let full = noesis_loop::sse::encode(&answer);
+    let broken = full[..full.find("message_delta").unwrap()].to_string();
+    let (url, seen) = stub(vec![json!({"raw": broken}), answer]);
+    let out = Command::new(noesis_bin())
+        .args([
+            "run",
+            "-p",
+            "hi",
+            "--no-sandbox",
+            "--no-daemon",
+            "--no-review",
+        ])
+        .current_dir(tmp.path())
+        .env("NOESIS_HOME", &home)
+        .env("ANTHROPIC_BASE_URL", &url)
+        .env("ANTHROPIC_API_KEY", format!("test-{}", "key"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("the response stream broke")
+            && stdout.contains("sending the request again"),
+        "{stdout}"
+    );
+    assert!(stdout.ends_with("The whole answer.\n"), "{stdout}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "the request was sent again once");
+    assert_eq!(seen[0].1["stream"], true);
+    assert_eq!(seen[0].1, seen[1].1, "the retry is the same request");
+    // The transcript holds one answer: the broken attempt left nothing.
+    let sessions = home.join("sessions");
+    let t = fs::read_dir(&sessions)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let assistants = fs::read_to_string(t)
+        .unwrap()
+        .lines()
+        .filter(|l| l.contains("\"type\":\"assistant\""))
+        .count();
+    assert_eq!(assistants, 1);
 }

@@ -14,6 +14,7 @@ use crate::api::{request, supports_turn_scoped_system, Model, Settings, Usage};
 use crate::gating::OutputGate;
 use crate::harness::Harness;
 use crate::header::{self, Body, Ledger};
+use crate::sse::Shown;
 use crate::tools::{definitions, Workspace};
 use crate::transcript::Transcript;
 
@@ -111,6 +112,39 @@ pub struct Agent {
     pub gating: bool,
 }
 
+/// Shows a streaming response as it arrives: text as it is written,
+/// thinking and tool calls as one marker line each. `open_line` is whether
+/// text left the cursor mid-line.
+fn show(out: &mut Box<dyn Write + Send>, open_line: &mut bool, s: Shown) {
+    let line = |out: &mut Box<dyn Write + Send>, open: &mut bool, l: &str| {
+        if *open {
+            let _ = writeln!(out);
+            *open = false;
+        }
+        let _ = writeln!(out, "{l}");
+    };
+    match s {
+        Shown::Text(t) => {
+            let _ = write!(out, "{t}");
+            *open_line = !t.is_empty() || *open_line;
+        }
+        Shown::TextEnd => {
+            if *open_line {
+                let _ = writeln!(out);
+                *open_line = false;
+            }
+        }
+        Shown::Thinking => line(out, open_line, "[thinking]"),
+        Shown::Tool(name) => line(out, open_line, &format!("[tool: {name}]")),
+        Shown::Retry(why) => line(
+            out,
+            open_line,
+            &format!("[noesis: the response stream broke ({why}); sending the request again]"),
+        ),
+    }
+    let _ = out.flush();
+}
+
 impl Agent {
     pub fn new(
         model: Arc<dyn Model>,
@@ -163,6 +197,7 @@ impl Agent {
     }
 
     fn say(&mut self, s: &str) {
+        // (Model text is shown as it streams, by `show`.)
         let _ = writeln!(self.out, "{s}");
         let _ = self.out.flush();
     }
@@ -261,7 +296,14 @@ impl Agent {
                 self.push_header(&prompt_id)?;
             }
             let body = request(&self.settings, &self.system, &tools, &self.messages);
-            let resp = self.model.send(&body)?;
+            let model = self.model.clone();
+            let out = &mut self.out;
+            let mut open_line = false;
+            let resp = model.send(&body, &mut |s| show(out, &mut open_line, s));
+            if open_line {
+                let _ = writeln!(self.out);
+            }
+            let resp = resp?;
             let u = Usage::of(&resp);
             self.ledger.context(u.input + u.cache_read + u.cache_write);
             usage.add(u);
@@ -271,13 +313,6 @@ impl Agent {
             self.transcript.assistant(&prompt_id, &resp)?;
             self.messages
                 .push(json!({"role": "assistant", "content": content}));
-            for b in &blocks {
-                if b["type"] == "text" {
-                    if let Some(t) = b["text"].as_str() {
-                        self.say(t);
-                    }
-                }
-            }
             let calls: Vec<&Value> = blocks.iter().filter(|b| b["type"] == "tool_use").collect();
             self.unanswered = calls
                 .iter()
@@ -499,13 +534,17 @@ mod tests {
     }
 
     impl Model for Scripted {
-        fn send(&self, body: &Value) -> Result<Value> {
+        /// Each reply goes through the event stream the API would send for
+        /// it, so these tests exercise the streaming path too.
+        fn send(&self, body: &Value, on: &mut dyn FnMut(Shown)) -> Result<Value> {
             self.seen.lock().unwrap().push(body.clone());
-            self.replies
+            let reply = self
+                .replies
                 .lock()
                 .unwrap()
                 .pop()
-                .ok_or_else(|| anyhow::anyhow!("script ran out"))
+                .ok_or_else(|| anyhow::anyhow!("script ran out"))?;
+            crate::sse::decode(&crate::sse::encode(&reply), on)
         }
     }
 

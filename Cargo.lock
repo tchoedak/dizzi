@@ -618,6 +618,7 @@ dependencies = [
  "noesis-contracts",
  "noesis-episodes",
  "noesis-intentions",
+ "noesis-loop",
  "noesis-memory",
  "noesis-review",
  "regex",

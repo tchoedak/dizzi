@@ -1,11 +1,14 @@
 //! ModelAdapter: the Messages API over raw HTTP (Rust has no official SDK).
 //! Builds requests, retries what is retryable, and accounts tokens and cost.
 
+use std::io::{BufRead, BufReader};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
+
+use crate::sse::{Accumulator, Shown, StreamError};
 
 pub const API_VERSION: &str = "2026-10-21";
 /// Refusal fallbacks: on a policy decline the API reruns the request on a
@@ -16,14 +19,19 @@ pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 pub const CLEAR_AT_BETA: &str = "mid-conversation-system-clear-at-2026-08-21";
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 pub const DEFAULT_EFFORT: &str = "high";
-/// Non-streaming requests: large enough not to cut a turn off, small enough
-/// to stay under HTTP timeouts.
-pub const DEFAULT_MAX_TOKENS: u32 = 16_000;
+/// Responses stream, so HTTP timeouts do not bound this: room for a long
+/// turn without cutting it off.
+pub const DEFAULT_MAX_TOKENS: u32 = 64_000;
+/// The API sends a ping at least this often while a response streams, so a
+/// longer silence means the connection is gone.
+const READ_TIMEOUT: Duration = Duration::from_secs(300);
 const RETRIES: u32 = 3;
 
 /// Anything that answers a Messages request: the API, or a script in tests.
+/// `on` is told what to show while the response arrives; the return value is
+/// the whole message, as a non-streaming request would have returned it.
 pub trait Model: Send + Sync {
-    fn send(&self, body: &Value) -> Result<Value>;
+    fn send(&self, body: &Value, on: &mut dyn FnMut(Shown)) -> Result<Value>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +89,7 @@ pub fn request(s: &Settings, system: &str, tools: &Value, messages: &[Value]) ->
         "system": [{"type": "text", "text": system}],
         "tools": tools,
         "messages": messages,
+        "stream": true,
         "thinking": {"type": "adaptive"},
         "output_config": {"effort": s.effort},
         // Caches the longest stable prefix: the system prompt, tools and
@@ -112,15 +121,18 @@ impl Anthropic {
             .unwrap_or_else(|_| "https://api.anthropic.com".into())
             .trim_end_matches('/')
             .to_string();
+        // No overall timeout: a long response streams for as long as it
+        // takes. A silent connection is caught by the read timeout.
         let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(600))
+            .timeout_connect(Duration::from_secs(30))
+            .timeout_read(READ_TIMEOUT)
             .build();
         Ok(Self { agent, base, key })
     }
 }
 
 impl Model for Anthropic {
-    fn send(&self, body: &Value) -> Result<Value> {
+    fn send(&self, body: &Value, on: &mut dyn FnMut(Shown)) -> Result<Value> {
         let url = format!("{}/v1/messages", self.base);
         let mut attempt = 0;
         loop {
@@ -136,7 +148,18 @@ impl Model for Anthropic {
                 )
                 .send_json(body.clone());
             let wait = match res {
-                Ok(r) => return r.into_json::<Value>().context("read the API response"),
+                Ok(r) => match read_stream(r, on) {
+                    Ok(m) => return Ok(m),
+                    Err(e) => {
+                        let retryable =
+                            e.downcast_ref::<StreamError>().is_some_and(|s| s.retryable);
+                        if !retryable || attempt >= RETRIES {
+                            return Err(e.context("read the API's response stream"));
+                        }
+                        on(Shown::Retry(format!("{e:#}")));
+                        Duration::from_secs(1 << attempt)
+                    }
+                },
                 Err(ureq::Error::Status(code, r)) => {
                     let retry_after = r
                         .header("retry-after")
@@ -161,6 +184,28 @@ impl Model for Anthropic {
             thread::sleep(wait);
         }
     }
+}
+
+/// Reads a response's events as they arrive. A connection that drops
+/// mid-stream is a retryable `StreamError`, as is a stream that stops
+/// without `message_stop`.
+fn read_stream(r: ureq::Response, on: &mut dyn FnMut(Shown)) -> Result<Value> {
+    let mut acc = Accumulator::default();
+    for line in BufReader::new(r.into_reader()).lines() {
+        let line = line.map_err(|e| StreamError {
+            message: format!("the connection broke mid-stream: {e}"),
+            retryable: true,
+        })?;
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let ev: Value = serde_json::from_str(data.trim())
+            .map_err(|e| anyhow!("an event from the API is not JSON: {e}"))?;
+        if let Some(s) = acc.feed(&ev)? {
+            on(s);
+        }
+    }
+    acc.finish()
 }
 
 /// The API's error message, or the raw body.
@@ -229,6 +274,8 @@ mod tests {
         let msgs = vec![json!({"role": "user", "content": "hi"})];
         let b = request(&Settings::default(), "sys", &tools, &msgs);
         assert_eq!(b["model"], "claude-opus-5-5");
+        assert_eq!(b["stream"], true);
+        assert_eq!(b["max_tokens"], 64_000);
         assert_eq!(b["thinking"]["type"], "adaptive");
         assert_eq!(b["output_config"]["effort"], "high");
         assert_eq!(b["cache_control"]["type"], "ephemeral");

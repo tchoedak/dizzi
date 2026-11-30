@@ -32,7 +32,9 @@ A tracer bullet tests the Phase 2 bet directly: is noesis's own loop good enough
 
 ### The loop
 
-- **The request.** Default model `claude-opus-5-5` with adaptive thinking and effort `high`, `max_tokens` 16000, non-streaming. Prompt caching is automatic (`cache_control` on the request). `fallbacks: "default"` is set for the models that support it, so a policy decline is retried on a fallback model chosen by category.
+- **The request.** Default model `claude-opus-5-5` with adaptive thinking and effort `high`, `max_tokens` 64000, streamed.
+- **Streaming.** Text prints as it is written; thinking and each tool call show as one marker line (`[thinking]`, `[tool: bash]`) when they start. The events are assembled into the message a non-streaming request would return (`noesis_loop::sse`), so the history, transcript, caching and preserved thinking are unchanged. A stream that breaks or ends without `message_stop`, or an overloaded error mid-stream, sends the whole request again (up to 3 times) and says so; the broken attempt never enters the conversation. An unknown delta type or a tool input that is not valid JSON fails the turn instead of being guessed at; an input cut off at `max_tokens` becomes `{}`, and that call is never run. A silent connection is dropped after 5 minutes (the API pings while it streams).
+- **No eager tool input yet.** Tool inputs arrive whole, validated by `strict: true`. `eager_input_streaming` would show a large `write_file` as it is written, but turns that validation off; it waits until it is checked against the real API. Prompt caching is automatic (`cache_control` on the request). `fallbacks: "default"` is set for the models that support it, so a policy decline is retried on a fallback model chosen by category.
 - **The repository's instructions.** The system prompt carries the workspace's `AGENTS.md` (else `CLAUDE.md`), with lines that are only `@<path>` replaced by that file, cut at 20,000 characters, as Claude Code and Codex read them.
 - **History is append-only.** The model's content goes back exactly as it came, thinking blocks included. That's what preserved thinking requires.
 - **`tool_use`.** The loop runs each call, then sends back all results in one user message. Context noesisd adds after a call (a surprise, a memory, an intention) follows them as text.
@@ -47,7 +49,6 @@ A tracer bullet tests the Phase 2 bet directly: is noesis's own loop good enough
 
 ### Not in the tracer bullet
 
-- **Streaming:** output appears only when each response is complete.
 - **A TUI, interrupts or permission prompts.** The sandbox is the only boundary. There is no threat gate yet (item 4).
 - **MCP, subagents, web tools, images.**
 - **Resume.** Each `noesis run` is a new session.

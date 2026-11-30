@@ -44,15 +44,16 @@ fn stub(replies: Vec<Value>) -> String {
                     }
                     let mut body = vec![0; len];
                     reader.read_exact(&mut body).unwrap();
-                    let (status, text) = match replies.lock().unwrap().pop_front() {
-                        Some(r) => ("200 OK", r.to_string()),
+                    let (status, ctype, text) = match replies.lock().unwrap().pop_front() {
+                        Some(r) => ("200 OK", "text/event-stream", noesis_loop::sse::encode(&r)),
                         None => (
                             "400 Bad Request",
+                            "application/json",
                             json!({"error": {"message": "script ran out"}}).to_string(),
                         ),
                     };
                     let resp = format!(
-                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{text}",
+                        "HTTP/1.1 {status}\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\n\r\n{text}",
                         text.len()
                     );
                     if stream.write_all(resp.as_bytes()).is_err() {
