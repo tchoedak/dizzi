@@ -150,7 +150,9 @@ fn bench_mines_screens_runs_scores_and_reports() {
     git(&repo, &["commit", "-qm", "Add a comment and a test"]);
 
     let home = tmp.path().join("home");
-    let test_cmd = "for t in tests/*.sh; do sh \"$t\" || exit 1; done";
+    // The suite fails if it can see the API key.
+    let test_cmd =
+        "[ -z \"$ANTHROPIC_API_KEY\" ] || exit 9; for t in tests/*.sh; do sh \"$t\" || exit 1; done";
     let url = stub(vec![
         // full: writes the fix.
         reply(
@@ -210,7 +212,9 @@ fn bench_mines_screens_runs_scores_and_reports() {
     let claude = tmp.path().join("claude.sh");
     fs::write(
         &claude,
-        "#!/bin/sh\necho 'exit 0' > tests/test_greet.sh\necho '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":3,\"total_cost_usd\":0.05,\"result\":\"done\",\"usage\":{\"input_tokens\":5,\"output_tokens\":50}}'\n",
+        format!("#!/bin/sh\necho \"key=[$ANTHROPIC_API_KEY]\" > {}\necho 'exit 0' > tests/test_greet.sh\necho '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":3,\"total_cost_usd\":0.05,\"result\":\"done\",\"usage\":{{\"input_tokens\":5,\"output_tokens\":50}}}}'\n",
+            tmp.path().join("claude_env").display()
+        ),
     )
     .unwrap();
     fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
@@ -254,6 +258,11 @@ fn bench_mines_screens_runs_scores_and_reports() {
         "{full}"
     );
     assert_eq!(outcome("no-gating")["outcome"], "failed");
+    // Claude Code runs without the key: on the subscription, not the API.
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("claude_env")).unwrap(),
+        "key=[]\n"
+    );
     let c = outcome("claude");
     assert_eq!(
         (c["outcome"].as_str(), c["requests"].as_u64()),
