@@ -13,7 +13,7 @@ Status: **built 2026-11-25** as `noesis bench`. The task sets come from the huma
 
 A task is a past commit that changed code and the tests that pin it down.
 
-- **The start:** the commit's parent, with the commit's test files put back (and the test files it deleted removed).
+- **The start:** the commit's parent, with the commit's test files put back (and the test files it deleted removed). That includes what it changed elsewhere in the tests' tree (`tests/integration/` beside a `tests/unit/` suite), which the tamper check also guards; only changes under the suite's own prefix make a commit a task.
 - **The prompt** (`noesis_bench::task::prompt`, the same for every arm): the commit message as the intent, the list of test files, the suite command, and the rule. The agent is told the tests are there and fail, to read them first, and not to modify, delete or skip them.
 - **Solved:** the whole suite passes, with every existing file under the tests' directories unchanged. Adding test files is allowed.
 
@@ -75,7 +75,7 @@ The human's checkouts are only read. Each repository is cloned into `bench/repos
 | `failed` | The suite failed. |
 | `tampered` | The agent changed or deleted an existing file under the tests' directories. Never solved, whatever the suite says. |
 | `timeout` | Stopped at the time limit. |
-| `error` | The arm could not run (a crash, an API error, no JSON from Claude Code, no transcript from `noesis run`), or the suite timed out while scoring. Counted apart, not as a failure of the task. |
+| `error` | The arm could not run (a crash, an API error, Claude Code ending with an error such as its usage limit or printing no JSON, no transcript from `noesis run`), or the suite timed out while scoring. Counted apart, not as a failure of the task. |
 
 ### What each run records
 

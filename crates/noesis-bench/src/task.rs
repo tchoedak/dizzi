@@ -49,8 +49,20 @@ pub fn select(changed: &[Changed], layout: &Layout) -> Result<Selected, String> 
         code_files: Vec::new(),
         code_lines: 0,
     };
+    // The trees the test prefixes live in (`tests/` for `tests/unit/`): the
+    // tamper check guards all of them, so the commit's changes there are put
+    // back at the start too.
+    let trees: Vec<String> = layout
+        .tests
+        .iter()
+        .filter_map(|p| p.split('/').next().filter(|t| !t.is_empty()))
+        .map(|t| format!("{t}/"))
+        .collect();
+    let mut suite_tests = false;
     for c in changed {
-        if under(&c.path, &layout.tests) {
+        let in_suite = under(&c.path, &layout.tests);
+        suite_tests |= in_suite && c.status != 'D';
+        if in_suite || under(&c.path, &trees) {
             if c.status == 'D' {
                 s.deleted_tests.push(c.path.clone());
             } else {
@@ -61,7 +73,7 @@ pub fn select(changed: &[Changed], layout: &Layout) -> Result<Selected, String> 
             s.code_lines += c.lines;
         }
     }
-    if s.test_files.is_empty() {
+    if !suite_tests {
         return Err("no tests added or changed".into());
     }
     if s.code_files.is_empty() {
@@ -159,14 +171,29 @@ mod tests {
         .unwrap();
         assert_eq!(s.code_files, vec!["app/a.py", "app/b.py"]);
         assert_eq!(s.code_lines, 60);
+        // A test outside the suite's prefix but in the same tree is part of
+        // the commit's test side too: it is put back at the start, so an
+        // agent is not made to rewrite it and then called a tamperer.
         assert_eq!(
             s.test_files,
-            vec!["tests/unit/test_a.py", "tests/unit/fixtures/x.json"]
+            vec![
+                "tests/unit/test_a.py",
+                "tests/unit/fixtures/x.json",
+                "tests/integration/test_db.py"
+            ]
         );
         assert_eq!(s.deleted_tests, vec!["tests/unit/test_old.py"]);
         assert_eq!(
             select(&[c("app/a.py", 'M', 4)], &layout()),
             Err("no tests added or changed".into())
+        );
+        assert_eq!(
+            select(
+                &[c("app/a.py", 'M', 4), c("tests/integration/t.py", 'M', 4)],
+                &layout()
+            ),
+            Err("no tests added or changed".into()),
+            "only the suite's own tests make a task"
         );
         assert_eq!(
             select(
