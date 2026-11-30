@@ -36,6 +36,7 @@ cargo test --workspace
 - **Effects at the edges.** Gates, Transforms, Routers and Policies are pure. IO lives in Sources, Stores, Adapters, Sinks.
 - **Tests first** for behavior changes. Every new mechanism gets an ablation flag (inspiration 15).
 - **No literal secrets**, even fake ones, anywhere in the repo. Build test secrets at runtime (see `crates/noesisd/src/redact.rs` tests). The leak gate blocks pushes that contain them.
+- **Never name the human's private repositories** (the bench's task sets, anything under their work checkouts) in the repo, commit messages or PRs: no names, paths, layouts or suite commands. Those stay in `~/.noesis/bench/`.
 - **Never copy private session content** from a feedback brief into the repo, commit messages or replies. Synthesize minimal fixtures.
 - **Do not weaken safety code** (the evidence gate, and once built, `noesis-reflex` and ratchet floors) to satisfy feedback. Flag it instead.
 - Docs: no em dashes; use a plain `-`.

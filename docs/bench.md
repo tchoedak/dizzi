@@ -1,6 +1,6 @@
 # The ablation runner (D9)
 
-Status: **built 2026-11-25** as `noesis bench`. First task set: Veil.
+Status: **built 2026-11-25** as `noesis bench`. The task sets come from the human's private repositories; which ones, and how each is set up, is kept with the task sets in `~/.noesis/bench/`, never in this repo.
 
 `noesis run` has three things no one has measured: the loop itself, the workspace header ([agent-loop.md](agent-loop.md) section 5) and the output gate (section 6). Live use brings 1 or 2 sessions a day, so live data would take months. The runner answers the narrower questions in an afternoon: what does each mechanism cost or save on the same tasks, and does it break anything.
 
@@ -32,7 +32,11 @@ Every rejected commit is recorded with its reason in `bench/rejected/<repo>.json
 
 ### The environment
 
-The suite runs in one environment per repository, not one per commit. Veil's history moved from Poetry to uv, and today's `pyproject.toml` does not describe its old commits. So its tasks run with a venv built once from today's lock without the project itself (`uv sync --group test --no-install-project`), and `python -m pytest` imports each worktree's own code. A commit whose code needs other dependency versions fails screening and is left out.
+The suite runs in one environment per repository, not one per commit. A repository's packaging can change over its history (one moved from Poetry to uv), so today's lock may not describe its old commits. So a repository's tasks run with a venv built once from today's lock without the project itself (`uv sync --no-install-project`), and `python -m pytest` imports each worktree's own code. A commit whose code needs other dependency versions fails screening and is left out.
+
+Each suite runs the way the repository's own CI runs it: the same dependency groups, markers and paths. Where CI gets credentials from its secrets, the bench passes dummy values, so tests that only need a key to be set pass and tests that really call a service fail screening. Tests that depend on CI's Linux environment (GNU `timeout`, a case-sensitive filesystem) are deselected by name. `~/.noesis/bench/setup/envs.sh` rebuilds every environment.
+
+- **Unset `VIRTUAL_ENV`** before building an environment: Poetry installs into an inherited one, wherever it points. The runner removes it from every suite it runs.
 
 ### Isolation
 
@@ -91,15 +95,14 @@ The human's checkouts are only read. Each repository is cloned into `bench/repos
 ## Commands
 
 ```sh
-# Veil: tests in tests/unit/, code in veil/, the suite in the shared venv
-noesis bench mine ~/icc/github/veil --tests tests/unit/ --code veil/ \
-  --test-cmd "$HOME/.noesis/bench/repos/veil/.venv/bin/python -m pytest tests/unit/ -x -q -p no:cacheprovider"
-noesis bench run --repo veil            # needs ANTHROPIC_API_KEY; --max-cost 25 by default
+# a repository with tests in tests/unit/ and code in app/, its suite in a venv built in the clone
+noesis bench mine <checkout> --tests tests/unit/ --code app/ \
+  --test-cmd "$HOME/.noesis/bench/repos/<name>/.venv/bin/python -m pytest tests/unit/ -x -q -p no:cacheprovider"
+noesis bench run --repo <name>          # needs ANTHROPIC_API_KEY; --max-cost 25 by default
 noesis bench report
 ```
 
 ## Not yet
 
-- **Other repositories** (oaic, sift, rummage, o-llm, dyno): each needs its layout and suite command.
 - **An arm with noesisd** (the evidence gate, predictions) against the same tasks.
 - **Statistics beyond means and the paired counts.**
