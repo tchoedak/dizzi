@@ -337,7 +337,24 @@ impl Workspace {
 
 /// Seatbelt profile: everything allowed except writing files outside the
 /// workspace, temporary directories and tool caches.
+/// Files that hold credentials for noesis itself: commands may not read them,
+/// even though the sandbox otherwise allows reads anywhere.
+pub fn unreadable_files() -> Vec<PathBuf> {
+    match std::env::var("HOME") {
+        Ok(h) if !h.is_empty() => vec![PathBuf::from(h).join(".noesis/anthropic-key")],
+        _ => Vec::new(),
+    }
+}
+
 pub fn seatbelt_profile(root: &Path) -> String {
+    profile(root, &unreadable_files())
+}
+
+fn quote(p: &str) -> String {
+    p.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn profile(root: &Path, unreadable: &[PathBuf]) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
     let mut writable = vec![
         root.display().to_string(),
@@ -357,14 +374,18 @@ pub fn seatbelt_profile(root: &Path) -> String {
     }
     let paths: String = writable
         .iter()
-        .map(|p| {
-            format!(
-                " (subpath \"{}\")",
-                p.replace('\\', "\\\\").replace('"', "\\\"")
-            )
-        })
+        .map(|p| format!(" (subpath \"{}\")", quote(p)))
         .collect();
-    format!("(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*{paths})\n")
+    let mut p =
+        format!("(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*{paths})\n");
+    if !unreadable.is_empty() {
+        let files: String = unreadable
+            .iter()
+            .map(|f| format!(" (literal \"{}\")", quote(&f.display().to_string())))
+            .collect();
+        p.push_str(&format!("(deny file-read* file-write*{files})\n"));
+    }
+    p
 }
 
 /// The end of `s`, at most `MAX_OUTPUT_CHARS` characters.
@@ -486,6 +507,33 @@ mod tests {
         let escaped = target.exists();
         let _ = fs::remove_file(&target);
         assert!(outside.is_error && !escaped, "{outside:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_sandbox_cannot_read_noesis_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let secret = root.join("anthropic-key");
+        let other = root.join("other.txt");
+        fs::write(&secret, "s").unwrap();
+        fs::write(&other, "o").unwrap();
+        let cat = |f: &Path| {
+            Command::new("/usr/bin/sandbox-exec")
+                .arg("-p")
+                .arg(profile(&root, std::slice::from_ref(&secret)))
+                .args(["/bin/cat"])
+                .arg(f)
+                .output()
+                .unwrap()
+        };
+        let denied = cat(&secret);
+        assert!(
+            !denied.status.success() && denied.stdout.is_empty(),
+            "{denied:?}"
+        );
+        assert_eq!(cat(&other).stdout, b"o", "other reads still work");
+        assert!(seatbelt_profile(&root).contains(".noesis/anthropic-key"));
     }
 
     #[test]
