@@ -51,6 +51,7 @@ The human's checkouts are only read. Each repository is cloned into `bench/repos
 - **Same model and effort:** Claude Opus 5.5 at `high`.
 - **The same repository instructions:** `noesis run` now puts the repo's `AGENTS.md` (or `CLAUDE.md`) in its system prompt, as Claude Code does. Without it the comparison would be unfair.
 - **Claude Code runs with the human's own settings,** its sandbox and other hooks included: the baseline is Claude Code as it is used.
+- **The API key goes only to the `noesis run` arms.** Claude Code runs without it, so on the subscription rather than billed to the key outside `--max-cost`, and no suite can call the API with it.
 - **Sandbox:** the `noesis run` arms keep their Seatbelt sandbox (`--no-sandbox` for Linux).
 
 ## Runs

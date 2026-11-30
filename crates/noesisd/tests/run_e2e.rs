@@ -373,3 +373,46 @@ fn the_repl_reads_prompts_until_exit_and_runs_without_a_daemon() {
     // prompt, header, reply, prompt, header
     assert_eq!(seen[1].1["messages"].as_array().unwrap().len(), 5);
 }
+
+#[test]
+fn the_bash_tool_does_not_see_the_api_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("h");
+    fs::create_dir_all(&home).unwrap();
+    let (url, seen) = stub(vec![
+        reply(
+            "tool_use",
+            json!([{"type": "tool_use", "id": "t1", "name": "bash",
+                "input": {"command": "echo \"key=[$ANTHROPIC_API_KEY] token=[$ANTHROPIC_AUTH_TOKEN] home=[$NOESIS_HOME]\"",
+                    "timeout_secs": null, "full_output": null}}]),
+        ),
+        reply("end_turn", json!([{"type": "text", "text": "Done."}])),
+    ]);
+    let key = format!("test-{}", "key");
+    let out = Command::new(noesis_bin())
+        .args([
+            "run",
+            "-p",
+            "show the env",
+            "--no-sandbox",
+            "--no-daemon",
+            "--no-review",
+        ])
+        .current_dir(tmp.path())
+        .env("NOESIS_HOME", &home)
+        .env("ANTHROPIC_BASE_URL", &url)
+        .env("ANTHROPIC_API_KEY", &key)
+        .env("ANTHROPIC_AUTH_TOKEN", &key)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let sent = seen[1].1.to_string();
+    assert!(sent.contains("key=[] token=[] home=["), "{sent}");
+    assert!(!sent.contains(&key), "the key reached the model: {sent}");
+}

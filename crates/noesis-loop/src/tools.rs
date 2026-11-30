@@ -103,6 +103,11 @@ pub struct Outcome {
     pub host_input: Value,
 }
 
+/// Credentials `noesis run` reads at startup and its tools never need. They
+/// are removed from every command's environment, so nothing the model runs
+/// can print them into the conversation or spend them.
+pub const HIDDEN_ENV: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+
 impl Workspace {
     pub fn new(root: &Path, sandbox: bool) -> anyhow::Result<Self> {
         let root = fs::canonicalize(root)?;
@@ -271,6 +276,9 @@ impl Workspace {
         } else {
             Command::new("/bin/sh")
         };
+        for k in HIDDEN_ENV {
+            cmd.env_remove(k);
+        }
         cmd.arg("-c")
             .arg(format!("exec 2>&1\n{command}"))
             .current_dir(&self.root)

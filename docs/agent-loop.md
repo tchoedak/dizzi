@@ -22,7 +22,7 @@ A tracer bullet tests the Phase 2 bet directly: is noesis's own loop good enough
 |---|---|---|
 | ModelAdapter | `crates/noesis-loop/src/api.rs` | The Messages API over raw HTTP, since Rust has no official SDK. API version `2026-10-21`. Retries 408, 409, 429 and 5xx, and connection errors, honoring `retry-after`. Accounts tokens and cost. |
 | Tools | `crates/noesis-loop/src/tools.rs` | `read_file`, `write_file`, `edit_file` (one exact match) and `bash`. Each has a strict schema. File tools stay inside the workspace, symlinks included. |
-| Sandbox | same | `bash` runs under Seatbelt (`sandbox-exec`): writes are allowed only in the workspace, temporary directories and tool caches. Off macOS it refuses to run without `--no-sandbox`. |
+| Sandbox | same | `bash` runs under Seatbelt (`sandbox-exec`): writes are allowed only in the workspace, temporary directories and tool caches. Off macOS it refuses to run without `--no-sandbox`. Its commands never see `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`: the loop reads the key at startup, and a command that could print it would put it in the conversation. A task whose tests call the API needs the key passed some other way. |
 | TranscriptSink | `crates/noesis-loop/src/transcript.rs` | `~/.noesis/sessions/<session>.jsonl`, mode 0600, in Claude Code's shape, so noesisd's readers (predictions, prompts, sleep, the reports) work unchanged. Injected text is `isMeta`. Each response is recorded with the model that answered, its stop reason and its usage, so a report can price a session. |
 | Harness | `crates/noesis-loop/src/harness.rs` | noesisd over the same RPCs the hooks send. |
 | AgentLoop | `crates/noesis-loop/src/agent.rs` | The turn loop. |

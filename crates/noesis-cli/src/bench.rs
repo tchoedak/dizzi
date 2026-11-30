@@ -59,6 +59,16 @@ struct Ran {
 }
 
 /// Runs `cmd` in its own process group, killed as a group at `timeout`.
+/// Removes the API credentials from `cmd`: only the `noesis run` arms need
+/// them. A suite cannot call the API with the human's key, and Claude Code
+/// runs on the subscription, as documented, not billed outside the budget.
+fn without_api_key(cmd: &mut Command) -> &mut Command {
+    for k in noesis_loop::tools::HIDDEN_ENV {
+        cmd.env_remove(k);
+    }
+    cmd
+}
+
 fn run_cmd(mut cmd: Command, timeout: Duration) -> Result<Ran> {
     cmd.env_remove("VIRTUAL_ENV")
         .stdin(Stdio::null())
@@ -134,6 +144,7 @@ fn suite(dir: &Path, test_cmd: &str) -> Result<Ran> {
     c.args(["-c", test_cmd])
         .current_dir(dir)
         .env_remove("VIRTUAL_ENV");
+    without_api_key(&mut c);
     run_cmd(c, SUITE_TIMEOUT)
 }
 
@@ -708,6 +719,7 @@ fn run_one(b: &Bench, a: &RunArgs, t: &Task, arm: Arm, rep: u32) -> Result<RunRe
             ])
             .current_dir(&w.dir)
             .env("NOESIS_HOOKS", "off");
+            without_api_key(&mut c);
             let ran = run_cmd(c, a.timeout)?;
             if !ran.timed_out {
                 match record::claude_metrics(
