@@ -28,6 +28,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 noesis-client.workspace = true
+noesis-loop.workspace = true
 
 [lints]
 workspace = true

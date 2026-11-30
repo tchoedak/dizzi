@@ -904,9 +904,10 @@
         "fails": [
           "errors mapped to ModelError {rate_limit, auth, overload, invalid}; retries bounded and logged"
         ],
-        "notes": "Built 2026-11-24: the Anthropic Messages API over raw HTTP behind the Model trait; OpenAI not yet (D5).",
+        "notes": "Built 2026-11-24: the Anthropic Messages API over raw HTTP behind the Model trait; OpenAI not yet (D5). Streams since 2026-11-30: noesis_loop::sse assembles the events into the non-streaming message (pure); a broken stream resends the request.",
         "paths": [
-          "crates/noesis-loop/src/api.rs"
+          "crates/noesis-loop/src/api.rs",
+          "crates/noesis-loop/src/sse.rs"
         ]
       },
       "shape": "box",

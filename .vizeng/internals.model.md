@@ -339,8 +339,8 @@ purpose: Sole caller of LLM APIs behind one provider trait (D5).
 does: messages, tools, streaming; token and cost accounting
 effects: HTTPS to Anthropic and OpenAI
 fails: errors mapped to ModelError {rate_limit, auth, overload, invalid}; retries bounded and logged
-paths: crates/noesis-loop/src/api.rs
-notes: Built 2026-11-24: the Anthropic Messages API over raw HTTP behind the Model trait; OpenAI not yet (D5).
+paths: crates/noesis-loop/src/api.rs; crates/noesis-loop/src/sse.rs
+notes: Built 2026-11-24: the Anthropic Messages API over raw HTTP behind the Model trait; OpenAI not yet (D5). Streams since 2026-11-30: noesis_loop::sse assembles the events into the non-streaming message (pure); a broken stream resends the request.
 
 ## HostEventContract [Contract] (proposed)
 group: contracts
