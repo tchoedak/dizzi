@@ -556,3 +556,135 @@ fn a_resumed_session_extends_the_last_request_byte_for_byte() {
     // One session, one transcript.
     assert_eq!(fs::read_dir(home.join("sessions")).unwrap().count(), 1);
 }
+
+fn sigint(pid: u32) {
+    let ok = Command::new("kill")
+        .args(["-INT", &pid.to_string()])
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "kill -INT {pid}");
+}
+
+/// Waits until the stub has seen `n` requests, then a little longer, so the
+/// tool call they asked for is running.
+fn after_requests(seen: &Seen, n: usize) {
+    let started = std::time::Instant::now();
+    while seen.lock().unwrap().len() < n {
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+}
+
+fn sleep_call() -> Value {
+    reply(
+        "tool_use",
+        json!([{"type": "tool_use", "id": "t1", "name": "bash",
+            "input": {"command": "sleep 30", "timeout_secs": null, "full_output": null}}]),
+    )
+}
+
+#[test]
+fn ctrl_c_interrupts_the_turn_and_the_repl_goes_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("h");
+    fs::create_dir_all(&home).unwrap();
+    let (url, seen) = stub(vec![
+        sleep_call(),
+        reply(
+            "end_turn",
+            json!([{"type": "text", "text": "Next answer."}]),
+        ),
+    ]);
+    let mut child = Command::new(noesis_bin())
+        .args(["run", "--no-sandbox", "--no-daemon"])
+        .current_dir(tmp.path())
+        .env("NOESIS_HOME", &home)
+        .env("ANTHROPIC_BASE_URL", &url)
+        .env("ANTHROPIC_API_KEY", format!("test-{}", "key"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"wait a while\n").unwrap();
+    after_requests(&seen, 1);
+    let started = std::time::Instant::now();
+    sigint(child.id());
+    stdin.write_all(b"go on\n/exit\n").unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "the sleep was killed"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stdout.contains("noesis: interrupted") && stdout.contains("Next answer."),
+        "{stdout}"
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let msgs = seen[1].1["messages"].as_array().unwrap();
+    // prompt, header, the call, its killed result and the note, the next
+    // prompt, header.
+    let interrupted = &msgs[3]["content"];
+    assert!(
+        interrupted[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("the human interrupted"),
+        "{interrupted}"
+    );
+    assert!(interrupted[1]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("[The human interrupted this turn."));
+    assert_eq!(msgs[4]["content"], "go on");
+}
+
+#[test]
+fn ctrl_c_ends_a_one_prompt_run_with_130_and_it_resumes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("h");
+    fs::create_dir_all(&home).unwrap();
+    let (url, seen) = stub(vec![
+        sleep_call(),
+        reply("end_turn", json!([{"type": "text", "text": "Resumed."}])),
+    ]);
+    let noesis = |args: &[&str]| {
+        let mut c = Command::new(noesis_bin());
+        c.args(["run", "--no-sandbox", "--no-daemon"])
+            .args(args)
+            .current_dir(tmp.path())
+            .env("NOESIS_HOME", &home)
+            .env("ANTHROPIC_BASE_URL", &url)
+            .env("ANTHROPIC_API_KEY", format!("test-{}", "key"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c
+    };
+    let child = noesis(&["-p", "wait a while"]).spawn().unwrap();
+    after_requests(&seen, 1);
+    sigint(child.id());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(130),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = noesis(&["--resume", "-p", "go on"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let seen = seen.lock().unwrap();
+    let msgs = seen[1].1["messages"].as_array().unwrap();
+    assert_eq!(msgs[4]["content"], "go on");
+}

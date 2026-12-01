@@ -5,12 +5,15 @@
 
 use std::fs;
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+
+use crate::interrupt::Interrupt;
 
 /// Longest tool output returned to the model, from the end.
 pub const MAX_OUTPUT_CHARS: usize = 30_000;
@@ -90,6 +93,8 @@ pub struct Workspace {
     /// Canonical.
     pub root: PathBuf,
     pub sandbox: bool,
+    /// Kills a running command when the human interrupts the turn.
+    pub interrupt: Interrupt,
 }
 
 /// What a call did, for the model and for noesisd.
@@ -108,6 +113,19 @@ pub struct Outcome {
 /// can print them into the conversation or spend them.
 pub const HIDDEN_ENV: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
 
+/// Kills a command started in its own process group, with everything it
+/// started. `child.kill()` alone would leave its children running, holding
+/// the output pipe open.
+fn kill_group(child: &mut std::process::Child) {
+    let group = format!("-{}", child.id());
+    let _ = Command::new("/bin/kill")
+        .args(["-KILL", "--", &group])
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 impl Workspace {
     pub fn new(root: &Path, sandbox: bool) -> anyhow::Result<Self> {
         let root = fs::canonicalize(root)?;
@@ -116,7 +134,11 @@ impl Workspace {
                 "the bash sandbox needs macOS (sandbox-exec); run with --no-sandbox to run commands unconfined"
             );
         }
-        Ok(Self { root, sandbox })
+        Ok(Self {
+            root,
+            sandbox,
+            interrupt: Interrupt::default(),
+        })
     }
 
     /// Resolves a path the model gave, which must stay inside the root,
@@ -279,6 +301,10 @@ impl Workspace {
         for k in HIDDEN_ENV {
             cmd.env_remove(k);
         }
+        // Its own process group: the terminal's Ctrl-C reaches only noesis,
+        // which decides what to kill, and a kill takes the command's
+        // children with it.
+        cmd.process_group(0);
         cmd.arg("-c")
             .arg(format!("exec 2>&1\n{command}"))
             .current_dir(&self.root)
@@ -296,12 +322,17 @@ impl Workspace {
             buf
         });
         let started = Instant::now();
+        let mut interrupted = false;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(s)) => break Some(s),
+                Ok(None) if self.interrupt.raised() => {
+                    kill_group(&mut child);
+                    interrupted = true;
+                    break None;
+                }
                 Ok(None) if started.elapsed() >= Duration::from_secs(secs) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_group(&mut child);
                     break None;
                 }
                 Ok(None) => thread::sleep(Duration::from_millis(50)),
@@ -311,7 +342,11 @@ impl Workspace {
         let out = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
         match status {
             None => Outcome {
-                content: format!("{}\n[killed after {secs}s]", tail(&out)),
+                content: if interrupted {
+                    format!("{}\n[killed: the human interrupted the turn]", tail(&out))
+                } else {
+                    format!("{}\n[killed after {secs}s]", tail(&out))
+                },
                 is_error: true,
                 exit_code: None,
                 host_tool: "Bash".into(),
@@ -483,6 +518,21 @@ mod tests {
             slow.is_error && slow.content.contains("[killed after 1s]"),
             "{slow:?}"
         );
+    }
+
+    #[test]
+    fn a_kill_takes_the_commands_children_with_it() {
+        let (_d, w) = ws(false);
+        let started = Instant::now();
+        let r = w.run(
+            "bash",
+            &json!({"command": "(sleep 2; touch late.txt) & sleep 30", "timeout_secs": 1}),
+        );
+        assert!(r.content.contains("[killed after 1s]"), "{r:?}");
+        // The background child held the output pipe; it died with the group.
+        assert!(started.elapsed() < Duration::from_millis(1900));
+        thread::sleep(Duration::from_millis(1500));
+        assert!(!w.root.join("late.txt").exists());
     }
 
     #[cfg(target_os = "macos")]

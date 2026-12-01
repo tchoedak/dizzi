@@ -4,7 +4,10 @@
 //! lets it stop. History is append-only.
 
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::Result;
 use noesis_contracts::{ReviewRequested, SessionStarted, StopRequested, ToolEnded};
@@ -24,6 +27,9 @@ use crate::transcript::Transcript;
 pub const MAX_STEPS: usize = 200;
 /// Characters of a tool's result echoed to the terminal.
 const ECHO_CHARS: usize = 200;
+
+/// What the model is told after the human interrupts a turn.
+pub const INTERRUPTED: &str = "[The human interrupted this turn. Whatever you were writing or running was stopped; anything not shown above never happened. Wait for their next message.]";
 
 pub const BASE_SYSTEM: &str = "You are noesis, a coding agent working in a repository on the user's machine. You act through four tools: read_file, write_file, edit_file and bash (sandboxed: it can write only inside the workspace and temporary directories).
 
@@ -285,20 +291,18 @@ impl Agent {
             if self.header {
                 self.push_header(&prompt_id)?;
             }
+            if self.workspace.interrupt.raised() {
+                return self.interrupted(&prompt_id, vec![], usage, gate_blocks);
+            }
             let body = request(
                 &self.settings,
                 &self.system,
                 &tools,
                 self.history.messages(),
             );
-            let model = self.model.clone();
-            let out = &mut self.out;
-            let mut open_line = false;
-            let resp = model.send(&body, &mut |s| show(out, &mut open_line, s));
-            if open_line {
-                let _ = writeln!(self.out);
-            }
-            let resp = resp?;
+            let Some(resp) = self.ask(body)? else {
+                return self.interrupted(&prompt_id, vec![], usage, gate_blocks);
+            };
             let u = Usage::of(&resp);
             self.ledger.context(u.input + u.cache_read + u.cache_write);
             usage.add(u);
@@ -320,9 +324,20 @@ impl Agent {
                     let mut results = Vec::new();
                     let mut notes = Vec::new();
                     for call in calls {
+                        if self.workspace.interrupt.raised() {
+                            results.push(json!({"type": "tool_result", "tool_use_id": call["id"],
+                                "content": "not run: the human interrupted the turn", "is_error": true}));
+                            continue;
+                        }
                         let (r, note) = self.run_tool(&prompt_id, call);
                         results.push(r);
                         notes.extend(note);
+                    }
+                    if self.workspace.interrupt.raised() {
+                        for n in notes {
+                            results.push(json!({"type": "text", "text": n}));
+                        }
+                        return self.interrupted(&prompt_id, results, usage, gate_blocks);
                     }
                     for n in notes {
                         results.push(json!({"type": "text", "text": n}));
@@ -393,6 +408,70 @@ impl Agent {
         })
     }
 
+    /// One model request, shown as it streams. It runs on its own thread so
+    /// an interrupt returns at once (`None`) even while the API is silent;
+    /// the request then stops at its next event and closes the connection.
+    fn ask(&mut self, body: Value) -> Result<Option<Value>> {
+        enum Msg {
+            Shown(Shown),
+            Done(Result<Value>),
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let model = self.model.clone();
+        let worker_stop = stop.clone();
+        thread::spawn(move || {
+            let shown = tx.clone();
+            let r = model.send(&body, &worker_stop, &mut |s| {
+                let _ = shown.send(Msg::Shown(s));
+            });
+            let _ = tx.send(Msg::Done(r));
+        });
+        let mut open_line = false;
+        let end = loop {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Msg::Shown(s)) => show(&mut self.out, &mut open_line, s),
+                Ok(Msg::Done(r)) => break r.map(Some),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if self.workspace.interrupt.raised() {
+                        stop.store(true, Ordering::SeqCst);
+                        break Ok(None);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err(anyhow::anyhow!("the model request ended without an answer"))
+                }
+            }
+        };
+        if open_line {
+            let _ = writeln!(self.out);
+        }
+        end
+    }
+
+    /// Ends a turn the human interrupted: the results of the calls that ran
+    /// (any left get "not run"), then a note, so the model knows its last
+    /// response, or the rest of it, never arrived.
+    fn interrupted(
+        &mut self,
+        prompt_id: &str,
+        mut content: Vec<Value>,
+        usage: Usage,
+        gate_blocks: u32,
+    ) -> Result<TurnEnd> {
+        content.push(json!({"type": "text", "text": INTERRUPTED}));
+        self.push_meta(prompt_id, content)?;
+        self.workspace.interrupt.clear();
+        self.say("noesis: interrupted");
+        Ok(TurnEnd {
+            text: String::new(),
+            prompt_id: prompt_id.to_string(),
+            stop_reason: "interrupted".into(),
+            usage,
+            gate_blocks,
+        })
+    }
+
     /// Runs one call; returns its result block and any context noesisd adds.
     fn run_tool(&mut self, prompt_id: &str, call: &Value) -> (Value, Option<String>) {
         let id = call["id"].as_str().unwrap_or_default().to_string();
@@ -402,24 +481,21 @@ impl Agent {
             "bash" => input["command"].as_str().unwrap_or_default().to_string(),
             _ => input["path"].as_str().unwrap_or_default().to_string(),
         };
+        // Shown before it runs, so the human sees what an interrupt would stop.
+        self.say(&format!("  · {name} {label}"));
         let started = std::time::Instant::now();
         let o = self.workspace.run(name, input);
-        let first: String = o
-            .content
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .take(ECHO_CHARS)
-            .collect();
-        self.say(&format!(
-            "  · {name} {label}{}",
-            if o.is_error {
-                format!("  [error] {first}")
-            } else {
-                String::new()
-            }
-        ));
+        if o.is_error {
+            let first: String = o
+                .content
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or_default()
+                .chars()
+                .take(ECHO_CHARS)
+                .collect();
+            self.say(&format!("    [error] {first}"));
+        }
         let mut seen = o.host_input.clone();
         if let Some(rel) = o.host_input["file_path"].as_str().and_then(|p| {
             std::path::Path::new(p)
@@ -528,7 +604,12 @@ mod tests {
     impl Model for Scripted {
         /// Each reply goes through the event stream the API would send for
         /// it, so these tests exercise the streaming path too.
-        fn send(&self, body: &Value, on: &mut dyn FnMut(Shown)) -> Result<Value> {
+        fn send(
+            &self,
+            body: &Value,
+            _stop: &AtomicBool,
+            on: &mut dyn FnMut(Shown),
+        ) -> Result<Value> {
             self.seen.lock().unwrap().push(body.clone());
             let reply = self
                 .replies
@@ -1021,5 +1102,105 @@ mod tests {
         .unwrap()
         .to_string();
         assert!(e.contains("resume it from there"), "{e}");
+    }
+
+    /// A model that never answers until it is stopped, as when the API is
+    /// silent while it thinks.
+    struct Silent {
+        seen: Mutex<Vec<Value>>,
+    }
+
+    impl Model for Silent {
+        fn send(&self, body: &Value, stop: &AtomicBool, _: &mut dyn FnMut(Shown)) -> Result<Value> {
+            self.seen.lock().unwrap().push(body.clone());
+            while !stop.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(crate::interrupt::Interrupted.into())
+        }
+    }
+
+    fn interrupt_after(a: &Agent, ms: u64) {
+        let i = a.workspace.interrupt.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(ms));
+            i.raise();
+        });
+    }
+
+    #[test]
+    fn an_interrupt_ends_a_silent_request_at_once_and_tells_the_model() {
+        let model = Arc::new(Silent {
+            seen: Mutex::new(Vec::new()),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path(), false).unwrap();
+        let mut a = Agent::new(
+            model.clone(),
+            Arc::new(Recorder::default()),
+            ws,
+            Settings::default(),
+            &dir.path().join("t"),
+            Box::new(std::io::sink()),
+        )
+        .unwrap();
+        interrupt_after(&a, 100);
+        let started = std::time::Instant::now();
+        let end = a.turn("think hard", Origin::Human).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(end.stop_reason, "interrupted");
+        assert!(!a.workspace.interrupt.raised(), "cleared once handled");
+        // The header no response followed is gone; the note follows the prompt.
+        let roles: Vec<&str> = a
+            .history
+            .messages()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["user", "user"]);
+        assert_eq!(a.history.messages()[1]["content"][0]["text"], INTERRUPTED);
+        // And the session resumes to the same history.
+        let r =
+            crate::resume::replay(&std::fs::read_to_string(a.transcript_path()).unwrap()).unwrap();
+        assert_eq!(r.history, a.history);
+    }
+
+    #[test]
+    fn an_interrupt_kills_the_running_command_and_skips_the_calls_after_it() {
+        let model = Scripted::new(vec![reply(
+            "tool_use",
+            json!([{"type": "tool_use", "id": "t1", "name": "bash",
+                "input": {"command": "sleep 30", "timeout_secs": null}},
+                {"type": "tool_use", "id": "t2", "name": "bash",
+                "input": {"command": "touch after.txt", "timeout_secs": null}}]),
+        )]);
+        let (_d, mut a) = agent(model, Arc::new(Recorder::default()));
+        interrupt_after(&a, 300);
+        let started = std::time::Instant::now();
+        let end = a.turn("wait", Origin::Human).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(end.stop_reason, "interrupted");
+        assert!(!a.workspace.root.join("after.txt").exists());
+        let last = a.history.messages().last().unwrap()["content"].clone();
+        assert_eq!(last[0]["tool_use_id"], "t1");
+        assert!(
+            last[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("the human interrupted"),
+            "{last}"
+        );
+        // t2 never ran; its result says so, then the note.
+        let t2 = last
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["tool_use_id"] == "t2")
+            .unwrap();
+        assert_eq!(t2["content"], "not run: the human interrupted the turn");
+        assert_eq!(
+            last.as_array().unwrap().last().unwrap()["text"],
+            INTERRUPTED
+        );
     }
 }
