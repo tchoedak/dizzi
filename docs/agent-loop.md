@@ -16,7 +16,7 @@ A tracer bullet tests the Phase 2 bet directly: is noesis's own loop good enough
 
 ## What it is
 
-`noesis run` in a repo starts a plain line REPL. `noesis run -p "<prompt>"` runs one prompt and exits.
+`noesis run` in a repo starts a REPL. `noesis run -p "<prompt>"` runs one prompt and exits.
 
 | Part | Path | What it does |
 |---|---|---|
@@ -32,6 +32,7 @@ A tracer bullet tests the Phase 2 bet directly: is noesis's own loop good enough
 | Resume | `crates/noesis-loop/src/resume.rs` | A session rebuilt from its transcript (pure). |
 | Nap | `crates/noesis-loop/src/nap.rs` | When a nap is due, and the texts of the checkpoint request and the wake (pure). |
 | REPL | `crates/noesis-cli/src/run.rs` | Input, background review, cost lines, `--resume`. |
+| LineEditor | `crates/noesis-cli/src/editor.rs`, `prompt.rs` | The prompt at a terminal: the message, its cursor, history and layout (pure), and the raw-mode terminal that draws it. |
 
 ### The loop
 
@@ -53,6 +54,8 @@ A tracer bullet tests the Phase 2 bet directly: is noesis's own loop good enough
   - After the turn, it goes to `review.turn` in the background. Findings start a continuation with `stop_hook_active`, and that turn also goes to review, which is how noesisd links it as the fix turn.
 - **The output gate.** Each tool result passes through the gate before it enters the conversation (section 6). noesisd, the evidence gate and the header see the raw output.
 - **The workspace header.** Before every request the loop renders the header and adds it after the last user message (section 5).
+- **The prompt.** At a terminal, a small line editor reads the message, in raw mode only while the human types. A message can be any length and span lines: a paste keeps its newlines (bracketed paste, or for a terminal without it, an Enter with more input already waiting), and `\` or Alt before Enter, or Ctrl-J, starts a new line. Arrows, Home and End (Ctrl-A, Ctrl-E), Ctrl-U and Ctrl-W edit it; Up and Down walk this session's prompts. Ctrl-C clears what was typed, and on an empty prompt counts toward quitting; Ctrl-D on an empty prompt quits. A review's wake that arrives mid-message runs its turn and the message is shown again after. Piped input is read a line at a time, one prompt per line, as before.
+  - Why not the terminal's own line mode: a paste became one turn per line, and macOS holds a line at 1024 bytes, so a longer pasted line never arrived and the REPL hung.
 - **Interrupts.** Ctrl-C stops the turn: a model request is dropped at once (it runs on its own thread, and closes its connection at the next event, so the API stops generating), and a running command is killed with everything it started. The model gets the results of the calls that ran, "not run" for the rest, and a note that the human interrupted; a response cut off is discarded, as a broken stream is. The REPL then waits for the next prompt; `-p` exits 130. A second Ctrl-C before the turn has stopped exits at once, and two at the prompt within 2 seconds quit. Each bash command runs in its own process group, so the terminal's Ctrl-C reaches only noesis, which decides what to kill; the same group kill ends a timed-out command's children.
 - **Naps (13.3).** When the last request's context reaches 800k tokens (`--nap-at TOKENS`; `--no-nap` is the ablation), the next request asks for a checkpoint instead: the task, what is finished and how it was checked, what was learned that the code does not say, and the exact next steps. The request goes where the header goes, so it extends the history unchanged and reads it from the cache. Calls made in the checkpoint response are not run. Then the conversation starts over with one message: the checkpoint and the human's request for this turn, followed by a fresh header. The ledger carries over (edits, last check, turn count), and the output gate starts empty, since nothing it would point back to is in view. The transcript marks the nap (`noesis_nap`), so a resume replays it.
   - Checked against the real API (2026-11-30, a two-bug fix with `--nap-at 1900`): the checkpoint request read 2,345 of its 2,734 tokens from the cache and made no tool calls, the fresh conversation finished the task, and a resume of the napped session read the post-nap conversation from the cache.

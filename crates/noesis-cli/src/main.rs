@@ -1,12 +1,14 @@
 //! `noesis`: CliEntry, HookEntry and (later) McpToolEntry.
 
 mod bench;
+mod editor;
 mod episode_hooks;
 mod eval;
 mod eval_memory;
 mod eval_review;
 mod hook;
 mod later;
+mod prompt;
 mod review_hook;
 mod run;
 mod transcript;
