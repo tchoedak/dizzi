@@ -2,10 +2,11 @@
 *.db
 *.db-wal
 *.db-shm
-.noesis/
+.dizzi/
 .env
 .env.*
 .DS_Store
 __pycache__/
 .venv/
-.noesis-fixer/
+.dizzi-fixer/
+*.swp

@@ -1,11 +1,11 @@
 {
   "vizeng": 1,
   "kind": "system",
-  "title": "Noesis system architecture",
-  "summary": "Per-user daemon (noesisd) with thin clients over JSON-RPC on a Unix socket. Phase 1 runs inside Claude Code via hooks + an MCP server; Phase 2 adds Noesis's own agent loop. Status convention: solid = Phase 1 scope, dashed (proposed) = Phase 2. Nothing is implemented yet. Numbers like (2.6) reference docs/inspiration.md.",
+  "title": "Dizzi system architecture",
+  "summary": "Per-user daemon (dizzid) with thin clients over JSON-RPC on a Unix socket. Phase 1 runs inside Claude Code via hooks + an MCP server; Phase 2 adds Dizzi's own agent loop. Status convention: solid = Phase 1 scope, dashed (proposed) = Phase 2. Nothing is implemented yet. Numbers like (2.6) reference docs/inspiration.md.",
   "technique": {
     "name": "The log as the backbone (Jay Kreps) + Everything fails (Werner Vogels)",
-    "why": "Noesis's learning is offline replay: the append-only episode log is the system of record, and memory, caution markers, habits and the model scoreboard are all derived state rebuilt by the sleep job and by the eval harness (3.x, D9). Making the log primary keeps derived state disposable and ablations replayable. Vogels's lens covers the one hard failure rule from D2: when the daemon is unreachable, safety paths fail closed (threat veto is embedded in the hook adapter) and every other path fails open loudly. Research was offline, from the method catalog and known Claude Code / Codex designs."
+    "why": "Dizzi's learning is offline replay: the append-only episode log is the system of record, and memory, caution markers, habits and the model scoreboard are all derived state rebuilt by the sleep job and by the eval harness (3.x, D9). Making the log primary keeps derived state disposable and ablations replayable. Vogels's lens covers the one hard failure rule from D2: when the daemon is unreachable, safety paths fail closed (threat veto is embedded in the hook adapter) and every other path fails open loudly. Research was offline, from the method catalog and known Claude Code / Codex designs."
   },
   "nodes": [
     {
@@ -15,7 +15,7 @@
       "color": "gray",
       "group": "external",
       "card": {
-        "purpose": "Phase 1 host agent loop; Noesis rides on its hooks and MCP.",
+        "purpose": "Phase 1 host agent loop; Dizzi rides on its hooks and MCP.",
         "tech": "Claude Code hooks + MCP",
         "notes": "Codex adapters where its extension points allow. Exact hook coverage is open item O5."
       },
@@ -57,13 +57,13 @@
     {
       "id": "hook-adapter",
       "shape": "box",
-      "label": "noesis hook <event>",
+      "label": "dizzi hook <event>",
       "color": "blue",
       "group": "clients",
       "card": {
         "purpose": "Per-tool-call entry from the host; forwards events, applies verdicts.",
         "tech": "Rust static binary, ms startup",
-        "notes": "Embeds the fast threat path (6.1) so risky actions are denied when noesisd is unreachable (fail closed). Other features degrade with a visible warning."
+        "notes": "Embeds the fast threat path (6.1) so risky actions are denied when dizzid is unreachable (fail closed). Other features degrade with a visible warning."
       },
       "w": 170,
       "h": 70,
@@ -73,12 +73,12 @@
     {
       "id": "mcp-server",
       "shape": "box",
-      "label": "noesis mcp",
+      "label": "dizzi mcp",
       "color": "blue",
       "group": "clients",
       "card": {
         "purpose": "Exposes memory, intentions and predictions as tools to the host model.",
-        "tech": "stdio MCP server, thin client of noesisd"
+        "tech": "stdio MCP server, thin client of dizzid"
       },
       "w": 170,
       "h": 70,
@@ -88,7 +88,7 @@
     {
       "id": "cli",
       "shape": "box",
-      "label": "noesis CLI",
+      "label": "dizzi CLI",
       "color": "blue",
       "group": "clients",
       "card": {
@@ -104,7 +104,7 @@
     {
       "id": "tui",
       "shape": "box",
-      "label": "noesis tui",
+      "label": "dizzi tui",
       "color": "blue",
       "status": "proposed",
       "group": "clients",
@@ -124,7 +124,7 @@
       "color": "purple",
       "group": "daemon-core",
       "card": {
-        "purpose": "Single entry into noesisd for all clients.",
+        "purpose": "Single entry into dizzid for all clients.",
         "tech": "JSON-RPC 2.0 over Unix socket + NDJSON event stream; 0600 socket, no network listener"
       },
       "w": 170,
@@ -293,7 +293,7 @@
         "purpose": "System of record: append-only per-session episodes.",
         "tech": "JSONL, compressed on rotation, 0600",
         "paths": [
-          "~/.noesis/episodes/"
+          "~/.dizzi/episodes/"
         ]
       },
       "w": 96,
@@ -311,7 +311,7 @@
         "purpose": "Derived state: memories, location index, intentions, caution markers, habits, scoreboard.",
         "tech": "SQLite WAL + FTS5",
         "paths": [
-          "~/.noesis/state.db"
+          "~/.dizzi/state.db"
         ]
       },
       "w": 96,
@@ -322,7 +322,7 @@
     {
       "id": "agent-loop",
       "shape": "box",
-      "label": "Noesis agent loop",
+      "label": "Dizzi agent loop",
       "color": "blue",
       "status": "proposed",
       "group": "phase2",

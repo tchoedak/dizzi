@@ -1,68 +1,68 @@
-# Noesis's own agent loop (Phase 2, tracer bullet)
+# Dizzi's own agent loop (Phase 2, tracer bullet)
 
-Status: **tracer bullet built 2026-11-24**: `noesis run`. The workspace header (section 5) and the output gate (section 6) were added 2026-11-25.
+Status: **tracer bullet built 2026-11-24**: `dizzi run`. The workspace header (section 5) and the output gate (section 6) were added 2026-11-25.
 Decision: [D3](decisions.md#d3-phasing-host-inside-existing-harnesses-first---accepted) was amended on 2026-11-24 to start Phase 2 now, as a tracer bullet judged on real tasks. Before, it waited for Phase 1 data.
 
 ## Why now
 
 D3 said to build Phase 2 once Phase 1 metrics justified it and the host became the limit. Two things changed the call:
-- **Phase 1 data comes slowly.** noesisd sees about 1 or 2 of the human's sessions a day, so the A/B comparisons for items 2, 5 and 6 will take months.
+- **Phase 1 data comes slowly.** dizzid sees about 1 or 2 of the human's sessions a day, so the A/B comparisons for items 2, 5 and 6 will take months.
 - **The host is already the limit for the ideas Phase 2 exists for.** [Spike O5](spikes/o5-hook-surface.md) found that hooks cannot do these:
   - render a workspace header instead of an accumulating transcript (1.1)
   - gate or rewrite tool output (8.2, 8.3)
   - replace compaction with naps (13.3)
 
-A tracer bullet tests the Phase 2 bet directly: is noesis's own loop good enough for real work, and do its mechanisms help? It does that by running real tasks side by side with Claude Code.
+A tracer bullet tests the Phase 2 bet directly: is dizzi's own loop good enough for real work, and do its mechanisms help? It does that by running real tasks side by side with Claude Code.
 
 ## What it is
 
-`noesis run` in a repo starts a REPL. `noesis run -p "<prompt>"` runs one prompt and exits.
+`dizzi run` in a repo starts a REPL. `dizzi run -p "<prompt>"` runs one prompt and exits.
 
 | Part | Path | What it does |
 |---|---|---|
-| ModelAdapter | `crates/noesis-loop/src/api.rs` | The Messages API over raw HTTP, since Rust has no official SDK. API version `2026-10-21`. Retries 408, 409, 429 and 5xx, and connection errors, honoring `retry-after`. Accounts tokens and cost. |
-| Tools | `crates/noesis-loop/src/tools.rs` | `read_file`, `write_file`, `edit_file` (one exact match) and `bash`. Each has a strict schema. File tools stay inside the workspace, symlinks included. |
-| Sandbox | same | `bash` runs under Seatbelt (`sandbox-exec`): writes are allowed only in the workspace, temporary directories and tool caches. Off macOS it refuses to run without `--no-sandbox`. Its commands never see `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`: the loop reads the key at startup, and a command that could print it would put it in the conversation. A task whose tests call the API needs the key passed some other way. Reads are allowed anywhere except noesis's own key file, `~/.noesis/anthropic-key`. |
-| TranscriptSink | `crates/noesis-loop/src/transcript.rs` | `~/.noesis/sessions/<session>.jsonl`, mode 0600, in Claude Code's shape, so noesisd's readers (predictions, prompts, sleep, the reports) work unchanged. Injected text is `isMeta`. Each response is recorded with the model that answered, its stop reason and its usage, so a report can price a session. The first entry (`noesis_session`) holds the system prompt as sent, the settings and the workspace, and each header entry the ledger it was rendered from, so a session can resume. |
-| Harness | `crates/noesis-loop/src/harness.rs` | noesisd over the same RPCs the hooks send. |
-| AgentLoop | `crates/noesis-loop/src/agent.rs` | The turn loop. |
-| OutputGate | `crates/noesis-loop/src/gating.rs` | What of each tool output enters the conversation (section 6). Pure. |
-| WorkspaceHeader | `crates/noesis-loop/src/header.rs` | The header's ledger and renderer (pure), and the git read for its body state (section 5). |
-| History | `crates/noesis-loop/src/history.rs` | The messages as the API receives them (pure). The loop and resume both build them through it. |
-| Resume | `crates/noesis-loop/src/resume.rs` | A session rebuilt from its transcript (pure). |
-| Nap | `crates/noesis-loop/src/nap.rs` | When a nap is due, and the texts of the checkpoint request and the wake (pure). |
-| REPL | `crates/noesis-cli/src/run.rs` | Input, background review, cost lines, `--resume`. |
-| LineEditor | `crates/noesis-cli/src/editor.rs`, `prompt.rs` | The prompt at a terminal: the message, its cursor, history and layout (pure), and the raw-mode terminal that draws it. |
-| View | `crates/noesis-loop/src/view.rs` | What a turn shows, as events (text, a call started and ended, a note), and `Plain`, which writes them as lines. |
-| FocusView | `crates/noesis-cli/src/focus.rs`, `mascot.rs`, `tty.rs` | The turn at a terminal: the live box and the one-line summary (pure frame), the mascot's faces, and the terminal mode while a turn runs. |
+| ModelAdapter | `crates/dizzi-loop/src/api.rs` | The Messages API over raw HTTP, since Rust has no official SDK. API version `2026-10-21`. Retries 408, 409, 429 and 5xx, and connection errors, honoring `retry-after`. Accounts tokens and cost. |
+| Tools | `crates/dizzi-loop/src/tools.rs` | `read_file`, `write_file`, `edit_file` (one exact match) and `bash`. Each has a strict schema. File tools stay inside the workspace, symlinks included. |
+| Sandbox | same | `bash` runs under Seatbelt (`sandbox-exec`): writes are allowed only in the workspace, temporary directories and tool caches. Off macOS it refuses to run without `--no-sandbox`. Its commands never see `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`: the loop reads the key at startup, and a command that could print it would put it in the conversation. A task whose tests call the API needs the key passed some other way. Reads are allowed anywhere except dizzi's own key file, `~/.dizzi/anthropic-key`. |
+| TranscriptSink | `crates/dizzi-loop/src/transcript.rs` | `~/.dizzi/sessions/<session>.jsonl`, mode 0600, in Claude Code's shape, so dizzid's readers (predictions, prompts, sleep, the reports) work unchanged. Injected text is `isMeta`. Each response is recorded with the model that answered, its stop reason and its usage, so a report can price a session. The first entry (`dizzi_session`) holds the system prompt as sent, the settings and the workspace, and each header entry the ledger it was rendered from, so a session can resume. |
+| Harness | `crates/dizzi-loop/src/harness.rs` | dizzid over the same RPCs the hooks send. |
+| AgentLoop | `crates/dizzi-loop/src/agent.rs` | The turn loop. |
+| OutputGate | `crates/dizzi-loop/src/gating.rs` | What of each tool output enters the conversation (section 6). Pure. |
+| WorkspaceHeader | `crates/dizzi-loop/src/header.rs` | The header's ledger and renderer (pure), and the git read for its body state (section 5). |
+| History | `crates/dizzi-loop/src/history.rs` | The messages as the API receives them (pure). The loop and resume both build them through it. |
+| Resume | `crates/dizzi-loop/src/resume.rs` | A session rebuilt from its transcript (pure). |
+| Nap | `crates/dizzi-loop/src/nap.rs` | When a nap is due, and the texts of the checkpoint request and the wake (pure). |
+| REPL | `crates/dizzi-cli/src/run.rs` | Input, background review, cost lines, `--resume`. |
+| LineEditor | `crates/dizzi-cli/src/editor.rs`, `prompt.rs` | The prompt at a terminal: the message, its cursor, history and layout (pure), and the raw-mode terminal that draws it. |
+| View | `crates/dizzi-loop/src/view.rs` | What a turn shows, as events (text, a call started and ended, a note), and `Plain`, which writes them as lines. |
+| FocusView | `crates/dizzi-cli/src/focus.rs`, `mascot.rs`, `tty.rs` | The turn at a terminal: the live box and the one-line summary (pure frame), the mascot's faces, and the terminal mode while a turn runs. |
 
 ### The loop
 
 - **The request.** Default model `claude-opus-5-5` with adaptive thinking and effort `high`, `max_tokens` 64000, streamed.
-- **Streaming.** Text prints as it is written; thinking and each tool call show as one marker line (`[thinking]`, `[tool: bash]`) when they start. The events are assembled into the message a non-streaming request would return (`noesis_loop::sse`), so the history, transcript, caching and preserved thinking are unchanged. A stream that breaks or ends without `message_stop`, or an overloaded error mid-stream, sends the whole request again (up to 3 times) and says so; the broken attempt never enters the conversation. An unknown delta type or a tool input that is not valid JSON fails the turn instead of being guessed at; an input cut off at `max_tokens` becomes `{}`, and that call is never run. A silent connection is dropped after 5 minutes (the API pings while it streams).
+- **Streaming.** Text prints as it is written; thinking and each tool call show as one marker line (`[thinking]`, `[tool: bash]`) when they start. The events are assembled into the message a non-streaming request would return (`dizzi_loop::sse`), so the history, transcript, caching and preserved thinking are unchanged. A stream that breaks or ends without `message_stop`, or an overloaded error mid-stream, sends the whole request again (up to 3 times) and says so; the broken attempt never enters the conversation. An unknown delta type or a tool input that is not valid JSON fails the turn instead of being guessed at; an input cut off at `max_tokens` becomes `{}`, and that call is never run. A silent connection is dropped after 5 minutes (the API pings while it streams).
 - **No eager tool input yet.** Tool inputs arrive whole, validated by `strict: true`. `eager_input_streaming` would show a large `write_file` as it is written, but turns that validation off; it waits until it is checked against the real API. Prompt caching is automatic (`cache_control` on the request). `fallbacks: "default"` is set for the models that support it, so a policy decline is retried on a fallback model chosen by category.
-- **Instructions for agents** (`crates/noesis-loop/src/instructions.rs`). The system prompt carries two files, as Claude Code and Codex read them:
-  - **The human's own, for every repository:** `~/.noesis/AGENTS.md` if it exists, else Claude Code's user file, `$CLAUDE_CONFIG_DIR/CLAUDE.md` (else `~/.claude/CLAUDE.md`). So by default `noesis run` follows exactly what Claude Code would in the same shell, which also keeps the side-by-side comparison fair. Cut at 40,000 characters.
+- **Instructions for agents** (`crates/dizzi-loop/src/instructions.rs`). The system prompt carries two files, as Claude Code and Codex read them:
+  - **The human's own, for every repository:** `~/.dizzi/AGENTS.md` if it exists, else Claude Code's user file, `$CLAUDE_CONFIG_DIR/CLAUDE.md` (else `~/.claude/CLAUDE.md`). So by default `dizzi run` follows exactly what Claude Code would in the same shell, which also keeps the side-by-side comparison fair. Cut at 40,000 characters.
   - **The repository's:** its `AGENTS.md`, else `CLAUDE.md`, at the root. Cut at 20,000 characters.
   - **Includes:** a line that is only `@<path>` is replaced by that file, up to 5 levels deep; `~/` is the home directory and a relative path is from the including file. Lines in code fences are left alone. An unreadable file, a loop or a sixth level is named in place, never dropped silently.
   - The startup line names what was loaded (`instructions: ~/.claude/CLAUDE.md (+2 included), AGENTS.md`) and says so if one was cut. A resumed session reuses its recorded system prompt, so edits apply to new sessions.
 - **History is append-only.** The model's content goes back exactly as it came, thinking blocks included. That's what preserved thinking requires.
-- **Resume.** `noesis run --resume [SESSION]` continues a session (without an id, the newest one in this workspace), under the same id and appending to the same transcript. The history is replayed from the transcript through the same code that built it, so the next request extends the last one byte for byte: checked against the real API, the resumed request read the whole earlier prefix from the cache, and the earlier thinking was accepted.
-  - The recorded system prompt is reused, not rebuilt, so a changed `AGENTS.md` or new noesisd context does not apply until a new session. noesisd is not sent a second session start.
+- **Resume.** `dizzi run --resume [SESSION]` continues a session (without an id, the newest one in this workspace), under the same id and appending to the same transcript. The history is replayed from the transcript through the same code that built it, so the next request extends the last one byte for byte: checked against the real API, the resumed request read the whole earlier prefix from the cache, and the earlier thinking was accepted.
+  - The recorded system prompt is reused, not rebuilt, so a changed `AGENTS.md` or new dizzid context does not apply until a new session. dizzid is not sent a second session start.
   - Effort and max tokens carry over unless given. A different model is refused: the thinking blocks and the headers' shape belong to the model that wrote them.
   - A session resumes only from the workspace it ran in. A transcript written before resume existed, or one that does not replay exactly as it was sent, is refused rather than patched.
   - The header's ledger comes back from the last header entry; tool calls run after it (a session that crashed mid-turn) are not in it. The output gate starts empty, so a file read before the resume is shown whole once more.
-- **`tool_use`.** The loop runs each call, then sends back all results in one user message. Context noesisd adds after a call (a surprise, a memory, an intention) follows them as text.
+- **`tool_use`.** The loop runs each call, then sends back all results in one user message. Context dizzid adds after a call (a surprise, a memory, an intention) follows them as text.
 - **`max_tokens` with a call in it.** The calls are not run; each gets an error result asking the model to retry in smaller steps.
 - **`refusal`.** The turn ends with nothing run. The unanswered calls get "not run" results before the next prompt.
-- **End of turn.** The loop asks noesisd's gate whether the turn may stop.
+- **End of turn.** The loop asks dizzid's gate whether the turn may stop.
   - A block comes back to the model as "Stop hook feedback", and the next stop carries `stop_hook_active`, as in Claude Code.
-  - After the turn, it goes to `review.turn` in the background. Findings start a continuation with `stop_hook_active`, and that turn also goes to review, which is how noesisd links it as the fix turn.
-- **The output gate.** Each tool result passes through the gate before it enters the conversation (section 6). noesisd, the evidence gate and the header see the raw output.
+  - After the turn, it goes to `review.turn` in the background. Findings start a continuation with `stop_hook_active`, and that turn also goes to review, which is how dizzid links it as the fix turn.
+- **The output gate.** Each tool result passes through the gate before it enters the conversation (section 6). dizzid, the evidence gate and the header see the raw output.
 - **The workspace header.** Before every request the loop renders the header and adds it after the last user message (section 5).
 - **The prompt.** At a terminal, a small line editor reads the message, in raw mode only while the human types. A message can be any length and span lines: a paste keeps its newlines (bracketed paste, or for a terminal without it, an Enter with more input already waiting), and `\` or Alt before Enter, or Ctrl-J, starts a new line. Arrows, Home and End (Ctrl-A, Ctrl-E), Ctrl-U and Ctrl-W edit it; Up and Down walk this session's prompts. Ctrl-C clears what was typed, and on an empty prompt counts toward quitting; Ctrl-D on an empty prompt quits. A review's wake that arrives mid-message runs its turn and the message is shown again after. Piped input is read a line at a time, one prompt per line, as before.
   - Why not the terminal's own line mode: a paste became one turn per line, and macOS holds a line at 1024 bytes, so a longer pasted line never arrived and the REPL hung.
-- **The turn on screen.** The loop emits events (`noesis_loop::view`); how they look is the view's. At a terminal, a turn runs in one live box: each call as a step with what it did (`+4 -2`, `84 lines`, a command's last line of output), the running one with a spinner, its time and the last 3 lines of its output as they arrive, and the model's text as it is written. When the turn ends the box is replaced by one line, and the answer prints below it, wrapped at spaces:
+- **The turn on screen.** The loop emits events (`dizzi_loop::view`); how they look is the view's. At a terminal, a turn runs in one live box: each call as a step with what it did (`+4 -2`, `84 lines`, a command's last line of output), the running one with a spinner, its time and the last 3 lines of its output as they arrive, and the model's text as it is written. When the turn ends the box is replaced by one line, and the answer prints below it, wrapped at spaces:
   - `[^_^] 6 steps · 19s · ~$0.06 · ctx 46.0k · session ~$0.21 · verified`
   - The face is the mascot's, and says how the turn left the work: `[^_^]` a check passed after the last edit, `[°_°]` code changed after the last passing check, `[x_x]` interrupted, declined or out of steps, `[-_-]` nothing edited. The prompt shows the same face until the next turn; `[o_o]` is the live box's.
   - While a turn runs the terminal's echo and line buffering are off and its signals on: Ctrl-C still interrupts, and what the human types waits, unseen, and appears in the prompt when the turn ends. The exit (including two Ctrl-Cs) puts the terminal mode and the cursor back.
@@ -73,8 +73,8 @@ A tracer bullet tests the Phase 2 bet directly: is noesis's own loop good enough
   - Each search shows as `· web_search <query>`, and the cost line counts searches, which are billed apart from tokens and not in its dollars. The context shown in the header and used for naps is the response's last sampling pass: the top-level usage of a response with a tool loop sums every pass.
   - The tool list is fixed for a session, since changing it would drop the session's thinking: the session entry records it, a resume keeps it, and `--resume --no-web` on a session that had the tools is refused. `--no-web` is the ablation.
   - Checked against the real API (2026-11-30): a search answered with its source, a later turn and a resume replayed the search results from the cache, and a fetch read a changelog.
-- **Interrupts.** Ctrl-C stops the turn: a model request is dropped at once (it runs on its own thread, and closes its connection at the next event, so the API stops generating), and a running command is killed with everything it started. The model gets the results of the calls that ran, "not run" for the rest, and a note that the human interrupted; a response cut off is discarded, as a broken stream is. The REPL then waits for the next prompt; `-p` exits 130. A second Ctrl-C before the turn has stopped exits at once, and two at the prompt within 2 seconds quit. Each bash command runs in its own process group, so the terminal's Ctrl-C reaches only noesis, which decides what to kill; the same group kill ends a timed-out command's children.
-- **Naps (13.3).** When the last request's context reaches 800k tokens (`--nap-at TOKENS`; `--no-nap` is the ablation), the next request asks for a checkpoint instead: the task, what is finished and how it was checked, what was learned that the code does not say, and the exact next steps. The request goes where the header goes, so it extends the history unchanged and reads it from the cache. Calls made in the checkpoint response are not run. Then the conversation starts over with one message: the checkpoint and the human's request for this turn, followed by a fresh header. The ledger carries over (edits, last check, turn count), and the output gate starts empty, since nothing it would point back to is in view. The transcript marks the nap (`noesis_nap`), so a resume replays it.
+- **Interrupts.** Ctrl-C stops the turn: a model request is dropped at once (it runs on its own thread, and closes its connection at the next event, so the API stops generating), and a running command is killed with everything it started. The model gets the results of the calls that ran, "not run" for the rest, and a note that the human interrupted; a response cut off is discarded, as a broken stream is. The REPL then waits for the next prompt; `-p` exits 130. A second Ctrl-C before the turn has stopped exits at once, and two at the prompt within 2 seconds quit. Each bash command runs in its own process group, so the terminal's Ctrl-C reaches only dizzi, which decides what to kill; the same group kill ends a timed-out command's children.
+- **Naps (13.3).** When the last request's context reaches 800k tokens (`--nap-at TOKENS`; `--no-nap` is the ablation), the next request asks for a checkpoint instead: the task, what is finished and how it was checked, what was learned that the code does not say, and the exact next steps. The request goes where the header goes, so it extends the history unchanged and reads it from the cache. Calls made in the checkpoint response are not run. Then the conversation starts over with one message: the checkpoint and the human's request for this turn, followed by a fresh header. The ledger carries over (edits, last check, turn count), and the output gate starts empty, since nothing it would point back to is in view. The transcript marks the nap (`dizzi_nap`), so a resume replays it.
   - Checked against the real API (2026-11-30, a two-bug fix with `--nap-at 1900`): the checkpoint request read 2,345 of its 2,734 tokens from the cache and made no tool calls, the fresh conversation finished the task, and a resume of the napped session read the post-nap conversation from the cache.
   - The fresh conversation writes the system prompt and tools to the cache again, since automatic caching leaves no entry at the end of the system prompt. At real scale that is a few cents per nap.
   - 800k is 80% of the current models' 1M-token window, leaving room for a request's tool results and 64k of output. A model with a smaller window needs a lower `--nap-at`.
@@ -88,7 +88,7 @@ A tracer bullet tests the Phase 2 bet directly: is noesis's own loop good enough
 
 ## Cost
 
-`noesis run` uses `ANTHROPIC_API_KEY` and is billed per token. It cannot run on a Claude subscription the way Claude Code does. At list price, Claude Opus 5.5 is $4 per million input tokens, $20 per million output and $0.20 per million cache reads. A coding turn is mostly cached history, so the cost line's cache-read count is the number to watch.
+`dizzi run` uses `ANTHROPIC_API_KEY` and is billed per token. It cannot run on a Claude subscription the way Claude Code does. At list price, Claude Opus 5.5 is $4 per million input tokens, $20 per million output and $0.20 per million cache reads. A coding turn is mostly cached history, so the cost line's cache-read count is the number to watch.
 
 ## How it is judged
 
@@ -97,11 +97,11 @@ The tracer bullet stays if, on real tasks the human brings, it can work through 
 - how many corrections the human had to make (the correction heuristic from memory.md section 6)
 - the cost per finished task
 
-`noesis eval harness [--days 30]` reads the human's own sessions and prints, per workspace where both ran, each harness's sessions, prompts, corrected follow-up prompts, interrupts and cost, then the pooled correction difference with its interval and the cost per prompt. It needs no daemon. Whether each task got done is not in the transcripts and stays the human's call; the ablation runner ([bench.md](bench.md)) covers well-specified tasks.
+`dizzi eval harness [--days 30]` reads the human's own sessions and prints, per workspace where both ran, each harness's sessions, prompts, corrected follow-up prompts, interrupts and cost, then the pooled correction difference with its interval and the cost per prompt. It needs no daemon. Whether each task got done is not in the transcripts and stays the human's call; the ablation runner ([bench.md](bench.md)) covers well-specified tasks.
 
-- **Which sessions:** every `noesis run` session, and interactive Claude Code sessions only (entrypoint `cli`) from every profile in the home directory: `-p` runs and the sessions noesisd starts for sleep and review are not the human working.
+- **Which sessions:** every `dizzi run` session, and interactive Claude Code sessions only (entrypoint `cli`) from every profile in the home directory: `-p` runs and the sessions dizzid starts for sleep and review are not the human working.
 - **Corrections:** the wording heuristic on each prompt after a session's first (memory.md section 6), as in the review and memory reports.
-- **Cost:** list price. For Claude Code, its own `cost-state` record, which covers requests its transcript never shows (in one session checked, about 5% more than the transcript's usage); for `noesis run`, its transcript's usage, which records every request. Hour-long cache writes are priced at 2x input. Web searches are not included.
+- **Cost:** list price. For Claude Code, its own `cost-state` record, which covers requests its transcript never shows (in one session checked, about 5% more than the transcript's usage); for `dizzi run`, its transcript's usage, which records every request. Hour-long cache writes are priced at 2x input. Web searches are not included.
 
 ## 5. The workspace header (1.1, 1.4, 12.3)
 
@@ -126,8 +126,8 @@ Rendered fresh before every model request from what the loop observed, never acc
 - **A turn-scoped system message.** The header is `{"role": "system", "clear_at": "next_user_message", "content": ...}` after the last user message (beta `mid-conversation-system-clear-at-2026-08-21`). The model sees only the newest copy. Earlier copies stay in the history byte for byte, so it stays append-only, the cache keeps matching and earlier thinking stays valid; a cleared copy costs no input tokens.
 - **Models without it** (Claude Sonnet 5 and older) get the header as a text block at the end of the user message instead. Those copies do render and cost tokens, which is the documented fallback.
 - **A failed request.** A system message cannot be followed by a user message, so a header whose request failed is removed before the next prompt. No response was made with it in view, so nothing depends on it.
-- **The transcript** records each header as a `system` entry (`subtype: noesis_header`), which no reader takes for a prompt.
-- **Ablation:** `noesis run --no-header`.
+- **The transcript** records each header as a `system` entry (`subtype: dizzi_header`), which no reader takes for a prompt.
+- **Ablation:** `dizzi run --no-header`.
 
 ### How it is judged
 
@@ -135,7 +135,7 @@ With the rest of the tracer bullet (section "How it is judged"): on real tasks, 
 
 ### Not yet
 
-- noesisd's state in the header: open predictions, due intentions, active memories. noesisd still adds those as text after tool results.
+- dizzid's state in the header: open predictions, due intentions, active memories. dizzid still adds those as text after tool results.
 - Hypotheses and parent intent beyond the session's first prompt (1.1), which need the model to state them.
 
 ## 6. The output gate (8.2, 8.3)
@@ -156,9 +156,9 @@ Tool output is the bulk of a coding session's context: a test suite rerun after 
 - **Terminal control** (ANSI escapes, `\r` redraws) is stripped from `bash` output.
 - **Never worth a note.** A gated version must save at least 200 characters, or the raw output passes.
 - **Every gated output says how to see all of it:** `full_output: true` on the call, a field on `read_file` and `bash`.
-- **Only the model's copy changes.** noesisd's episodes, the evidence gate, predictions and the workspace header see the raw output.
-- **Recorded:** each gated call is a `system` entry in the transcript (`subtype: noesis_gated`, with the rule and raw and admitted sizes). After a turn the CLI prints the session's admitted share: `[tool output: X of Y chars admitted (Z% held back), N calls gated]`.
-- **Ablation:** `noesis run --no-gating`.
+- **Only the model's copy changes.** dizzid's episodes, the evidence gate, predictions and the workspace header see the raw output.
+- **Recorded:** each gated call is a `system` entry in the transcript (`subtype: dizzi_gated`, with the rule and raw and admitted sizes). After a turn the CLI prints the session's admitted share: `[tool output: X of Y chars admitted (Z% held back), N calls gated]`.
+- **Ablation:** `dizzi run --no-gating`.
 
 ### What it did on real output
 
@@ -166,7 +166,7 @@ Two runs of this repo's `cargo test --workspace` with nothing changed between th
 
 ### Metric and kill criterion
 
-**Metric (8):** tool output admitted per task, from the transcript's `noesis_gated` entries, against the same tasks under `--no-gating`. The gate is kept only if the gated runs do not need more requests or more corrections to finish: folding that makes the model reread with `full_output` more often than it saves is a loss.
+**Metric (8):** tool output admitted per task, from the transcript's `dizzi_gated` entries, against the same tasks under `--no-gating`. The gate is kept only if the gated runs do not need more requests or more corrections to finish: folding that makes the model reread with `full_output` more often than it saves is a loss.
 
 ### Not yet
 

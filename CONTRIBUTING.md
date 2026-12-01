@@ -1,6 +1,6 @@
-# Contributing to Noesis
+# Contributing to Dizzi
 
-Noesis is in its design phase. The most useful contributions right now are critiques of the ideas in [docs/inspiration.md](docs/inspiration.md) and the decisions in [docs/decisions.md](docs/decisions.md).
+Dizzi is in its design phase. The most useful contributions right now are critiques of the ideas in [docs/inspiration.md](docs/inspiration.md) and the decisions in [docs/decisions.md](docs/decisions.md).
 
 ## Ground rules
 

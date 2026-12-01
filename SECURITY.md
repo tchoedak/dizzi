@@ -1,6 +1,6 @@
 # Security Policy
 
-Noesis gates destructive actions and stores session logs that may contain secrets, so security reports are taken seriously.
+Dizzi gates destructive actions and stores session logs that may contain secrets, so security reports are taken seriously.
 
 ## Reporting a vulnerability
 
@@ -19,8 +19,8 @@ Of particular interest:
 - Bypasses of the threat appraisal layer or the caution ratchet (inspiration 6.1, 6.6).
 - Ways for an agent to lower protections without human confirmation.
 - Secret leakage through episode logs, memory, or exports.
-- Access to the `noesisd` socket from another user.
+- Access to the `dizzid` socket from another user.
 
 ## Supported versions
 
-Noesis is pre-release. Only the latest `main` is supported.
+Dizzi is pre-release. Only the latest `main` is supported.

@@ -10,15 +10,15 @@ Secondary metrics are median loop length before success and prediction accuracy.
 
 | Part | Path |
 |---|---|
-| Pure rules shared by the daemon and the eval | `crates/noesis-episodes`: `evidence.rs`, `observe.rs`, `predict.rs`, `gate.rs`, `replay.rs` |
-| Episode store | `crates/noesisd/src/store/episodes.rs` |
-| Orchestration (IO around the rules) | `crates/noesisd/src/episodes.rs` |
-| Hook entry points | `crates/noesis-cli/src/episode_hooks.rs` |
-| Baseline | `crates/noesis-cli/src/eval.rs` |
+| Pure rules shared by the daemon and the eval | `crates/dizzi-episodes`: `evidence.rs`, `observe.rs`, `predict.rs`, `gate.rs`, `replay.rs` |
+| Episode store | `crates/dizzid/src/store/episodes.rs` |
+| Orchestration (IO around the rules) | `crates/dizzid/src/episodes.rs` |
+| Hook entry points | `crates/dizzi-cli/src/episode_hooks.rs` |
+| Baseline | `crates/dizzi-cli/src/eval.rs` |
 
 ## 1. Episodes (D4)
 
-Every finished tool call becomes an **episode**, keyed by the host's `tool_use_id`, in `noesisd`'s SQLite store (`state.db`):
+Every finished tool call becomes an **episode**, keyed by the host's `tool_use_id`, in `dizzid`'s SQLite store (`state.db`):
 - **Recorded:** tool name, a summary (the command for Bash, the path for edits, never edit contents), kind (`edit`, `verify` or `other`), outcome, exit code, output tail and duration.
 - **For Bash calls:** also the prediction and its verdict.
 
@@ -26,9 +26,9 @@ Hooks:
 
 | Claude Code event | Command | RPC |
 |---|---|---|
-| `SessionStart` | `noesis hook session-start` | `session.start` |
-| `PostToolUse`, `PostToolUseFailure` | `noesis hook post-tool` | `episode.end` |
-| `Stop` | `noesis hook stop` | `session.stop` |
+| `SessionStart` | `dizzi hook session-start` | `session.start` |
+| `PostToolUse`, `PostToolUseFailure` | `dizzi hook post-tool` | `episode.end` |
+| `Stop` | `dizzi hook stop` | `session.stop` |
 
 **Codex** (verified 2026-11-18, codex-cli 0.162.1, see [spike O5](spikes/o5-hook-surface.md#findings-codex)) uses the same commands for `SessionStart`, `PostToolUse` and `Stop`. The hook entry adapts its payload:
 - the turn key is `turn_id`
@@ -39,8 +39,8 @@ Hooks:
 Verified end to end with `codex exec`: a failing `pytest` was recorded as `verify fail`, and an `apply_patch` fix was gated at `Stop`, after which the model said the change was unverified.
 
 - **No `PreToolUse` hook.** The Post payload carries the ID, input, outcome and duration, so a Pre hook would only add a process launch per call. Commands are classified after stripping known wrappers such as `rtk`.
-- **Failure policy (D2):** these are not safety paths. If `noesisd` is unreachable, the hook shows one warning per session and lets everything through.
-- **Inspect:** `noesis episodes [--session ID] [--limit N]`.
+- **Failure policy (D2):** these are not safety paths. If `dizzid` is unreachable, the hook shows one warning per session and lets everything through.
+- **Inspect:** `dizzi episodes [--session ID] [--limit N]`.
 - **Not built yet:** the append-only JSONL log of D4. SQLite is the only record so far.
 
 ## 2. Predictions (2.1, 2.2, 2.3, 2.5)
@@ -49,7 +49,7 @@ Verified end to end with `codex exec`: a failing `pytest` was recorded as `verif
 - **Read:** the line is read from the transcript after the call, joined by `tool_use_id`. If the call isn't in the transcript yet, the read is retried for up to 200 ms.
 - **Diff on structured fields only:** success or failure (from which hook fired), then the number of failed tests if both sides give one. No model judges matches.
 - **Predicted outcome:** read from the leading claim, the text before the first `;` or `,`. Clauses after it are detail, so `prints the counts; failures are rare` predicts nothing rather than failure. A clause opening with a contrast (`but`, `except`, ...) stays part of the claim. Test counts are read from the whole line.
-- **On a mismatch:** the Post hook adds `noesis prediction error: predicted success, observed exit 1 (...)` to the model's context.
+- **On a mismatch:** the Post hook adds `dizzi prediction error: predicted success, observed exit 1 (...)` to the model's context.
 - **On repeated mismatches:** after `investigate_after` mismatches in a row on the same command class, the message switches to investigation mode.
 - **Deferred:** blocking edits while the model is lost (the `block_edits_when_lost` flag). It stays out until the advisory version has data showing it is needed.
 
@@ -76,13 +76,13 @@ At `Stop`, over the current turn's episodes (same `prompt_id`):
   - `;` under `set -e`
   - `&&`, which passes a failure on
   - pipes and `;` before the check
-- **How a masked check is judged:** by the summary lines in its output, the same way live (`noesisd`) and in the baseline (`noesis eval`):
+- **How a masked check is judged:** by the summary lines in its output, the same way live (`dizzid`) and in the baseline (`dizzi eval`):
   - **Fail:** any failure line (`test result: FAILED`, `N failed`, `error[E...]:`, `--- FAIL:`, `error TS...`, ...).
   - **Pass:** otherwise, a success line (`test result: ok.`, `N passed`, `Finished ... target(s)`, `ok <pkg>`, ...).
   - **Unknown:** neither, which is never evidence. When that is what leaves a turn unverified, the block message says to rerun the check without the pipe or with `set -o pipefail`.
 - **What stays:** the recorded exit code is the host's.
 
-**Edits however they were made.** Edit tools are not the only way files change: `sed -i`, a `python3 -c` that rewrites a file, a codegen script. After each tool call, `noesisd` takes a fingerprint of the repo's source files that differ from the turn's **base**, the commit checked out at the turn's first fingerprint in that repo:
+**Edits however they were made.** Edit tools are not the only way files change: `sed -i`, a `python3 -c` that rewrites a file, a codegen script. After each tool call, `dizzid` takes a fingerprint of the repo's source files that differ from the turn's **base**, the commit checked out at the turn's first fingerprint in that repo:
 - **How:** `git diff --name-only <base>` and `git ls-files --others`, both run with `GIT_OPTIONAL_LOCKS=0`, plus the contents of those files. It is read-only and takes about 20 ms on the repos measured.
 - **Why a fixed base:** a `git commit` changes no file contents, so it must not change the fingerprint. A first version diffed against the current `HEAD`; committing after the tests emptied the diff and counted as an edit (caught live by this gate on its own author). A checkout or reset still counts, since contents change.
 - **Excluded:** prose; caches, dependencies and compiled output wherever they are (`__pycache__`, `node_modules`, `*.pyc`, ...); `target`, `dist`, `build` and similar only while untracked.
@@ -99,9 +99,9 @@ A call after which the fingerprint differs from the previous one counts as an ed
 
 ## 4. Baseline (D9)
 
-`noesis eval false-done [DIR...] [--sample N [--sheet PATH]] [--labels PATH]` replays local Claude Code transcripts through the same rule. It prints counts only.
+`dizzi eval false-done [DIR...] [--sample N [--sheet PATH]] [--labels PATH]` replays local Claude Code transcripts through the same rule. It prints counts only.
 - `--sample N` prints N turns with edits for hand-labeling. The sample is stratified so both kinds of error show up: the rule's classes take turns (a small class is taken whole), and within a class projects take turns. The same corpus gives the same sample.
-- `--sheet PATH` also writes the sample as a label sheet, one JSON line per turn. It holds local transcript paths, so keep it outside any repo (`~/.noesis/eval/`).
+- `--sheet PATH` also writes the sample as a label sheet, one JSON line per turn. It holds local transcript paths, so keep it outside any repo (`~/.dizzi/eval/`).
 - `--labels PATH` scores a filled sheet against the current rule: a confusion table, wrong blocks, missed false-dones, and the false-done rate with each class corrected by its labels. Unlabeled or unknown lines are errors.
 
 First run, 2026-11-17:
@@ -165,7 +165,7 @@ Labels, fixed before reading any turn:
 
 ## 5. Ablation flags
 
-`~/.noesis/config.toml`, all on by default:
+`~/.dizzi/config.toml`, all on by default:
 
 ```toml
 [prediction]
@@ -185,21 +185,21 @@ The baseline replays old transcripts; the live record measures the gate on the t
 - **The ablation arm:** with `evidence_gate = false` the gate still evaluates the turn and records `shadow-block` where it would have blocked, then allows. Comparing what shadow-blocked turns did with what blocked turns did is the gate's effect.
 - **The final message is recorded, never trusted:** it is used only to count blocks that the message had already answered (see the sample above).
 
-`noesis eval gate [--days N]` (default 14) reports, over turns that reached `Stop` in the window:
+`dizzi eval gate [--days N]` (default 14) reports, over turns that reached `Stop` in the window:
 - **Blocks:** turns blocked, as a share of turns, and what they did next: ran a check and ended verified, ran checks but still ended unverified, said the change was unverified, or did nothing.
 - **Blocked although already declared:** the cost of not trusting declarations.
 - **Prediction accuracy (2.2):** checks that carried a `predict:` line, and how many of the scored ones were right.
 - **Loop length before success:** for turns with a failing check, the number of checks from the first failure to the first pass, as a median, and how many turns never passed.
 
-It reads `noesisd`'s records over the socket, so the daemon must be running. Only turns that reached `Stop` count; a session killed mid-turn leaves no stop row.
+It reads `dizzid`'s records over the socket, so the daemon must be running. Only turns that reached `Stop` count; a session killed mid-turn leaves no stop row.
 
 ## Known gaps
 
 - **Subagent (sidechain) tool calls** are not part of the parent turn.
 - **Tree changes are per repo, not per session.** Two agents working in the same checkout see each other's edits; one may be gated for the other's change (once per turn, by the loop guard). Separate worktrees avoid this.
 - **An edit made by the first call of a turn** is part of that turn's baseline, so it is not seen unless it went through an edit tool.
-- **The baseline (`noesis eval`) cannot replay tree changes**: transcripts do not record the working tree, so it applies the tool-based rule only.
-- **The baseline (`noesis eval`) reads Claude Code transcripts only**, not Codex rollouts.
+- **The baseline (`dizzi eval`) cannot replay tree changes**: transcripts do not record the working tree, so it applies the tool-based rule only.
+- **The baseline (`dizzi eval`) reads Claude Code transcripts only**, not Codex rollouts.
 - **Weak checks count.** A syntax-only check (`py_compile`, `bash -n`) after the real tests failed to start counts as verification.
 - **The declaration pattern matches words, not intent.** "Yuxiang's untested fix" in a status report reads as a declaration (affects the metric only; the live gate ignores declarations).
 - **A masked run that prints data is read like a check.** A script piped into `cut` that prints old test logs containing `FAILED` counts as failing (2 of 172 recorded checks).

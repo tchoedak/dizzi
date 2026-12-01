@@ -1,8 +1,8 @@
-# Noesis - Inspiration
+# Dizzi - Inspiration
 
-> *noesis* (Greek νόησις): the act of understanding; thought directed at an object.
+> *dizzi* (Greek νόησις): the act of understanding; thought directed at an object.
 
-This document captures the neuroscience and cognitive-psychology ideas that inspire Noesis, and translates each one into a candidate harness mechanism.
+This document captures the neuroscience and cognitive-psychology ideas that inspire Dizzi, and translates each one into a candidate harness mechanism.
 It is a source of **hypotheses**, not a spec.
 Every mechanism here ships behind a flag and earns its place through ablation on real tasks (see [Section 15](#15-evaluation-every-idea-must-earn-its-place)).
 
@@ -14,7 +14,7 @@ The brain's main trick is not raw intelligence.
 It is a **tiny, capacity-limited conscious workspace** surrounded by many specialized, mostly unconscious systems that **predict, filter, gate, interrupt, consolidate and delegate**.
 
 Today's coding agent harnesses are almost all workspace: one large context window plus a flat memory file injected at session start.
-Noesis moves most cognition out of the context window and into those surrounding systems, so the model's limited attention is spent only on what genuinely needs deliberation.
+Dizzi moves most cognition out of the context window and into those surrounding systems, so the model's limited attention is spent only on what genuinely needs deliberation.
 
 ### Design principles derived from the thesis
 
@@ -298,21 +298,21 @@ Proprioception gives a continuous, cheap sense of body state.
 
 - **Ego depletion** largely failed large-scale replication [Hagger 2016]. Do not model "willpower".
 - **Left-brain / right-brain personality** is a myth. Only the specific bimanual (Guiard) and interpreter (Gazzaniga) findings are used.
-- **Brains learn in weights; Noesis cannot.** All "learning" here is external memory, routing and compiled scripts, which is weaker and must be verified.
+- **Brains learn in weights; Dizzi cannot.** All "learning" here is external memory, routing and compiled scripts, which is weaker and must be verified.
 - **Analogy is not evidence.** A mechanism being brain-like is not a reason to keep it. Measurement is.
 
 ---
 
 ## 15. Evaluation: every idea must earn its place
 
-- **Replay corpus.** Real past coding sessions with known outcomes, replayed against Noesis.
+- **Replay corpus.** Real past coding sessions with known outcomes, replayed against Dizzi.
 - **Ablation flags.** Every numbered mechanism can be turned off independently.
 - **Per-idea metric.** Each section above names the metric that decides whether it stays.
 - **Bar for keeping a mechanism:** a measurable win on success rate, cost, or human attention, with no regression on safety metrics.
 
 ## 16. Comparison with today's harnesses
 
-| Dimension | Typical today | Noesis |
+| Dimension | Typical today | Dizzi |
 |---|---|---|
 | Memory | Flat files injected at start, rarely pruned | Place-indexed, verified, decaying, consolidated offline (3, 4) |
 | Context | Compaction on overflow | Capped workspace re-rendered each turn; naps on fatigue (1, 13) |
@@ -347,7 +347,7 @@ Self-monitoring can only catch errors the system can already recognize. An outsi
 
 18.1 **Annotate episodes.** The human attaches a comment to any episode (an event, action or output) from inside the session, a visual trace viewer, or the CLI.
 
-18.2 **Route to a fixer.** Each note becomes a brief for a headless coding agent working on Noesis itself, in an isolated worktree and branch.
+18.2 **Route to a fixer.** Each note becomes a brief for a headless coding agent working on Dizzi itself, in an isolated worktree and branch.
 
 18.3 **Close the loop on the note.** The fixer's status and reply land back on the note, so the human sees the outcome where the comment was made.
 

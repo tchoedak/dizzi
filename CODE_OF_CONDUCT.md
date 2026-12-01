@@ -1,8 +1,8 @@
 # Code of Conduct
 
-Noesis adopts the [Contributor Covenant, version 2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct/) as its code of conduct.
+Dizzi adopts the [Contributor Covenant, version 2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct/) as its code of conduct.
 
-In short: be respectful, assume good faith, critique ideas rather than people, and keep discussion focused on making Noesis better.
+In short: be respectful, assume good faith, critique ideas rather than people, and keep discussion focused on making Dizzi better.
 
 ## Reporting
 

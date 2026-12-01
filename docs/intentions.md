@@ -10,10 +10,10 @@ Built on item 2: repo identity, places and the withheld draw are memory's.
 
 | Part | Path |
 |---|---|
-| Pure rules: parsing `later:` / `done:` / `drop:` lines, cues, which intentions are due, the block, the report, the judge's brief and answer | `crates/noesis-intentions` |
-| Store (`intentions`, `intention_firings`, `intention_judge_runs`) | `crates/noesisd/src/store/intentions.rs` |
-| Orchestration: capture at `Stop`, firing at session start and on tool calls, completion, the judge and its idle scheduler | `crates/noesisd/src/intentions.rs`; the read-only launch in `crates/noesisd/src/feedback/fixer.rs` |
-| CLI | `noesis later add / list / done / drop / judge [--dry-run]`, `noesis eval intentions [--days N]` |
+| Pure rules: parsing `later:` / `done:` / `drop:` lines, cues, which intentions are due, the block, the report, the judge's brief and answer | `crates/dizzi-intentions` |
+| Store (`intentions`, `intention_firings`, `intention_judge_runs`) | `crates/dizzid/src/store/intentions.rs` |
+| Orchestration: capture at `Stop`, firing at session start and on tool calls, completion, the judge and its idle scheduler | `crates/dizzid/src/intentions.rs`; the read-only launch in `crates/dizzid/src/feedback/fixer.rs` |
+| CLI | `dizzi later add / list / done / drop / judge [--dry-run]`, `dizzi eval intentions [--days N]` |
 
 **Deciding metric:** fire-and-complete rate. Of agent intentions that fired at least 8 days ago, the share the judge found done within those 8 days, shown against withheld (sections 6 and 7).
 - Secondary: time from creation to done, the share dropped or expired, and firings per intention.
@@ -52,10 +52,10 @@ Fields: id (`i-xxxxxx`), repo, cue, text (at most 280 characters, no secret), so
 
 ## 2. Capture
 
-- **The agent.** At session start, noesis asks: when you leave work for later, write a line `later: <action>`, with `on <date>` or `at <place>` when it has a cue. At `Stop`, noesis reads the turn's final message and records each such line in the session's repo.
+- **The agent.** At session start, dizzi asks: when you leave work for later, write a line `later: <action>`, with `on <date>` or `at <place>` when it has a cue. At `Stop`, dizzi reads the turn's final message and records each such line in the session's repo.
   - Lines inside code fences are skipped, so examples are not captured.
   - Within a repo, an open intention with the same text (case and spacing ignored) is not added twice. A gate-blocked turn repeats its final message.
-- **The human.** `noesis later add [--on DATE | --at PLACE] "<action>"` in the repo. These are checked like memories: the place must parse, the text must be at most 280 characters with no secret.
+- **The human.** `dizzi later add [--on DATE | --at PLACE] "<action>"` in the repo. These are checked like memories: the place must parse, the text must be at most 280 characters with no secret.
 
 ## 3. Firing
 
@@ -67,7 +67,7 @@ Fields: id (`i-xxxxxx`), repo, cue, text (at most 280 characters, no secret), so
 ## 4. Completion
 
 - The agent writes `done: i-xxxxxx` or `drop: i-xxxxxx <why>` on its own line, read at `Stop` the way `later:` lines are read.
-- The human runs `noesis later done ID` or `noesis later drop ID --why "..."`.
+- The human runs `dizzi later done ID` or `dizzi later drop ID --why "..."`.
 - An unknown or already-closed id is logged and ignored, never an error for the turn.
 
 ## 5. The withheld arm
@@ -76,7 +76,7 @@ Fields: id (`i-xxxxxx`), repo, cue, text (at most 280 characters, no secret), so
   - The draw is per intention, not per firing, because the outcome (was it done?) belongs to the intention.
 - **Human-written intentions are never withheld.** The human asked for that reminder explicitly. They are reported separately and stay out of the comparison.
 
-## 6. The report: `noesis eval intentions --days N`
+## 6. The report: `dizzi eval intentions --days N`
 
 Over intentions created in the window, per arm (shown and withheld agent intentions, and human ones):
 - created, fired, and by state
@@ -91,7 +91,7 @@ The done / dropped / expired counts also include the agent's own `done:` lines. 
 ## 7. The judge (slice 2)
 
 A withheld intention is never shown, so the agent cannot close it. Its outcome has to be judged from outside, the same way for both arms:
-- **When.** noesisd checks every 5 minutes. The judge runs once the machine has been idle for 30 minutes, at most once in 20 hours, and only when something waits to be judged.
+- **When.** dizzid checks every 5 minutes. The judge runs once the machine has been idle for 30 minutes, at most once in 20 hours, and only when something waits to be judged.
 - **What it judges.** Every fired intention, in both arms and from both sources, until 8 days after it first fired, unless it has been judged `done` or `obsolete`. Intentions already closed by a `done:` line are judged too, so the shown arm gets no extra signal.
 - **How.** One read-only run per repo (Codex by default), separate from memory's sleep. It gets:
   - the intentions, with when each was written and first due
@@ -126,4 +126,4 @@ judge_agent = { kind = "codex" }   # or claude, or command
 
 - **Noise.** An agent that writes `later:` for every passing thought would fill session starts. That's why there's a cap per session start, expiry after three firings and one line per intention. The report shows how many expire.
 - **Stale intentions.** An action that no longer applies fires anyway. The block says how to drop it, and it expires.
-- **A withheld intention the human counted on.** Today none survive the session, so withholding 30% of agent-written ones loses nothing compared with now. Anything the human wants for certain goes through `noesis later add`, which is never withheld.
+- **A withheld intention the human counted on.** Today none survive the session, so withholding 30% of agent-written ones loses nothing compared with now. Anything the human wants for certain goes through `dizzi later add`, which is never withheld.

@@ -1,8 +1,8 @@
 {
   "vizeng": 1,
   "kind": "model-native",
-  "title": "Noesis internals",
-  "summary": "Internal abstractions of the noesis client binary and the noesisd daemon. Build items 0 and 1 are implemented; other paths are the planned Rust workspace layout. Solid = Phase 1, dashed (proposed) = Phase 2. One composition root (NoesisdEntry) for the daemon. All IO sits in Sources, Stores, Adapters and Sinks; Gates, Routers, Transforms and Policies are pure. ReflexThreatGate and ThreatRulesPolicy live in a dependency-free crate so the hook binary can enforce them with no daemon. Idea numbers like (2.6) reference docs/inspiration.md.",
+  "title": "Dizzi internals",
+  "summary": "Internal abstractions of the dizzi client binary and the dizzid daemon. Build items 0 and 1 are implemented; other paths are the planned Rust workspace layout. Solid = Phase 1, dashed (proposed) = Phase 2. One composition root (DizzidEntry) for the daemon. All IO sits in Sources, Stores, Adapters and Sinks; Gates, Routers, Transforms and Policies are pure. ReflexThreatGate and ThreatRulesPolicy live in a dependency-free crate so the hook binary can enforce them with no daemon. Idea numbers like (2.6) reference docs/inspiration.md.",
   "technique": {
     "name": "Model-native architecture over a log-backbone daemon (Kreps)",
     "why": "Derived from .vizeng/system.json. Each brain-inspired mechanism becomes one deep abstraction with a closed-set role, so an agent can predict behavior and blast radius from one card plus one neighbor."
@@ -15,10 +15,10 @@
       "group": "clients",
       "card": {
         "role": "Entry",
-        "purpose": "`noesis hook <event>`: per-tool-call bridge from the host harness to noesisd.",
+        "purpose": "`dizzi hook <event>`: per-tool-call bridge from the host harness to dizzid.",
         "does": [
           "decode host JSON (codec)",
-          "forward HostEvent to noesisd",
+          "forward HostEvent to dizzid",
           "encode Verdict for host",
           "capture `fb:` prompts as FeedbackNote, block from model"
         ],
@@ -34,8 +34,8 @@
           "p99 < 50ms excluding daemon work"
         ],
         "paths": [
-          "crates/noesis-cli/src/hook.rs",
-          "crates/noesis-cli/src/episode_hooks.rs"
+          "crates/dizzi-cli/src/hook.rs",
+          "crates/dizzi-cli/src/episode_hooks.rs"
         ]
       },
       "shape": "box",
@@ -51,7 +51,7 @@
       "group": "clients",
       "card": {
         "role": "Entry",
-        "purpose": "`noesis mcp`: stdio MCP server exposing predict, recall, intend, premortem, done-check tools to the host model.",
+        "purpose": "`dizzi mcp`: stdio MCP server exposing predict, recall, intend, premortem, done-check tools to the host model.",
         "does": [
           "validate tool args",
           "forward as RPC requests"
@@ -63,7 +63,7 @@
           "daemon unreachable -> MCP tool error with reason"
         ],
         "paths": [
-          "crates/noesis-cli/src/mcp.rs"
+          "crates/dizzi-cli/src/mcp.rs"
         ],
         "notes": "Not built: designed before the code, kept as the plan."
       },
@@ -81,7 +81,7 @@
       "group": "clients",
       "card": {
         "role": "Entry",
-        "purpose": "`noesis` commands for humans and agents: status, memory, sleep review, intentions, caution, `noesis fb`.",
+        "purpose": "`dizzi` commands for humans and agents: status, memory, sleep review, intentions, caution, `dizzi fb`.",
         "does": [
           "render compact output",
           "require interactive human confirmation for protection-lowering commands (6.6)"
@@ -93,7 +93,7 @@
           "non-zero exit with one-line reason"
         ],
         "paths": [
-          "crates/noesis-cli/src/main.rs"
+          "crates/dizzi-cli/src/main.rs"
         ]
       },
       "shape": "box",
@@ -109,19 +109,19 @@
       "group": "clients",
       "card": {
         "role": "Adapter",
-        "purpose": "Sole client of the noesisd Unix socket.",
+        "purpose": "Sole client of the dizzid Unix socket.",
         "does": [
           "JSON-RPC 2.0 request/response",
           "subscribe to NDJSON event stream"
         ],
         "effects": [
-          "Unix socket ~/.noesis/noesisd.sock"
+          "Unix socket ~/.dizzi/dizzid.sock"
         ],
         "fails": [
           "connect/timeout -> DaemonUnreachable error, never a default response"
         ],
         "paths": [
-          "crates/noesis-client/src/lib.rs"
+          "crates/dizzi-client/src/lib.rs"
         ]
       },
       "shape": "box",
@@ -143,10 +143,10 @@
         "fails": [
           "unknown event or field shape -> DecodeError naming the field"
         ],
-        "notes": "Built (item 1) inside episode_hooks.rs, mapping payloads straight to RPC params; no HostEvent type yet. Codex adapter: turn_id as the turn key, string tool_response, call result read from the rollout (noesis-episodes codex.rs), else outcome `unknown`.",
+        "notes": "Built (item 1) inside episode_hooks.rs, mapping payloads straight to RPC params; no HostEvent type yet. Codex adapter: turn_id as the turn key, string tool_response, call result read from the rollout (dizzi-episodes codex.rs), else outcome `unknown`.",
         "paths": [
-          "crates/noesis-cli/src/episode_hooks.rs",
-          "crates/noesis-episodes/src/codex.rs"
+          "crates/dizzi-cli/src/episode_hooks.rs",
+          "crates/dizzi-episodes/src/codex.rs"
         ]
       },
       "shape": "box",
@@ -156,13 +156,13 @@
       "y": 578
     },
     {
-      "id": "noesisd-entry",
-      "label": "NoesisdEntry",
+      "id": "dizzid-entry",
+      "label": "DizzidEntry",
       "color": "purple",
       "group": "runtime",
       "card": {
         "role": "Entry",
-        "purpose": "noesisd process main and the single composition root; serves JSON-RPC on the socket.",
+        "purpose": "dizzid process main and the single composition root; serves JSON-RPC on the socket.",
         "does": [
           "construct every Store, Adapter, Source and Orchestrator",
           "listen on 0600 Unix socket",
@@ -180,7 +180,7 @@
           "store open/migration failure -> refuse to start, exit non-zero"
         ],
         "paths": [
-          "crates/noesisd/src/main.rs"
+          "crates/dizzid/src/main.rs"
         ]
       },
       "shape": "box",
@@ -216,7 +216,7 @@
           "episode append precedes any decision"
         ],
         "paths": [
-          "crates/noesisd/src/episodes.rs"
+          "crates/dizzid/src/episodes.rs"
         ],
         "notes": "Item 1 slice built as EpisodeService (episodes.rs): records episodes, scores predictions, runs the done gate. Reflexes and salience are not built yet."
       },
@@ -238,7 +238,7 @@
         "out": "SalienceRoute + reason",
         "notes": "Phase 1 is rules only; a small-model second stage would move into an Orchestrator. Not built: designed before the code, kept as the plan.",
         "paths": [
-          "crates/noesisd/src/salience.rs"
+          "crates/dizzid/src/salience.rs"
         ]
       },
       "shape": "box",
@@ -262,8 +262,8 @@
           "guess on unstructured fields; returns undecidable instead"
         ],
         "paths": [
-          "crates/noesis-episodes/src/predict.rs",
-          "crates/noesis-episodes/src/observe.rs"
+          "crates/dizzi-episodes/src/predict.rs",
+          "crates/dizzi-episodes/src/observe.rs"
         ]
       },
       "shape": "box",
@@ -283,9 +283,9 @@
         "in": "the turn's episodes (kind, outcome, tree fingerprint) + stop_hook_active; the final message is recorded, never used to allow",
         "out": "Allow | Block + reason",
         "paths": [
-          "crates/noesis-episodes/src/gate.rs",
-          "crates/noesis-episodes/src/evidence.rs",
-          "crates/noesis-episodes/src/tree.rs"
+          "crates/dizzi-episodes/src/gate.rs",
+          "crates/dizzi-episodes/src/evidence.rs",
+          "crates/dizzi-episodes/src/tree.rs"
         ]
       },
       "shape": "box",
@@ -305,7 +305,7 @@
         "in": "goal budget, usage, recent surprise and repetition",
         "out": "Continue | Replan | Nap | StopAndInvestigate + reason",
         "paths": [
-          "crates/noesisd/src/gates/budget.rs"
+          "crates/dizzid/src/gates/budget.rs"
         ],
         "notes": "Not built: designed before the code, kept as the plan."
       },
@@ -329,13 +329,13 @@
         "never": [
           "call a model",
           "read files or network",
-          "depend on noesisd"
+          "depend on dizzid"
         ],
         "invariants": [
           "unknown action kinds on protected paths -> Ask, never Allow"
         ],
         "paths": [
-          "crates/noesis-reflex/src/gate.rs"
+          "crates/dizzi-reflex/src/gate.rs"
         ],
         "notes": "Not built: designed before the code, kept as the plan."
       },
@@ -361,7 +361,7 @@
           "config can raise but never lower ratchet floors without CLI human confirmation"
         ],
         "paths": [
-          "crates/noesis-reflex/src/policy.rs"
+          "crates/dizzi-reflex/src/policy.rs"
         ],
         "notes": "Not built: designed before the code, kept as the plan."
       },
@@ -388,7 +388,7 @@
           "model error -> premortem marked missing; high-risk plan then requires human ask"
         ],
         "paths": [
-          "crates/noesisd/src/premortem.rs"
+          "crates/dizzid/src/premortem.rs"
         ],
         "notes": "Not built: designed before the code, kept as the plan."
       },
@@ -418,7 +418,7 @@
           "SQLite"
         ],
         "paths": [
-          "crates/noesisd/src/store/caution.rs"
+          "crates/dizzid/src/store/caution.rs"
         ],
         "notes": "Not built: designed before the code, kept as the plan."
       },
@@ -447,7 +447,7 @@
           "postcondition failure -> outcome recorded as failure, returned to caller, never retried silently"
         ],
         "paths": [
-          "crates/noesisd/src/habits/run.rs"
+          "crates/dizzid/src/habits/run.rs"
         ],
         "notes": "Not built: designed before the code, kept as the plan."
       },
@@ -469,7 +469,7 @@
         "in": "HabitStats + recent surprise",
         "out": "UseHabit | Deliberate | Devalue + reason",
         "paths": [
-          "crates/noesisd/src/habits/arbitrate.rs"
+          "crates/dizzid/src/habits/arbitrate.rs"
         ],
         "notes": "Not built: designed before the code, kept as the plan."
       },
@@ -496,7 +496,7 @@
           "SQLite"
         ],
         "paths": [
-          "crates/noesisd/src/store/habits.rs"
+          "crates/dizzid/src/store/habits.rs"
         ],
         "notes": "Not built: designed before the code, kept as the plan."
       },
@@ -526,7 +526,7 @@
           "timeout or non-zero exit -> ExecResult with status; never treated as success"
         ],
         "paths": [
-          "crates/noesisd/src/exec.rs"
+          "crates/dizzid/src/exec.rs"
         ],
         "notes": "Memory verifiers are declarative file checks evaluated in-process (memory.md section 4), never subprocesses. Not built: designed before the code, kept as the plan."
       },
@@ -547,7 +547,7 @@
         "role": "Store",
         "purpose": "Append-only system of record for every event, prediction, verdict and outcome (3.1).",
         "owns": [
-          "~/.noesis/episodes/*.jsonl"
+          "~/.dizzi/episodes/*.jsonl"
         ],
         "never": [
           "rewrite or delete entries except by rotation policy"
@@ -559,7 +559,7 @@
           "append failure -> pipeline returns error Verdict; no decision without a record"
         ],
         "paths": [
-          "crates/noesisd/src/store/episodes.rs"
+          "crates/dizzid/src/store/episodes.rs"
         ],
         "notes": "Built (item 1) as SQLite tables episodes, stops (one row per gate decision, including shadow blocks with the gate off) and session_state in state.db; the append-only JSONL log is not built yet."
       },
@@ -600,7 +600,7 @@
           "SQLite error -> returned to MemoryOrchestrator, which logs it and surfaces nothing"
         ],
         "paths": [
-          "crates/noesisd/src/store/memory.rs"
+          "crates/dizzid/src/store/memory.rs"
         ],
         "notes": "Built (item 2 slice 1). Retrieval is place matching in MemoryRecallRules, not FTS5; FTS waits until precision data says places are not enough (D4)."
       },
@@ -640,7 +640,7 @@
           "SQLite error -> returned to IntentionOrchestrator"
         ],
         "paths": [
-          "crates/noesisd/src/store/intentions.rs"
+          "crates/dizzid/src/store/intentions.rs"
         ],
         "notes": "Built (item 6 slice 1): intentions and firings. Open loops (5.3) and resumption cues (5.4) are not built; the edges from Pipeline and Premortem are the original proposal."
       },
@@ -667,7 +667,7 @@
           "SQLite"
         ],
         "paths": [
-          "crates/noesisd/src/store/session.rs"
+          "crates/dizzid/src/store/session.rs"
         ],
         "notes": "Not built: designed before the code, kept as the plan."
       },
@@ -686,15 +686,15 @@
         "role": "Orchestrator",
         "purpose": "Offline consolidation and reshaping (3.1-3.5, 4.4): gather, verify and downscale, digest per repo, ask a read-only agent for memories, judgments and revisions, check, apply, archive, write, report.",
         "in": "episodes, gate stops, transcripts (prompts), feedback notes since the last completed run",
-        "out": "probation memories, judged surfacings, reshaped and revised memories; a memory diff delivered to agent-inbox (topic noesis-sleep); a sleep_runs row",
-        "does": "run when idle 30 min and none in 20 h, or on `noesis sleep`; for repos worked in since the last sleep, run due verifiers and decay weights before the model step; digest at most 3 repos, redacted, with the memories shown and not yet judged; launch the sleeper read-only with noesis hooks off; check every proposal, judgment and revision; drop failures with reasons; write the whole run in one transaction; deliver every run's diff, including empty and failed runs",
+        "out": "probation memories, judged surfacings, reshaped and revised memories; a memory diff delivered to agent-inbox (topic dizzi-sleep); a sleep_runs row",
+        "does": "run when idle 30 min and none in 20 h, or on `dizzi sleep`; for repos worked in since the last sleep, run due verifiers and decay weights before the model step; digest at most 3 repos, redacted, with the memories shown and not yet judged; launch the sleeper read-only with dizzi hooks off; check every proposal, judgment and revision; drop failures with reasons; write the whole run in one transaction; deliver every run's diff, including empty and failed runs",
         "never": "run on a hook path; write an item that failed a check; let a model change a human-written memory's text; let its own sessions record episodes or get memories",
         "fails": "sleeper failure, timeout or invalid answer -> nothing from that repo, run failed, window not moved; gather or write error -> run recorded failed, nothing written; a verifier that cannot run -> logged, memory unchanged; delivery failure -> recorded on the run",
         "paths": [
-          "crates/noesisd/src/sleep.rs"
+          "crates/dizzid/src/sleep.rs"
         ],
         "tests": [
-          "crates/noesisd/src/sleep.rs"
+          "crates/dizzid/src/sleep.rs"
         ]
       },
       "shape": "box",
@@ -717,8 +717,8 @@
           "read the store or the filesystem"
         ],
         "paths": [
-          "crates/noesis-memory/src/digest.rs",
-          "crates/noesis-episodes/src/prompts.rs"
+          "crates/dizzi-memory/src/digest.rs",
+          "crates/dizzi-episodes/src/prompts.rs"
         ],
         "notes": "Ranking is by signal count, not yet surprise x likely reuse."
       },
@@ -742,8 +742,8 @@
           "read the store or the filesystem"
         ],
         "paths": [
-          "crates/noesis-memory/src/proposal.rs",
-          "crates/noesis-memory/src/diff.rs"
+          "crates/dizzi-memory/src/proposal.rs",
+          "crates/dizzi-memory/src/diff.rs"
         ]
       },
       "shape": "box",
@@ -761,11 +761,11 @@
         "role": "Policy",
         "purpose": "Deterministic reshaping each sleep (3.3, 4.4): downscale weights (x decay, squared without a verifier), +0.3 for a surfacing judged used, +0.05 for a verifier pass, stale on a wrong judgment or failing verifier, probation -> active on use or a later pass, verifier intervals doubling 1 to 64 days, archive below 0.1.",
         "paths": [
-          "crates/noesis-memory/src/reshape.rs"
+          "crates/dizzi-memory/src/reshape.rs"
         ],
         "never": "touch memories of repos not worked in since the last sleep; change rejected or archived memories",
         "tests": [
-          "crates/noesis-memory/src/reshape.rs"
+          "crates/dizzi-memory/src/reshape.rs"
         ]
       },
       "shape": "box",
@@ -783,15 +783,15 @@
         "role": "Sink",
         "purpose": "Write each sleep run's memory diff and deliver it to agent-inbox.",
         "effects": [
-          "~/.noesis/sleep/<date>-<run>.md (0600)",
-          "agent-inbox emit --topic noesis-sleep"
+          "~/.dizzi/sleep/<date>-<run>.md (0600)",
+          "agent-inbox emit --topic dizzi-sleep"
         ],
         "fails": [
           "write failure -> run error",
           "emit failure -> recorded on the run, never dropped"
         ],
         "paths": [
-          "crates/noesisd/src/sleep.rs"
+          "crates/dizzid/src/sleep.rs"
         ]
       },
       "shape": "box",
@@ -820,7 +820,7 @@
           "watch overflow -> full rescan event, never dropped silently"
         ],
         "paths": [
-          "crates/noesisd/src/sources/repo.rs"
+          "crates/dizzid/src/sources/repo.rs"
         ],
         "notes": "Not built: designed before the code, kept as the plan."
       },
@@ -849,7 +849,7 @@
           "auth or rate limit -> SourceStalled event surfaced in status"
         ],
         "paths": [
-          "crates/noesisd/src/sources/github.rs"
+          "crates/dizzid/src/sources/github.rs"
         ],
         "notes": "Not built: designed before the code, kept as the plan."
       },
@@ -875,7 +875,7 @@
           "clock"
         ],
         "paths": [
-          "crates/noesisd/src/sources/clock.rs"
+          "crates/dizzid/src/sources/clock.rs"
         ],
         "notes": "Not built: designed before the code, kept as the plan."
       },
@@ -904,10 +904,10 @@
         "fails": [
           "errors mapped to ModelError {rate_limit, auth, overload, invalid}; retries bounded and logged"
         ],
-        "notes": "Built 2026-11-24: the Anthropic Messages API over raw HTTP behind the Model trait; OpenAI not yet (D5). Streams since 2026-11-30: noesis_loop::sse assembles the events into the non-streaming message (pure); a broken stream resends the request.",
+        "notes": "Built 2026-11-24: the Anthropic Messages API over raw HTTP behind the Model trait; OpenAI not yet (D5). Streams since 2026-11-30: dizzi_loop::sse assembles the events into the non-streaming message (pure); a broken stream resends the request.",
         "paths": [
-          "crates/noesis-loop/src/api.rs",
-          "crates/noesis-loop/src/sse.rs"
+          "crates/dizzi-loop/src/api.rs",
+          "crates/dizzi-loop/src/sse.rs"
         ]
       },
       "shape": "box",
@@ -925,7 +925,7 @@
         "role": "Contract",
         "purpose": "Normalized host event: session, phase (pre/post/prompt/stop), tool, input, output, cwd.",
         "paths": [
-          "crates/noesis-contracts/src/event.rs"
+          "crates/dizzi-contracts/src/event.rs"
         ],
         "notes": "Not built: designed before the code, kept as the plan."
       },
@@ -945,7 +945,7 @@
         "role": "Contract",
         "purpose": "Decision back to the host: allow | ask | deny, reason, context to inject, warnings.",
         "paths": [
-          "crates/noesis-episodes/src/predict.rs"
+          "crates/dizzi-episodes/src/predict.rs"
         ]
       },
       "shape": "box",
@@ -963,7 +963,7 @@
         "role": "Contract",
         "purpose": "One append-only log record: event, prediction, outcome, verdict, timings. Versioned.",
         "paths": [
-          "crates/noesis-contracts/src/lib.rs"
+          "crates/dizzi-contracts/src/lib.rs"
         ]
       },
       "shape": "box",
@@ -981,9 +981,9 @@
         "role": "Contract",
         "purpose": "Structured expectation: exit code, failing test ids, files changed, free-text fallback.",
         "paths": [
-          "crates/noesis-episodes/src/predict.rs"
+          "crates/dizzi-episodes/src/predict.rs"
         ],
-        "notes": "Not a contract yet: the prediction travels as text in Episode; its parsed form is noesis_episodes::predict::Prediction."
+        "notes": "Not a contract yet: the prediction travels as text in Episode; its parsed form is dizzi_episodes::predict::Prediction."
       },
       "shape": "box",
       "w": 210,
@@ -1000,7 +1000,7 @@
         "role": "Contract",
         "purpose": "Memory: claim text, repo id, place, cue regex, declarative verifier, weight, state, shown/withheld counts; plus NewMemory, ListMemories, MemoryRef.",
         "paths": [
-          "crates/noesis-contracts/src/lib.rs"
+          "crates/dizzi-contracts/src/lib.rs"
         ]
       },
       "shape": "box",
@@ -1021,27 +1021,27 @@
           "render WorkspaceHeader",
           "gate tool output",
           "call frame and fine models",
-          "send HostEvents to noesisd",
+          "send HostEvents to dizzid",
           "keep the history through History (pure), the same path resume replays",
           "nap near the context window: a checkpoint, then a fresh conversation (13.3, nap.rs pure)",
           "emit what a turn shows as View events; at a terminal a live box that collapses to one line with the mascot's face (focus.rs pure frame)"
         ],
         "paths": [
-          "crates/noesis-loop/src/agent.rs",
-          "crates/noesis-cli/src/run.rs",
-          "crates/noesis-loop/src/history.rs",
-          "crates/noesis-loop/src/resume.rs",
-          "crates/noesis-loop/src/interrupt.rs",
-          "crates/noesis-loop/src/nap.rs",
-          "crates/noesis-cli/src/editor.rs",
-          "crates/noesis-cli/src/prompt.rs",
-          "crates/noesis-loop/src/instructions.rs",
-          "crates/noesis-loop/src/view.rs",
-          "crates/noesis-cli/src/focus.rs",
-          "crates/noesis-cli/src/mascot.rs",
-          "crates/noesis-cli/src/tty.rs"
+          "crates/dizzi-loop/src/agent.rs",
+          "crates/dizzi-cli/src/run.rs",
+          "crates/dizzi-loop/src/history.rs",
+          "crates/dizzi-loop/src/resume.rs",
+          "crates/dizzi-loop/src/interrupt.rs",
+          "crates/dizzi-loop/src/nap.rs",
+          "crates/dizzi-cli/src/editor.rs",
+          "crates/dizzi-cli/src/prompt.rs",
+          "crates/dizzi-loop/src/instructions.rs",
+          "crates/dizzi-loop/src/view.rs",
+          "crates/dizzi-cli/src/focus.rs",
+          "crates/dizzi-cli/src/mascot.rs",
+          "crates/dizzi-cli/src/tty.rs"
         ],
-        "notes": "Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns, tool dispatch, gate continuations, the background review; the workspace header and the output gate added 2026-11-25; streaming 2026-11-29; resume (noesis run --resume, the history replayed from the transcript byte for byte) 2026-11-30; Ctrl-C interrupts (the request on its own thread, the command's process group killed) 2026-11-30; naps at 800k tokens of context (--nap-at, --no-nap) 2026-11-30; a raw-mode line editor for the prompt at a terminal (multi-line pastes, no line limit, history) 2026-11-30; the API's server-side web search and fetch (--no-web), with pause_turn resumed 2026-11-30; the human's own instructions (~/.noesis/AGENTS.md, else Claude Code's user CLAUDE.md) with nested includes 2026-11-30. The turn as View events, drawn at a terminal as a live box that collapses to one line with the mascot's face ([^_^] verified, [°_°] unverified, [x_x] stopped), --plain for lines 2026-12-01."
+        "notes": "Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns, tool dispatch, gate continuations, the background review; the workspace header and the output gate added 2026-11-25; streaming 2026-11-29; resume (dizzi run --resume, the history replayed from the transcript byte for byte) 2026-11-30; Ctrl-C interrupts (the request on its own thread, the command's process group killed) 2026-11-30; naps at 800k tokens of context (--nap-at, --no-nap) 2026-11-30; a raw-mode line editor for the prompt at a terminal (multi-line pastes, no line limit, history) 2026-11-30; the API's server-side web search and fetch (--no-web), with pause_turn resumed 2026-11-30; the human's own instructions (~/.dizzi/AGENTS.md, else Claude Code's user CLAUDE.md) with nested includes 2026-11-30. The turn as View events, drawn at a terminal as a live box that collapses to one line with the mascot's face ([^_^] verified, [°_°] unverified, [x_x] stopped), --plain for lines 2026-12-01."
       },
       "shape": "box",
       "w": 210,
@@ -1069,14 +1069,14 @@
         ],
         "fails": "git unavailable -> shown in the header, not hidden",
         "paths": [
-          "crates/noesis-loop/src/header.rs"
+          "crates/dizzi-loop/src/header.rs"
         ],
         "tests": [
-          "crates/noesis-loop/src/header.rs",
-          "crates/noesis-loop/src/agent.rs",
-          "crates/noesisd/tests/run_e2e.rs"
+          "crates/dizzi-loop/src/header.rs",
+          "crates/dizzi-loop/src/agent.rs",
+          "crates/dizzid/tests/run_e2e.rs"
         ],
-        "notes": "Built 2026-11-25 without pruning (docs/agent-loop.md section 5): sent as a turn-scoped system message so only the newest copy renders. Ablation: noesis run --no-header."
+        "notes": "Built 2026-11-25 without pruning (docs/agent-loop.md section 5): sent as a turn-scoped system message so only the newest copy renders. Ablation: dizzi run --no-header."
       },
       "shape": "box",
       "w": 210,
@@ -1101,20 +1101,20 @@
           "strip terminal control"
         ],
         "never": [
-          "gate what noesisd, the evidence gate or the header see",
+          "gate what dizzid, the evidence gate or the header see",
           "fold anything the model has not been shown (the history is never pruned)"
         ],
         "effects": [
           "none: pure, with session memory of what was shown"
         ],
         "paths": [
-          "crates/noesis-loop/src/gating.rs"
+          "crates/dizzi-loop/src/gating.rs"
         ],
         "tests": [
-          "crates/noesis-loop/src/gating.rs",
-          "crates/noesis-loop/src/agent.rs"
+          "crates/dizzi-loop/src/gating.rs",
+          "crates/dizzi-loop/src/agent.rs"
         ],
-        "notes": "Built 2026-11-25 (docs/agent-loop.md section 6). Not yet: stack traces collapsed to novel frames. Ablation: noesis run --no-gating; per call full_output: true."
+        "notes": "Built 2026-11-25 (docs/agent-loop.md section 6). Not yet: stack traces collapsed to novel frames. Ablation: dizzi run --no-gating; per call full_output: true."
       },
       "shape": "box",
       "w": 210,
@@ -1129,7 +1129,7 @@
       "group": "feedback",
       "card": {
         "role": "Entry",
-        "purpose": "`noesis trace`: live local web timeline of episodes; right-click an event to annotate (18.1).",
+        "purpose": "`dizzi trace`: live local web timeline of episodes; right-click an event to annotate (18.1).",
         "does": [
           "render episode cards",
           "capture FeedbackNote anchored to episode ids",
@@ -1146,8 +1146,8 @@
           "daemon unreachable -> banner, notes kept in page until delivered"
         ],
         "paths": [
-          "crates/noesis-trace/src/main.rs",
-          "crates/noesis-trace/web/"
+          "crates/dizzi-trace/src/main.rs",
+          "crates/dizzi-trace/web/"
         ],
         "notes": "Not built: designed before the code, kept as the plan."
       },
@@ -1170,14 +1170,14 @@
           "record status and reply"
         ],
         "never": [
-          "run the fixer under the worktree's own Noesis build",
+          "run the fixer under the worktree's own Dizzi build",
           "merge anything"
         ],
         "fails": [
           "fixer crash, timeout or push failure -> note status needs-human with reason"
         ],
         "paths": [
-          "crates/noesisd/src/feedback/dispatch.rs"
+          "crates/dizzid/src/feedback/dispatch.rs"
         ]
       }
     },
@@ -1192,14 +1192,14 @@
         "purpose": "Feedback notes, anchors, status, replies and branch links.",
         "owns": [
           "feedback_notes table",
-          "~/.noesis/feedback/<id>/ briefs"
+          "~/.dizzi/feedback/<id>/ briefs"
         ],
         "effects": [
           "SQLite",
           "disk, 0600"
         ],
         "paths": [
-          "crates/noesisd/src/store/feedback.rs"
+          "crates/dizzid/src/store/feedback.rs"
         ]
       }
     },
@@ -1214,7 +1214,7 @@
         "in": "FeedbackNoteContract + EpisodeContract list",
         "out": "FixerBrief",
         "paths": [
-          "crates/noesisd/src/feedback/brief.rs"
+          "crates/dizzid/src/feedback/brief.rs"
         ]
       }
     },
@@ -1231,7 +1231,7 @@
           "used for every export and every fixer brief"
         ],
         "paths": [
-          "crates/noesisd/src/redact.rs"
+          "crates/dizzid/src/redact.rs"
         ]
       }
     },
@@ -1246,7 +1246,7 @@
         "in": "diff + FixerBrief",
         "out": "Allow | Deny + offending spans",
         "paths": [
-          "crates/noesisd/src/feedback/leak.rs"
+          "crates/dizzid/src/feedback/leak.rs"
         ]
       }
     },
@@ -1257,7 +1257,7 @@
       "group": "feedback",
       "card": {
         "role": "Adapter",
-        "purpose": "Sole launcher of headless coding agents: fixer runs (workspace-write in a worktree) and sleep runs (read-only in the repo, noesis hooks off).",
+        "purpose": "Sole launcher of headless coding agents: fixer runs (workspace-write in a worktree) and sleep runs (read-only in the repo, dizzi hooks off).",
         "does": [
           "run `codex exec` (default) or `claude -p` with a timeout",
           "fixers: workspace-write in a worktree",
@@ -1272,7 +1272,7 @@
           "non-zero exit or budget breach -> FixerFailed with log path"
         ],
         "paths": [
-          "crates/noesisd/src/feedback/fixer.rs"
+          "crates/dizzid/src/feedback/fixer.rs"
         ]
       }
     },
@@ -1283,7 +1283,7 @@
       "group": "feedback",
       "card": {
         "role": "Adapter",
-        "purpose": "Sole writer to the Noesis git repo for fixer runs: worktrees, branches, push, draft PR.",
+        "purpose": "Sole writer to the Dizzi git repo for fixer runs: worktrees, branches, push, draft PR.",
         "effects": [
           "git worktree/branch/push",
           "GitHub via gh"
@@ -1293,7 +1293,7 @@
         ],
         "notes": "RepoEventSource still reads git directly for watched repos; this adapter only writes.",
         "paths": [
-          "crates/noesisd/src/feedback/git.rs"
+          "crates/dizzid/src/feedback/git.rs"
         ]
       }
     },
@@ -1304,9 +1304,9 @@
       "group": "contracts",
       "card": {
         "role": "Contract",
-        "purpose": "Feedback note: comment, episode anchors, window, session, Noesis version and flags, status, reply.",
+        "purpose": "Feedback note: comment, episode anchors, window, session, Dizzi version and flags, status, reply.",
         "paths": [
-          "crates/noesis-contracts/src/lib.rs"
+          "crates/dizzi-contracts/src/lib.rs"
         ]
       }
     },
@@ -1331,11 +1331,11 @@
           "git error -> logged, episode recorded without a fingerprint; the tool-based rule still applies"
         ],
         "paths": [
-          "crates/noesisd/src/sources/worktree.rs"
+          "crates/dizzid/src/sources/worktree.rs"
         ],
         "tests": [
-          "crates/noesisd/src/sources/worktree.rs",
-          "crates/noesisd/src/episodes.rs"
+          "crates/dizzid/src/sources/worktree.rs",
+          "crates/dizzid/src/episodes.rs"
         ]
       }
     },
@@ -1354,9 +1354,9 @@
           "read the store or the network"
         ],
         "paths": [
-          "crates/noesis-episodes/src/report.rs"
+          "crates/dizzi-episodes/src/report.rs"
         ],
-        "notes": "Served by noesisd as gate.report; printed by `noesis eval gate`."
+        "notes": "Served by dizzid as gate.report; printed by `dizzi eval gate`."
       }
     },
     {
@@ -1395,12 +1395,12 @@
           "both arms count against the budgets"
         ],
         "paths": [
-          "crates/noesisd/src/memory.rs",
-          "crates/noesisd/src/server.rs"
+          "crates/dizzid/src/memory.rs",
+          "crates/dizzid/src/server.rs"
         ],
         "tests": [
-          "crates/noesisd/src/memory.rs",
-          "crates/noesisd/tests/memory_e2e.rs"
+          "crates/dizzid/src/memory.rs",
+          "crates/dizzid/tests/memory_e2e.rs"
         ]
       }
     },
@@ -1419,10 +1419,10 @@
           "read the store, the filesystem or git"
         ],
         "paths": [
-          "crates/noesis-memory/src"
+          "crates/dizzi-memory/src"
         ],
         "tests": [
-          "crates/noesis-memory/src"
+          "crates/dizzi-memory/src"
         ]
       }
     },
@@ -1442,7 +1442,7 @@
           "read the store, transcripts or the filesystem"
         ],
         "paths": [
-          "crates/noesis-memory/src/report.rs"
+          "crates/dizzi-memory/src/report.rs"
         ]
       }
     },
@@ -1454,7 +1454,7 @@
       "shape": "box",
       "card": {
         "role": "Orchestrator",
-        "purpose": "Serve memory.report for `noesis eval memory`: gather the report's records and run the seeded-recall fixture.",
+        "purpose": "Serve memory.report for `dizzi eval memory`: gather the report's records and run the seeded-recall fixture.",
         "in": "MemoryReportRequest (since)",
         "out": "MemoryReport with seeded recall",
         "does": "read surfacings, turn episodes and stops, the prompt after each turn from its transcript, recall checks and memories; run the scripted fixture on a scratch repo and store with the live surfacing config and withholding off",
@@ -1464,8 +1464,8 @@
         ],
         "fails": "store or transcript read error -> the RPC fails; fixture error -> seeded.error, the rest still reported",
         "paths": [
-          "crates/noesisd/src/memory_report.rs",
-          "crates/noesis-cli/src/eval_memory.rs"
+          "crates/dizzid/src/memory_report.rs",
+          "crates/dizzi-cli/src/eval_memory.rs"
         ]
       }
     },
@@ -1491,7 +1491,7 @@
           "run the reviewer"
         ],
         "paths": [
-          "crates/noesis-review/src"
+          "crates/dizzi-review/src"
         ]
       }
     },
@@ -1504,7 +1504,7 @@
       "card": {
         "role": "Orchestrator",
         "purpose": "Serve review.turn and review.report: claim a turn, draw its arm, run a read-only reviewer on what it changed, wake the session on the reviewed arm.",
-        "in": "ReviewRequested from the background Stop hook (noesis hook review, asyncRewake)",
+        "in": "ReviewRequested from the background Stop hook (dizzi hook review, asyncRewake)",
         "out": "ReviewOutcome { wake }; ReviewReport",
         "does": [
           "link a woken continuation as its review's fix turn",
@@ -1516,7 +1516,7 @@
         ],
         "effects": [
           "runs codex exec -s read-only (or claude -p, or a command)",
-          "writes ~/.noesis/review/<id>/"
+          "writes ~/.dizzi/review/<id>/"
         ],
         "never": [
           "wake on the withheld arm",
@@ -1525,12 +1525,12 @@
         ],
         "fails": "reviewer exit, timeout or bad answer -> recorded as failed or timed-out, logged, no wake; store error -> the RPC fails and the hook prints it",
         "paths": [
-          "crates/noesisd/src/review.rs",
-          "crates/noesis-cli/src/review_hook.rs",
-          "crates/noesis-cli/src/eval_review.rs"
+          "crates/dizzid/src/review.rs",
+          "crates/dizzi-cli/src/review_hook.rs",
+          "crates/dizzi-cli/src/eval_review.rs"
         ],
         "tests": [
-          "crates/noesisd/tests/review_e2e.rs"
+          "crates/dizzid/tests/review_e2e.rs"
         ]
       }
     },
@@ -1564,7 +1564,7 @@
           "SQLite error or unparseable stored JSON -> returned to ReviewOrchestrator"
         ],
         "paths": [
-          "crates/noesisd/src/store/reviews.rs"
+          "crates/dizzid/src/store/reviews.rs"
         ]
       }
     },
@@ -1589,7 +1589,7 @@
           "read the store, git or the filesystem"
         ],
         "paths": [
-          "crates/noesis-intentions/src"
+          "crates/dizzi-intentions/src"
         ]
       }
     },
@@ -1613,18 +1613,18 @@
         "effects": [
           "git (repo resolution)",
           "runs codex exec -s read-only (or claude -p, or a command) for the judge",
-          "writes ~/.noesis/intentions-judge/"
+          "writes ~/.dizzi/intentions-judge/"
         ],
         "never": [
           "fail a hook: errors are logged and the session goes on without intentions"
         ],
         "fails": "store error -> logged, no block; judge run failure -> logged, counted, other repos still run; for the CLI RPCs -> returned",
         "paths": [
-          "crates/noesisd/src/intentions.rs",
-          "crates/noesis-cli/src/later.rs"
+          "crates/dizzid/src/intentions.rs",
+          "crates/dizzi-cli/src/later.rs"
         ],
         "tests": [
-          "crates/noesisd/tests/intentions_e2e.rs"
+          "crates/dizzid/tests/intentions_e2e.rs"
         ]
       }
     },
@@ -1655,10 +1655,10 @@
         ],
         "fails": "any failure -> an error result the model sees",
         "paths": [
-          "crates/noesis-loop/src/tools.rs"
+          "crates/dizzi-loop/src/tools.rs"
         ],
         "tests": [
-          "crates/noesis-loop/src/tools.rs"
+          "crates/dizzi-loop/src/tools.rs"
         ]
       }
     },
@@ -1670,21 +1670,21 @@
       "shape": "box",
       "card": {
         "role": "Sink",
-        "purpose": "The own loop's session as Claude Code-shaped JSONL, so noesisd's transcript readers work unchanged.",
+        "purpose": "The own loop's session as Claude Code-shaped JSONL, so dizzid's transcript readers work unchanged.",
         "owns": [
-          "~/.noesis/sessions/<session>.jsonl (0600)"
+          "~/.dizzi/sessions/<session>.jsonl (0600)"
         ],
         "does": [
           "human prompts as string user entries",
           "injected text as isMeta entries",
-          "RFC 3339 UTC timestamps noesisd parses"
+          "RFC 3339 UTC timestamps dizzid parses"
         ],
         "effects": [
           "append to a file"
         ],
         "fails": "write error -> the turn fails loudly",
         "paths": [
-          "crates/noesis-loop/src/transcript.rs"
+          "crates/dizzi-loop/src/transcript.rs"
         ]
       }
     },
@@ -1704,16 +1704,16 @@
           "score: the suite passes and no existing test file changed"
         ],
         "effects": [
-          "git clones and worktrees under ~/.noesis/bench",
-          "runs noesis run and claude as child processes",
+          "git clones and worktrees under ~/.dizzi/bench",
+          "runs dizzi run and claude as child processes",
           "appends bench/results.jsonl"
         ],
         "fails": "an arm that cannot run -> outcome error, kept apart from task failures; a damaged transcript -> error, never a cheap run",
         "paths": [
-          "crates/noesis-cli/src/bench.rs"
+          "crates/dizzi-cli/src/bench.rs"
         ],
         "tests": [
-          "crates/noesis-cli/tests/bench.rs"
+          "crates/dizzi-cli/tests/bench.rs"
         ]
       }
     },
@@ -1730,10 +1730,10 @@
           "none"
         ],
         "paths": [
-          "crates/noesis-bench/src"
+          "crates/dizzi-bench/src"
         ],
         "tests": [
-          "crates/noesis-bench/src"
+          "crates/dizzi-bench/src"
         ]
       }
     }
@@ -1784,7 +1784,7 @@
     {
       "id": "e6",
       "from": "rpc-client",
-      "to": "noesisd-entry",
+      "to": "dizzid-entry",
       "rel": "calls",
       "label": "JSON-RPC",
       "weight": "thick",
@@ -1792,7 +1792,7 @@
     },
     {
       "id": "e7",
-      "from": "noesisd-entry",
+      "from": "dizzid-entry",
       "to": "pipeline",
       "rel": "calls",
       "label": "HostEvent",
@@ -1801,7 +1801,7 @@
     },
     {
       "id": "e8",
-      "from": "noesisd-entry",
+      "from": "dizzid-entry",
       "to": "habit-run",
       "rel": "calls",
       "label": "run habit",
@@ -1809,7 +1809,7 @@
     },
     {
       "id": "e9",
-      "from": "noesisd-entry",
+      "from": "dizzid-entry",
       "to": "premortem",
       "rel": "calls",
       "label": "plan",
@@ -2098,7 +2098,7 @@
     },
     {
       "id": "fb2",
-      "from": "noesisd-entry",
+      "from": "dizzid-entry",
       "to": "feedback-dispatch",
       "rel": "calls",
       "label": "FeedbackNote",
@@ -2180,7 +2180,7 @@
     },
     {
       "id": "m1",
-      "from": "noesisd-entry",
+      "from": "dizzid-entry",
       "to": "memory-orch",
       "label": "ToolEnded, memory.*",
       "rel": "calls",
@@ -2399,7 +2399,7 @@
       "from": "bench-runner",
       "to": "agent-loop",
       "rel": "calls",
-      "label": "noesis run -p",
+      "label": "dizzi run -p",
       "arrow": "end"
     }
   ]

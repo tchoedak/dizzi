@@ -1,0 +1,697 @@
+//! The agent's tools: read, write and edit files inside the workspace, and
+//! run shell commands in a sandbox that can write only to the workspace and
+//! temporary directories (D6). Each call is described the way Claude Code
+//! names it, so dizzid records it as the same kind of episode.
+
+use std::fs;
+use std::io::Read;
+use std::os::unix::process::CommandExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::interrupt::Interrupt;
+
+/// Longest tool output returned to the model, from the end.
+pub const MAX_OUTPUT_CHARS: usize = 30_000;
+/// Lines a read returns unless asked for fewer.
+pub const DEFAULT_READ_LINES: usize = 2_000;
+pub const DEFAULT_BASH_SECS: u64 = 120;
+pub const MAX_BASH_SECS: u64 = 600;
+
+/// The tool definitions sent with every request. Strict schemas: the API
+/// guarantees inputs match them.
+pub fn definitions() -> Value {
+    json!([
+        {
+            "name": "read_file",
+            "description": "Read a text file in the workspace. Returns numbered lines. Use offset and limit for long files.",
+            "strict": true,
+            "input_schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path", "offset", "limit", "full_output"],
+                "properties": {
+                    "path": {"type": "string", "description": "Path relative to the workspace root, or absolute inside it."},
+                    "offset": {"type": ["integer", "null"], "description": "First line to read, 1-based; null for the start."},
+                    "limit": {"type": ["integer", "null"], "description": "Lines to read; null for up to 2000."},
+                    "full_output": {"type": ["boolean", "null"], "description": "true to see the whole output; null lets dizzi fold what you have already seen (an unchanged reread, the unchanged lines of a rerun)."}
+                }
+            }
+        },
+        {
+            "name": "write_file",
+            "description": "Create or overwrite a file in the workspace with the given content.",
+            "strict": true,
+            "input_schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path", "content"],
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"}
+                }
+            }
+        },
+        {
+            "name": "edit_file",
+            "description": "Replace one exact occurrence of old_string with new_string in a workspace file. old_string must occur exactly once; include enough context to make it unique.",
+            "strict": true,
+            "input_schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path", "old_string", "new_string"],
+                "properties": {
+                    "path": {"type": "string"},
+                    "old_string": {"type": "string"},
+                    "new_string": {"type": "string"}
+                }
+            }
+        },
+        {
+            "name": "bash",
+            "description": "Run a shell command in the workspace root with /bin/sh. It can read anything but write only inside the workspace and temporary directories. Returns the exit code and the end of stdout and stderr combined. Use it for builds, tests, git, grep and listing files.",
+            "strict": true,
+            "input_schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["command", "timeout_secs", "full_output"],
+                "properties": {
+                    "command": {"type": "string"},
+                    "timeout_secs": {"type": ["integer", "null"], "description": "Seconds before the command is killed; null for 120, at most 600."},
+                    "full_output": {"type": ["boolean", "null"], "description": "true to see the whole output; null lets dizzi fold what you have already seen (an unchanged reread, the unchanged lines of a rerun)."}
+                }
+            }
+        }
+    ])
+}
+
+pub struct Workspace {
+    /// Canonical.
+    pub root: PathBuf,
+    pub sandbox: bool,
+    /// Kills a running command when the human interrupts the turn.
+    pub interrupt: Interrupt,
+    /// The running command's latest output, for a view to show while it
+    /// runs. Emptied when a command starts.
+    pub live: Live,
+}
+
+/// The tail of a running command's output.
+#[derive(Debug, Clone, Default)]
+pub struct Live(Arc<Mutex<String>>);
+
+/// Output kept for the view; a view shows a few lines of it.
+const LIVE_CHARS: usize = 4000;
+
+impl Live {
+    pub fn text(&self) -> String {
+        self.0.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    fn clear(&self) {
+        if let Ok(mut s) = self.0.lock() {
+            s.clear();
+        }
+    }
+
+    fn push(&self, bytes: &[u8]) {
+        if let Ok(mut s) = self.0.lock() {
+            s.push_str(&String::from_utf8_lossy(bytes));
+            let n = s.chars().count();
+            if n > LIVE_CHARS {
+                let cut = s.char_indices().nth(n - LIVE_CHARS).map_or(0, |(i, _)| i);
+                s.drain(..cut);
+            }
+        }
+    }
+}
+
+/// What a call did, for the model and for dizzid.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outcome {
+    pub content: String,
+    pub is_error: bool,
+    pub exit_code: Option<i32>,
+    /// Claude Code's name and input shape for the call.
+    pub host_tool: String,
+    pub host_input: Value,
+}
+
+/// Credentials `dizzi run` reads at startup and its tools never need. They
+/// are removed from every command's environment, so nothing the model runs
+/// can print them into the conversation or spend them.
+pub const HIDDEN_ENV: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+
+/// Kills a command started in its own process group, with everything it
+/// started. `child.kill()` alone would leave its children running, holding
+/// the output pipe open.
+fn kill_group(child: &mut std::process::Child) {
+    let group = format!("-{}", child.id());
+    let _ = Command::new("/bin/kill")
+        .args(["-KILL", "--", &group])
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+impl Workspace {
+    pub fn new(root: &Path, sandbox: bool) -> anyhow::Result<Self> {
+        let root = fs::canonicalize(root)?;
+        if sandbox && !cfg!(target_os = "macos") {
+            anyhow::bail!(
+                "the bash sandbox needs macOS (sandbox-exec); run with --no-sandbox to run commands unconfined"
+            );
+        }
+        Ok(Self {
+            root,
+            sandbox,
+            interrupt: Interrupt::default(),
+            live: Live::default(),
+        })
+    }
+
+    /// Resolves a path the model gave, which must stay inside the root,
+    /// following symlinks of whatever part already exists.
+    pub fn resolve(&self, p: &str) -> Result<PathBuf, String> {
+        let raw = Path::new(p);
+        let joined = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            self.root.join(raw)
+        };
+        let mut norm = PathBuf::new();
+        for c in joined.components() {
+            match c {
+                Component::ParentDir => {
+                    norm.pop();
+                }
+                Component::CurDir => {}
+                other => norm.push(other),
+            }
+        }
+        let mut existing = norm.as_path();
+        let mut rest = Vec::new();
+        while !existing.exists() {
+            rest.push(existing.file_name().map(|n| n.to_os_string()));
+            existing = existing
+                .parent()
+                .ok_or_else(|| format!("{p}: no such path"))?;
+        }
+        let mut real = fs::canonicalize(existing).map_err(|e| format!("{p}: {e}"))?;
+        for part in rest.into_iter().rev().flatten() {
+            real.push(part);
+        }
+        if !real.starts_with(&self.root) {
+            return Err(format!(
+                "{p} is outside the workspace {}",
+                self.root.display()
+            ));
+        }
+        Ok(real)
+    }
+
+    pub fn run(&self, name: &str, input: &Value) -> Outcome {
+        let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("");
+        let n = |k: &str| input.get(k).and_then(Value::as_u64);
+        match name {
+            "read_file" => self.read(s("path"), n("offset"), n("limit")),
+            "write_file" => self.write(s("path"), s("content")),
+            "edit_file" => self.edit(s("path"), s("old_string"), s("new_string")),
+            "bash" => self.bash(s("command"), n("timeout_secs")),
+            other => Outcome {
+                content: format!("unknown tool {other}"),
+                is_error: true,
+                exit_code: None,
+                host_tool: other.to_string(),
+                host_input: input.clone(),
+            },
+        }
+    }
+
+    fn file_outcome(tool: &str, path: &Path, r: Result<String, String>) -> Outcome {
+        let (content, is_error) = match r {
+            Ok(c) => (c, false),
+            Err(e) => (e, true),
+        };
+        Outcome {
+            content,
+            is_error,
+            exit_code: None,
+            host_tool: tool.to_string(),
+            host_input: json!({"file_path": path.display().to_string()}),
+        }
+    }
+
+    fn read(&self, p: &str, offset: Option<u64>, limit: Option<u64>) -> Outcome {
+        let path = match self.resolve(p) {
+            Ok(path) => path,
+            Err(e) => return Self::file_outcome("Read", Path::new(p), Err(e)),
+        };
+        let r = fs::read_to_string(&path)
+            .map_err(|e| format!("{p}: {e}"))
+            .map(|text| {
+                let start = offset.unwrap_or(1).max(1) as usize;
+                let take = limit.map_or(DEFAULT_READ_LINES, |l| l as usize);
+                let total = text.lines().count();
+                let mut out: String = text
+                    .lines()
+                    .enumerate()
+                    .skip(start - 1)
+                    .take(take)
+                    .map(|(i, l)| format!("{:>6}\t{l}\n", i + 1))
+                    .collect();
+                if start - 1 + take < total {
+                    out.push_str(&format!("[{total} lines in all; read more with offset]\n"));
+                }
+                if out.is_empty() {
+                    out = "[empty]\n".into();
+                }
+                tail(&out)
+            });
+        Self::file_outcome("Read", &path, r)
+    }
+
+    fn write(&self, p: &str, content: &str) -> Outcome {
+        let path = match self.resolve(p) {
+            Ok(path) => path,
+            Err(e) => return Self::file_outcome("Write", Path::new(p), Err(e)),
+        };
+        let r = path
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| fs::write(&path, content))
+            .map(|()| format!("wrote {} ({} bytes)", p, content.len()))
+            .map_err(|e| format!("{p}: {e}"));
+        Self::file_outcome("Write", &path, r)
+    }
+
+    fn edit(&self, p: &str, old: &str, new: &str) -> Outcome {
+        let path = match self.resolve(p) {
+            Ok(path) => path,
+            Err(e) => return Self::file_outcome("Edit", Path::new(p), Err(e)),
+        };
+        let r = (|| {
+            if old.is_empty() {
+                return Err("old_string is empty; use write_file to create a file".to_string());
+            }
+            let text = fs::read_to_string(&path).map_err(|e| format!("{p}: {e}"))?;
+            match text.matches(old).count() {
+                0 => Err(format!("old_string does not occur in {p}")),
+                1 => {
+                    fs::write(&path, text.replacen(old, new, 1))
+                        .map_err(|e| format!("{p}: {e}"))?;
+                    Ok(format!("edited {p}"))
+                }
+                k => Err(format!(
+                    "old_string occurs {k} times in {p}; include more context to make it unique"
+                )),
+            }
+        })();
+        Self::file_outcome("Edit", &path, r)
+    }
+
+    fn bash(&self, command: &str, timeout: Option<u64>) -> Outcome {
+        let secs = timeout.unwrap_or(DEFAULT_BASH_SECS).clamp(1, MAX_BASH_SECS);
+        let host_input = json!({"command": command});
+        let fail = |e: String| Outcome {
+            content: e,
+            is_error: true,
+            exit_code: None,
+            host_tool: "Bash".into(),
+            host_input: host_input.clone(),
+        };
+        let mut cmd = if self.sandbox {
+            let mut c = Command::new("/usr/bin/sandbox-exec");
+            c.arg("-p").arg(seatbelt_profile(&self.root)).arg("/bin/sh");
+            c
+        } else {
+            Command::new("/bin/sh")
+        };
+        for k in HIDDEN_ENV {
+            cmd.env_remove(k);
+        }
+        // Its own process group: the terminal's Ctrl-C reaches only dizzi,
+        // which decides what to kill, and a kill takes the command's
+        // children with it.
+        cmd.process_group(0);
+        cmd.arg("-c")
+            .arg(format!("exec 2>&1\n{command}"))
+            .current_dir(&self.root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => return fail(format!("could not start the command: {e}")),
+        };
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let (done, output) = mpsc::channel();
+        self.live.clear();
+        let live = self.live.clone();
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match stdout.read(&mut chunk) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        live.push(&chunk[..n]);
+                    }
+                }
+            }
+            let _ = done.send(buf);
+        });
+        // Done when the command has exited and its output is closed. A
+        // background child can hold the output open after the shell exits,
+        // so the timeout and the interrupt apply until both are true.
+        let started = Instant::now();
+        let mut status = None;
+        let mut out = None;
+        // (interrupted, when) once the group was killed.
+        let mut killed: Option<(bool, Instant)> = None;
+        loop {
+            if status.is_none() && killed.is_none() {
+                match child.try_wait() {
+                    Ok(s) => status = s,
+                    Err(e) => {
+                        kill_group(&mut child);
+                        return fail(format!("waiting for the command failed: {e}"));
+                    }
+                }
+            }
+            if out.is_none() {
+                match output.recv_timeout(Duration::from_millis(50)) {
+                    Ok(b) => out = Some(b),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => out = Some(Vec::new()),
+                }
+            } else {
+                thread::sleep(Duration::from_millis(50));
+            }
+            match killed {
+                // A process that left the group can keep the pipe open; its
+                // output is given up after a grace period.
+                Some((_, at)) if out.is_none() && at.elapsed() >= Duration::from_secs(2) => {
+                    out = Some(Vec::new())
+                }
+                Some(_) if out.is_some() => break,
+                None if out.is_some() && status.is_some() => break,
+                None if self.interrupt.raised() => {
+                    kill_group(&mut child);
+                    killed = Some((true, Instant::now()));
+                }
+                None if started.elapsed() >= Duration::from_secs(secs) => {
+                    kill_group(&mut child);
+                    killed = Some((false, Instant::now()));
+                }
+                _ => {}
+            }
+        }
+        let out = String::from_utf8_lossy(&out.unwrap_or_default()).into_owned();
+        let interrupted = killed.is_some_and(|(i, _)| i);
+        let status = if killed.is_some() { None } else { status };
+        match status {
+            None => Outcome {
+                content: if interrupted {
+                    format!("{}\n[killed: the human interrupted the turn]", tail(&out))
+                } else {
+                    format!("{}\n[killed after {secs}s]", tail(&out))
+                },
+                is_error: true,
+                exit_code: None,
+                host_tool: "Bash".into(),
+                host_input,
+            },
+            Some(st) => {
+                let code = st.code();
+                Outcome {
+                    content: format!(
+                        "{}[exit {}]",
+                        tail(&out),
+                        code.map_or("signal".to_string(), |c| c.to_string())
+                    ),
+                    is_error: code != Some(0),
+                    exit_code: code,
+                    host_tool: "Bash".into(),
+                    host_input,
+                }
+            }
+        }
+    }
+}
+
+/// Seatbelt profile: everything allowed except writing files outside the
+/// workspace, temporary directories and tool caches.
+/// Files that hold credentials for dizzi itself: commands may not read them,
+/// even though the sandbox otherwise allows reads anywhere.
+pub fn unreadable_files() -> Vec<PathBuf> {
+    match std::env::var("HOME") {
+        Ok(h) if !h.is_empty() => vec![PathBuf::from(h).join(".dizzi/anthropic-key")],
+        _ => Vec::new(),
+    }
+}
+
+pub fn seatbelt_profile(root: &Path) -> String {
+    profile(root, &unreadable_files())
+}
+
+fn quote(p: &str) -> String {
+    p.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn profile(root: &Path, unreadable: &[PathBuf]) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut writable = vec![
+        root.display().to_string(),
+        "/private/tmp".into(),
+        "/private/var/folders".into(),
+        "/dev".into(),
+    ];
+    if let Ok(t) = std::env::var("TMPDIR") {
+        if let Ok(t) = fs::canonicalize(t) {
+            writable.push(t.display().to_string());
+        }
+    }
+    for cache in [".cargo", ".cache", ".npm", ".rustup"] {
+        if !home.is_empty() {
+            writable.push(format!("{home}/{cache}"));
+        }
+    }
+    let paths: String = writable
+        .iter()
+        .map(|p| format!(" (subpath \"{}\")", quote(p)))
+        .collect();
+    let mut p =
+        format!("(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*{paths})\n");
+    if !unreadable.is_empty() {
+        let files: String = unreadable
+            .iter()
+            .map(|f| format!(" (literal \"{}\")", quote(&f.display().to_string())))
+            .collect();
+        p.push_str(&format!("(deny file-read* file-write*{files})\n"));
+    }
+    p
+}
+
+/// The end of `s`, at most `MAX_OUTPUT_CHARS` characters.
+fn tail(s: &str) -> String {
+    let n = s.chars().count();
+    if n <= MAX_OUTPUT_CHARS {
+        return s.to_string();
+    }
+    let kept: String = s.chars().skip(n - MAX_OUTPUT_CHARS).collect();
+    format!("[... {} characters cut]\n{kept}", n - MAX_OUTPUT_CHARS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ws(sandbox: bool) -> (tempfile::TempDir, Workspace) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("repo/src")).unwrap();
+        fs::write(dir.path().join("repo/src/a.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        let w = Workspace::new(&dir.path().join("repo"), sandbox).unwrap();
+        (dir, w)
+    }
+
+    #[test]
+    fn files_are_read_written_and_edited_inside_the_root_only() {
+        let (dir, w) = ws(false);
+        let r = w.run(
+            "read_file",
+            &json!({"path": "src/a.rs", "offset": 2, "limit": null}),
+        );
+        assert_eq!(r.content, "     2\tfn b() {}\n");
+        assert_eq!(r.host_tool, "Read");
+        assert!(r.host_input["file_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("repo/src/a.rs"));
+
+        let e = w.run(
+            "edit_file",
+            &json!({"path": "src/a.rs", "old_string": "fn b", "new_string": "fn c"}),
+        );
+        assert!(!e.is_error, "{e:?}");
+        assert_eq!(
+            fs::read_to_string(w.root.join("src/a.rs")).unwrap(),
+            "fn a() {}\nfn c() {}\n"
+        );
+        let twice = w.run(
+            "edit_file",
+            &json!({"path": "src/a.rs", "old_string": "fn ", "new_string": "x"}),
+        );
+        assert!(
+            twice.is_error && twice.content.contains("occurs 2 times"),
+            "{twice:?}"
+        );
+
+        let wr = w.run(
+            "write_file",
+            &json!({"path": "new/dir/b.txt", "content": "hi"}),
+        );
+        assert!(!wr.is_error && w.root.join("new/dir/b.txt").exists());
+
+        for escape in ["../outside.txt", "/etc/hosts", "src/../../x"] {
+            let o = w.run("write_file", &json!({"path": escape, "content": "x"}));
+            assert!(
+                o.is_error && o.content.contains("outside the workspace"),
+                "{escape}: {o:?}"
+            );
+        }
+        std::os::unix::fs::symlink(dir.path(), w.root.join("link")).unwrap();
+        let o = w.run(
+            "write_file",
+            &json!({"path": "link/evil.txt", "content": "x"}),
+        );
+        assert!(o.is_error, "a symlink out is refused: {o:?}");
+    }
+
+    #[test]
+    fn bash_reports_exit_codes_and_timeouts() {
+        let (_d, w) = ws(false);
+        let ok = w.run(
+            "bash",
+            &json!({"command": "echo hi; echo err >&2 # a comment", "timeout_secs": null}),
+        );
+        assert_eq!((ok.exit_code, ok.is_error), (Some(0), false));
+        assert!(
+            ok.content.contains("hi")
+                && ok.content.contains("err")
+                && ok.content.ends_with("[exit 0]")
+        );
+        let bad = w.run("bash", &json!({"command": "exit 3", "timeout_secs": null}));
+        assert_eq!((bad.exit_code, bad.is_error), (Some(3), true));
+        let slow = w.run("bash", &json!({"command": "sleep 5", "timeout_secs": 1}));
+        assert!(
+            slow.is_error && slow.content.contains("[killed after 1s]"),
+            "{slow:?}"
+        );
+    }
+
+    #[test]
+    fn a_kill_takes_the_commands_children_with_it() {
+        let (_d, w) = ws(false);
+        let started = Instant::now();
+        let r = w.run(
+            "bash",
+            &json!({"command": "(sleep 2; touch late.txt) & sleep 30", "timeout_secs": 1}),
+        );
+        assert!(r.content.contains("[killed after 1s]"), "{r:?}");
+        // The background child held the output pipe; it died with the group.
+        assert!(started.elapsed() < Duration::from_millis(1900));
+        thread::sleep(Duration::from_millis(1500));
+        assert!(!w.root.join("late.txt").exists());
+    }
+
+    #[test]
+    fn a_background_child_holding_the_output_cannot_outlast_the_timeout_or_an_interrupt() {
+        let (_d, w) = ws(false);
+        let started = Instant::now();
+        let r = w.run(
+            "bash",
+            &json!({"command": "sleep 30 & exit 0", "timeout_secs": 1}),
+        );
+        assert!(r.content.contains("[killed after 1s]"), "{r:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let i = w.interrupt.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            i.raise();
+        });
+        let started = Instant::now();
+        let r = w.run(
+            "bash",
+            &json!({"command": "sleep 30 & exit 0", "timeout_secs": null}),
+        );
+        assert!(r.content.contains("the human interrupted"), "{r:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_sandbox_lets_commands_write_only_inside_the_workspace() {
+        let (_dir, w) = ws(true);
+        let inside = w.run(
+            "bash",
+            &json!({"command": "echo x > inside.txt", "timeout_secs": null}),
+        );
+        assert_eq!(inside.exit_code, Some(0), "{inside:?}");
+        // Temporary directories are writable, so the target is in $HOME,
+        // which is not.
+        let target = PathBuf::from(std::env::var("HOME").unwrap()).join(format!(
+            ".dizzi-sandbox-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let outside = w.run(
+            "bash",
+            &json!({"command": format!("echo x > {}", target.display()), "timeout_secs": null}),
+        );
+        let escaped = target.exists();
+        let _ = fs::remove_file(&target);
+        assert!(outside.is_error && !escaped, "{outside:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_sandbox_cannot_read_dizzi_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let secret = root.join("anthropic-key");
+        let other = root.join("other.txt");
+        fs::write(&secret, "s").unwrap();
+        fs::write(&other, "o").unwrap();
+        let cat = |f: &Path| {
+            Command::new("/usr/bin/sandbox-exec")
+                .arg("-p")
+                .arg(profile(&root, std::slice::from_ref(&secret)))
+                .args(["/bin/cat"])
+                .arg(f)
+                .output()
+                .unwrap()
+        };
+        let denied = cat(&secret);
+        assert!(
+            !denied.status.success() && denied.stdout.is_empty(),
+            "{denied:?}"
+        );
+        assert_eq!(cat(&other).stdout, b"o", "other reads still work");
+        assert!(seatbelt_profile(&root).contains(".dizzi/anthropic-key"));
+    }
+
+    #[test]
+    fn long_output_keeps_the_end() {
+        let t = tail(&"a".repeat(MAX_OUTPUT_CHARS + 5));
+        assert!(t.starts_with("[... 5 characters cut]"));
+    }
+}
