@@ -680,6 +680,7 @@ fn run_one(b: &Bench, a: &RunArgs, t: &Task, arm: Arm, rep: u32) -> Result<RunRe
                     output: m.usage.output,
                     cache_read: m.usage.cache_read,
                     cache_write: m.usage.cache_write,
+                    web_searches: 0,
                 };
                 rec.cost_usd = u.dollars(m.model.as_deref().unwrap_or(&a.model));
                 rec.requests = m.requests;

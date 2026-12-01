@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use noesis_client::DaemonClient;
 use noesis_loop::agent::{Agent, Origin, TurnEnd};
-use noesis_loop::api::{Anthropic, Settings, Usage};
+use noesis_loop::api::{supports_web, Anthropic, Settings, Usage};
 use noesis_loop::gating::GateStats;
 use noesis_loop::harness::{Daemon, Detached, Harness};
 use noesis_loop::tools::Workspace;
@@ -42,6 +42,8 @@ pub struct RunArgs {
     pub gating: bool,
     /// Context, in tokens, at which the session naps; `None` never does.
     pub nap_at: Option<u64>,
+    /// Offer the server-side web tools (false: `--no-web`).
+    pub web: bool,
 }
 
 enum Input {
@@ -78,13 +80,23 @@ fn dollars(u: &Usage, model: &str) -> String {
         .map_or("price unknown".into(), |d| format!("~${d:.2}"))
 }
 
+/// Web searches are billed apart from tokens and not in the dollars.
+fn searches(u: &Usage) -> String {
+    match u.web_searches {
+        0 => String::new(),
+        1 => " · 1 web search".into(),
+        n => format!(" · {n} web searches"),
+    }
+}
+
 pub fn cost_line(turn: &Usage, total: &Usage, model: &str) -> String {
     format!(
-        "[turn: in {} (cache read {}, written {}) out {} · {} | session {}]",
+        "[turn: in {} (cache read {}, written {}) out {}{} · {} | session {}]",
         k(turn.input),
         k(turn.cache_read),
         k(turn.cache_write),
         k(turn.output),
+        searches(turn),
         dollars(turn, model),
         dollars(total, model)
     )
@@ -93,11 +105,12 @@ pub fn cost_line(turn: &Usage, total: &Usage, model: &str) -> String {
 /// The session's tokens and cost, shown when the REPL ends.
 pub fn session_line(total: &Usage, model: &str) -> String {
     format!(
-        "[session: in {} (cache read {}, written {}) out {} · {}]",
+        "[session: in {} (cache read {}, written {}) out {}{} · {}]",
         k(total.input),
         k(total.cache_read),
         k(total.cache_write),
         k(total.output),
+        searches(total),
         dollars(total, model)
     )
 }
@@ -117,11 +130,15 @@ pub fn gate_line(s: &GateStats) -> Option<String> {
 /// The settings for this run: the flags given, else a resumed session's,
 /// else the defaults. A resumed session keeps its model, since its thinking
 /// blocks and its headers' shape belong to that model.
+/// `web` is false for `--no-web`. A new session gets the web tools where
+/// its model has them; a resumed one keeps the tool list it ran with, which
+/// its thinking was made with.
 pub fn settings_for(
     recorded: Option<&Settings>,
     model: Option<String>,
     effort: Option<String>,
     max_tokens: Option<u32>,
+    web: bool,
 ) -> Result<Settings> {
     let base = recorded.cloned().unwrap_or_default();
     if let (Some(r), Some(m)) = (recorded, &model) {
@@ -132,10 +149,21 @@ pub fn settings_for(
             );
         }
     }
+    if recorded.is_some_and(|r| r.web && !web) {
+        anyhow::bail!(
+            "the session ran with the web tools; resuming it without them would drop its thinking"
+        );
+    }
+    let model = model.unwrap_or(base.model);
+    let web = match recorded {
+        Some(r) => r.web,
+        None => web && supports_web(&model),
+    };
     Ok(Settings {
-        model: model.unwrap_or(base.model),
+        model,
         effort: effort.unwrap_or(base.effort),
         max_tokens: max_tokens.unwrap_or(base.max_tokens),
+        web,
     })
 }
 
@@ -202,6 +230,7 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         args.model,
         args.effort,
         args.max_tokens,
+        args.web,
     )?;
     let model = Arc::new(Anthropic::from_env()?);
     let harness: Arc<dyn Harness> = if args.daemon {
@@ -238,7 +267,7 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     agent.gating = args.gating;
     agent.nap_at = args.nap_at;
     eprintln!(
-        "noesis run · {} · effort {} · {} · sandbox {} · header {} · gating {} · nap {} · transcript {}",
+        "noesis run · {} · effort {} · {} · sandbox {} · header {} · gating {} · nap {} · web {} · transcript {}",
         agent.settings.model,
         agent.settings.effort,
         agent.workspace.root.display(),
@@ -250,6 +279,13 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         } else {
             format!("at {n}")
         }),
+        if agent.settings.web {
+            "on".to_string()
+        } else if args.web && !supports_web(&agent.settings.model) {
+            format!("off (not on {})", agent.settings.model)
+        } else {
+            "off".to_string()
+        },
         agent.transcript_path().display()
     );
 
@@ -429,6 +465,7 @@ mod tests {
             output: 200,
             cache_read: 12_000,
             cache_write: 0,
+            web_searches: 0,
         };
         let line = cost_line(&u, &u, "claude-opus-5-5");
         assert!(
@@ -455,6 +492,7 @@ mod tests {
             output: 200,
             cache_read: 12_000,
             cache_write: 0,
+            web_searches: 0,
         };
         assert_eq!(
             session_line(&total, "claude-opus-5-5"),
@@ -469,6 +507,7 @@ mod tests {
             output: 200,
             cache_read: 12_000,
             cache_write: 0,
+            web_searches: 0,
         };
         // 0.80 input + 0.60 output + 0.20 cache read + 0.20 cache write.
         let total = Usage {
@@ -476,6 +515,7 @@ mod tests {
             output: 30_000,
             cache_read: 1_000_000,
             cache_write: 40_000,
+            web_searches: 0,
         };
         let line = cost_line(&turn, &total, "claude-opus-5-5");
         assert!(line.contains("· ~$0.01 |"), "{line}");
@@ -488,8 +528,11 @@ mod tests {
             model: "claude-sonnet-5-5".into(),
             effort: "low".into(),
             max_tokens: 8000,
+            web: false,
         };
-        let s = settings_for(Some(&recorded), None, Some("max".into()), None).unwrap();
+        // A session that ran without the web tools keeps running without.
+        let s = settings_for(Some(&recorded), None, Some("max".into()), None, true).unwrap();
+        assert!(!s.web);
         assert_eq!(
             (s.model.as_str(), s.effort.as_str(), s.max_tokens),
             ("claude-sonnet-5-5", "max", 8000)
@@ -499,15 +542,44 @@ mod tests {
             Some("claude-sonnet-5-5".into()),
             None,
             None,
+            true,
         );
         assert!(same.is_ok());
-        let e = settings_for(Some(&recorded), Some("claude-opus-5-5".into()), None, None)
-            .unwrap_err()
-            .to_string();
+        let e = settings_for(
+            Some(&recorded),
+            Some("claude-opus-5-5".into()),
+            None,
+            None,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("would drop its thinking"), "{e}");
         assert_eq!(
-            settings_for(None, None, None, None).unwrap(),
+            settings_for(None, None, None, None, true).unwrap(),
             Settings::default()
+        );
+    }
+
+    #[test]
+    fn web_tools_go_where_the_model_has_them_and_stay_as_the_session_ran() {
+        let new = |model: &str, web| {
+            settings_for(None, Some(model.into()), None, None, web)
+                .unwrap()
+                .web
+        };
+        assert!(new("claude-opus-5-5", true));
+        assert!(!new("claude-opus-5-5", false));
+        assert!(!new("claude-haiku-5-5", true));
+        let with_web = Settings::default();
+        let e = settings_for(Some(&with_web), None, None, None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("without them would drop its thinking"), "{e}");
+        assert!(
+            settings_for(Some(&with_web), None, None, None, true)
+                .unwrap()
+                .web
         );
     }
 

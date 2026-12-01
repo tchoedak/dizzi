@@ -104,6 +104,10 @@ enum Cmd {
         /// nap's ablation).
         #[arg(long, conflicts_with = "nap_at")]
         no_nap: bool,
+        /// Do not offer the server-side web tools (search and fetch). A
+        /// session resumes with the tools it started with.
+        #[arg(long)]
+        no_web: bool,
     },
     /// The ablation runner (D9, docs/bench.md): tasks from git history, run
     /// by each arm, compared.
@@ -351,6 +355,7 @@ fn main() -> ExitCode {
             no_gating,
             nap_at,
             no_nap,
+            no_web,
         } => run_agent(run::RunArgs {
             prompt,
             resume,
@@ -363,6 +368,7 @@ fn main() -> ExitCode {
             header: !no_header,
             gating: !no_gating,
             nap_at: (!no_nap).then_some(nap_at),
+            web: !no_web,
         }),
         Cmd::Bench { action } => run_bench(action),
         Cmd::Sleep { days, dry_run } => run_sleep(days, dry_run),
