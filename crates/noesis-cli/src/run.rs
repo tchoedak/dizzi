@@ -3,7 +3,7 @@
 //! it finds something, the session continues with its findings, as a
 //! Claude Code wake does.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
@@ -19,6 +19,8 @@ use noesis_loop::gating::GateStats;
 use noesis_loop::harness::{Daemon, Detached, Harness};
 use noesis_loop::tools::Workspace;
 use signal_hook::consts::SIGINT;
+
+use crate::prompt::Read;
 
 /// Review wakes followed in one `-p` run.
 const MAX_WAKES: usize = 3;
@@ -45,6 +47,8 @@ pub struct RunArgs {
 enum Input {
     Line(String),
     Wake(String),
+    /// Ctrl-C at the prompt.
+    Interrupt,
     Eof,
 }
 
@@ -61,26 +65,40 @@ fn workspace_root(cwd: &Path) -> PathBuf {
         .unwrap_or_else(|| cwd.to_path_buf())
 }
 
+fn k(n: u64) -> String {
+    if n >= 1000 {
+        format!("{:.1}k", n as f64 / 1000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn dollars(u: &Usage, model: &str) -> String {
+    u.dollars(model)
+        .map_or("price unknown".into(), |d| format!("~${d:.2}"))
+}
+
 pub fn cost_line(turn: &Usage, total: &Usage, model: &str) -> String {
-    let k = |n: u64| {
-        if n >= 1000 {
-            format!("{:.1}k", n as f64 / 1000.0)
-        } else {
-            n.to_string()
-        }
-    };
-    let dollars = |u: &Usage| {
-        u.dollars(model)
-            .map_or("price unknown".into(), |d| format!("~${d:.2}"))
-    };
     format!(
         "[turn: in {} (cache read {}, written {}) out {} · {} | session {}]",
         k(turn.input),
         k(turn.cache_read),
         k(turn.cache_write),
         k(turn.output),
-        dollars(turn),
-        dollars(total)
+        dollars(turn, model),
+        dollars(total, model)
+    )
+}
+
+/// The session's tokens and cost, shown when the REPL ends.
+pub fn session_line(total: &Usage, model: &str) -> String {
+    format!(
+        "[session: in {} (cache read {}, written {}) out {} · {}]",
+        k(total.input),
+        k(total.cache_read),
+        k(total.cache_write),
+        k(total.output),
+        dollars(total, model)
     )
 }
 
@@ -285,50 +303,83 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         "Type a request; Ctrl-C interrupts a turn; /exit, end of input or Ctrl-C twice quits."
     );
     let (tx, rx) = mpsc::channel::<Input>();
-    let stdin_tx = tx.clone();
-    thread::spawn(move || {
-        for line in std::io::stdin().lock().lines() {
-            match line {
-                Ok(l) => {
-                    if stdin_tx.send(Input::Line(l)).is_err() {
-                        return;
+    // At a terminal, the line editor reads the prompt; otherwise (a pipe, a
+    // script) each line is one prompt.
+    let mut term = std::io::stdin()
+        .is_terminal()
+        .then(crate::prompt::Terminal::default);
+    if term.is_none() {
+        let stdin_tx = tx.clone();
+        thread::spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                match line {
+                    Ok(l) => {
+                        if stdin_tx.send(Input::Line(l)).is_err() {
+                            return;
+                        }
                     }
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
-        }
-        let _ = stdin_tx.send(Input::Eof);
-    });
-    let prompt = || {
-        eprint!("\n› ");
-        let _ = std::io::stderr().flush();
+            let _ = stdin_tx.send(Input::Eof);
+        });
+    }
+    let interrupt = agent.workspace.interrupt.clone();
+    let idle_interrupt = || {
+        let raised = interrupt.raised();
+        interrupt.clear();
+        raised
     };
-    prompt();
+    let mut prompted = false;
     let mut last_idle_interrupt: Option<Instant> = None;
     loop {
-        let input = match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(i) => i,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if agent.workspace.interrupt.raised() {
-                    agent.workspace.interrupt.clear();
-                    if last_idle_interrupt.is_some_and(|t| t.elapsed() < QUIT_WINDOW) {
-                        break;
+        let input = match term.as_mut() {
+            Some(t) => {
+                t.begin()?;
+                match rx.try_recv() {
+                    Ok(wake) => {
+                        t.end()?;
+                        wake
                     }
-                    last_idle_interrupt = Some(Instant::now());
-                    eprint!("\n(Ctrl-C again to quit)");
-                    prompt();
+                    Err(_) => match t.read(Duration::from_millis(100))? {
+                        Read::Submit(s) => Input::Line(s),
+                        Read::Eof => Input::Eof,
+                        Read::Interrupt => Input::Interrupt,
+                        Read::Idle if idle_interrupt() => Input::Interrupt,
+                        Read::Idle => continue,
+                    },
+                }
+            }
+            None => {
+                if !prompted {
+                    eprint!("\n› ");
+                    let _ = std::io::stderr().flush();
+                    prompted = true;
+                }
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(i) => i,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) if idle_interrupt() => Input::Interrupt,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                }
+            }
+        };
+        prompted = false;
+        let (text, origin) = match input {
+            Input::Interrupt => {
+                if last_idle_interrupt.is_some_and(|t| t.elapsed() < QUIT_WINDOW) {
+                    break;
+                }
+                last_idle_interrupt = Some(Instant::now());
+                match term.as_mut() {
+                    Some(t) => t.note("(Ctrl-C again to quit)")?,
+                    None => eprint!("\n(Ctrl-C again to quit)"),
                 }
                 continue;
             }
-        };
-        let (text, origin) = match input {
             Input::Eof => break,
             Input::Line(l) if l.trim() == "/exit" => break,
-            Input::Line(l) if l.trim().is_empty() => {
-                prompt();
-                continue;
-            }
+            Input::Line(l) if l.trim().is_empty() => continue,
             Input::Line(l) => (l, Origin::Human),
             Input::Wake(w) => {
                 eprintln!("\nnoesis review: a second model found something; continuing");
@@ -339,7 +390,6 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("noesis: the turn failed: {e:#}");
-                prompt();
                 continue;
             }
         };
@@ -361,12 +411,10 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
                 }
             });
         }
-        prompt();
     }
-    eprintln!(
-        "{}",
-        cost_line(&Usage::default(), &agent.total, &agent.settings.model)
-    );
+    // Hand the terminal back before the last line.
+    drop(term);
+    eprintln!("{}", session_line(&agent.total, &agent.settings.model));
     Ok(0)
 }
 
@@ -397,6 +445,20 @@ mod tests {
         assert_eq!(
             gate_line(&g).unwrap(),
             "[tool output: 10000 of 40000 chars admitted (75% held back), 3 calls gated]"
+        );
+    }
+
+    #[test]
+    fn the_session_line_is_not_a_turn() {
+        let total = Usage {
+            input: 1500,
+            output: 200,
+            cache_read: 12_000,
+            cache_write: 0,
+        };
+        assert_eq!(
+            session_line(&total, "claude-opus-5-5"),
+            "[session: in 1.5k (cache read 12.0k, written 0) out 200 · ~$0.01]"
         );
     }
 
