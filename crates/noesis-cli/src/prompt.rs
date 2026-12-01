@@ -17,8 +17,6 @@ use crossterm::{execute, queue};
 
 use crate::editor::{layout, Editor, Key, Outcome};
 
-const PROMPT: &str = "› ";
-
 pub enum Read {
     Submit(String),
     Interrupt,
@@ -30,6 +28,10 @@ pub enum Read {
 #[derive(Default)]
 pub struct Terminal {
     editor: Editor,
+    /// The mascot's face before the prompt; none shows a bare `›`.
+    pub face: &'static str,
+    /// Draw the face in color.
+    pub color: bool,
     /// Whether the prompt is drawn and the terminal raw.
     active: bool,
     /// The frame row the cursor is on, counted from the prompt's row.
@@ -126,7 +128,19 @@ impl Terminal {
             Ok((w, _)) if w > 0 => w as usize,
             _ => 80,
         };
-        let f = layout(PROMPT, chars, cursor, width);
+        let prompt = if self.face.is_empty() {
+            "› ".to_string()
+        } else {
+            format!("{} › ", self.face)
+        };
+        let mut f = layout(&prompt, chars, cursor, width);
+        if self.color && !self.face.is_empty() {
+            let styled = format!(
+                "\x1b[1;38;5;149m{}\x1b[0m \x1b[38;5;245m›\x1b[0m ",
+                self.face
+            );
+            f.rows[0] = f.rows[0].replacen(&prompt, &styled, 1);
+        }
         let mut err = io::stderr();
         queue!(err, MoveToColumn(0))?;
         if self.row > 0 {

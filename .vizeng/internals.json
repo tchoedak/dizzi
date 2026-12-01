@@ -1023,7 +1023,8 @@
           "call frame and fine models",
           "send HostEvents to noesisd",
           "keep the history through History (pure), the same path resume replays",
-          "nap near the context window: a checkpoint, then a fresh conversation (13.3, nap.rs pure)"
+          "nap near the context window: a checkpoint, then a fresh conversation (13.3, nap.rs pure)",
+          "emit what a turn shows as View events; at a terminal a live box that collapses to one line with the mascot's face (focus.rs pure frame)"
         ],
         "paths": [
           "crates/noesis-loop/src/agent.rs",
@@ -1034,9 +1035,13 @@
           "crates/noesis-loop/src/nap.rs",
           "crates/noesis-cli/src/editor.rs",
           "crates/noesis-cli/src/prompt.rs",
-          "crates/noesis-loop/src/instructions.rs"
+          "crates/noesis-loop/src/instructions.rs",
+          "crates/noesis-loop/src/view.rs",
+          "crates/noesis-cli/src/focus.rs",
+          "crates/noesis-cli/src/mascot.rs",
+          "crates/noesis-cli/src/tty.rs"
         ],
-        "notes": "Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns, tool dispatch, gate continuations, the background review; the workspace header and the output gate added 2026-11-25; streaming 2026-11-29; resume (noesis run --resume, the history replayed from the transcript byte for byte) 2026-11-30; Ctrl-C interrupts (the request on its own thread, the command's process group killed) 2026-11-30; naps at 800k tokens of context (--nap-at, --no-nap) 2026-11-30; a raw-mode line editor for the prompt at a terminal (multi-line pastes, no line limit, history) 2026-11-30; the API's server-side web search and fetch (--no-web), with pause_turn resumed 2026-11-30; the human's own instructions (~/.noesis/AGENTS.md, else Claude Code's user CLAUDE.md) with nested includes 2026-11-30."
+        "notes": "Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns, tool dispatch, gate continuations, the background review; the workspace header and the output gate added 2026-11-25; streaming 2026-11-29; resume (noesis run --resume, the history replayed from the transcript byte for byte) 2026-11-30; Ctrl-C interrupts (the request on its own thread, the command's process group killed) 2026-11-30; naps at 800k tokens of context (--nap-at, --no-nap) 2026-11-30; a raw-mode line editor for the prompt at a terminal (multi-line pastes, no line limit, history) 2026-11-30; the API's server-side web search and fetch (--no-web), with pause_turn resumed 2026-11-30; the human's own instructions (~/.noesis/AGENTS.md, else Claude Code's user CLAUDE.md) with nested includes 2026-11-30. The turn as View events, drawn at a terminal as a live box that collapses to one line with the mascot's face ([^_^] verified, [°_°] unverified, [x_x] stopped), --plain for lines 2026-12-01."
       },
       "shape": "box",
       "w": 210,

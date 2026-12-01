@@ -15,3 +15,4 @@ pub mod resume;
 pub mod sse;
 pub mod tools;
 pub mod transcript;
+pub mod view;
