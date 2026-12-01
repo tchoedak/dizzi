@@ -116,6 +116,10 @@ pub fn replay(transcript: &str) -> Result<Resumed> {
                 r.ledger.context(u.input + u.cache_read + u.cache_write);
                 r.total.add(u);
             }
+            (Some("system"), Some("noesis_nap")) => {
+                r.history = History::new(supports_turn_scoped_system(&r.settings.model));
+                r.ledger.context(0);
+            }
             // Gated outputs and anything newer: not part of the conversation.
             _ => {}
         }

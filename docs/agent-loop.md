@@ -30,6 +30,7 @@ A tracer bullet tests the Phase 2 bet directly: is noesis's own loop good enough
 | WorkspaceHeader | `crates/noesis-loop/src/header.rs` | The header's ledger and renderer (pure), and the git read for its body state (section 5). |
 | History | `crates/noesis-loop/src/history.rs` | The messages as the API receives them (pure). The loop and resume both build them through it. |
 | Resume | `crates/noesis-loop/src/resume.rs` | A session rebuilt from its transcript (pure). |
+| Nap | `crates/noesis-loop/src/nap.rs` | When a nap is due, and the texts of the checkpoint request and the wake (pure). |
 | REPL | `crates/noesis-cli/src/run.rs` | Input, background review, cost lines, `--resume`. |
 
 ### The loop
@@ -53,6 +54,10 @@ A tracer bullet tests the Phase 2 bet directly: is noesis's own loop good enough
 - **The output gate.** Each tool result passes through the gate before it enters the conversation (section 6). noesisd, the evidence gate and the header see the raw output.
 - **The workspace header.** Before every request the loop renders the header and adds it after the last user message (section 5).
 - **Interrupts.** Ctrl-C stops the turn: a model request is dropped at once (it runs on its own thread, and closes its connection at the next event, so the API stops generating), and a running command is killed with everything it started. The model gets the results of the calls that ran, "not run" for the rest, and a note that the human interrupted; a response cut off is discarded, as a broken stream is. The REPL then waits for the next prompt; `-p` exits 130. A second Ctrl-C before the turn has stopped exits at once, and two at the prompt within 2 seconds quit. Each bash command runs in its own process group, so the terminal's Ctrl-C reaches only noesis, which decides what to kill; the same group kill ends a timed-out command's children.
+- **Naps (13.3).** When the last request's context reaches 800k tokens (`--nap-at TOKENS`; `--no-nap` is the ablation), the next request asks for a checkpoint instead: the task, what is finished and how it was checked, what was learned that the code does not say, and the exact next steps. The request goes where the header goes, so it extends the history unchanged and reads it from the cache. Calls made in the checkpoint response are not run. Then the conversation starts over with one message: the checkpoint and the human's request for this turn, followed by a fresh header. The ledger carries over (edits, last check, turn count), and the output gate starts empty, since nothing it would point back to is in view. The transcript marks the nap (`noesis_nap`), so a resume replays it.
+  - Checked against the real API (2026-11-30, a two-bug fix with `--nap-at 1900`): the checkpoint request read 2,345 of its 2,734 tokens from the cache and made no tool calls, the fresh conversation finished the task, and a resume of the napped session read the post-nap conversation from the cache.
+  - The fresh conversation writes the system prompt and tools to the cache again, since automatic caching leaves no entry at the end of the system prompt. At real scale that is a few cents per nap.
+  - 800k is 80% of the current models' 1M-token window, leaving room for a request's tool results and 64k of output. A model with a smaller window needs a lower `--nap-at`.
 - **Cost.** Each turn prints tokens (input, cache reads and writes, output) and an estimate in dollars at list price, for the turn and for the session.
 
 ### Not in the tracer bullet
@@ -76,7 +81,7 @@ This is recorded per task by hand to start with; an eval runner (D9) comes once 
 
 ## 5. The workspace header (1.1, 1.4, 12.3)
 
-Decided 2026-11-25: the header is added **without pruning**. Old tool output stays in the history, so the header does not shrink context; it tests one question, whether a compact, fresh statement of the session's state keeps the model on track. Dropping old tool results (a nap, 13.3) was set aside: it would cost the prompt cache and the earlier thinking on every nap.
+Decided 2026-11-25: the header is added **without pruning**. Old tool output stays in the history, so the header does not shrink context; it tests one question, whether a compact, fresh statement of the session's state keeps the model on track. Dropping old tool results (a nap, 13.3) was set aside: it would cost the prompt cache and the earlier thinking on every nap. Naps were added on 2026-11-30 only where the context would otherwise run out (section "The loop"), so that cost is paid once, near the window, instead of never finishing.
 
 ### What it says
 

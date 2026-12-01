@@ -557,6 +557,83 @@ fn a_resumed_session_extends_the_last_request_byte_for_byte() {
     assert_eq!(fs::read_dir(home.join("sessions")).unwrap().count(), 1);
 }
 
+#[test]
+fn a_session_past_its_nap_limit_naps_mid_turn_and_resumes_after_the_nap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("h");
+    fs::create_dir_all(&home).unwrap();
+    let (url, seen) = stub(vec![
+        reply(
+            "tool_use",
+            json!([{"type": "tool_use", "id": "t1", "name": "bash",
+                "input": {"command": "echo hi", "timeout_secs": null, "full_output": null}}]),
+        ),
+        reply(
+            "end_turn",
+            json!([{"type": "text", "text": "CHECKPOINT: echo hi ran; report it"}]),
+        ),
+        reply("end_turn", json!([{"type": "text", "text": "Said hi."}])),
+        reply("end_turn", json!([{"type": "text", "text": "Second."}])),
+    ]);
+    let noesis = |args: &[&str]| {
+        Command::new(noesis_bin())
+            .args(["run", "--no-sandbox", "--no-daemon", "--no-review"])
+            .args(args)
+            .current_dir(tmp.path())
+            .env("NOESIS_HOME", &home)
+            .env("ANTHROPIC_BASE_URL", &url)
+            .env("ANTHROPIC_API_KEY", format!("test-{}", "key"))
+            .output()
+            .unwrap()
+    };
+    // Each stub response reports 100 tokens of context.
+    let out = noesis(&["-p", "say hi", "--nap-at", "100"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("nap at 100 ·"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("napping") && stdout.contains("napped; continuing"),
+        "{stdout}"
+    );
+
+    let out = noesis(&["--resume", "-p", "again", "--no-nap"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nap off"));
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    let msgs = |i: usize| seen[i].1["messages"].as_array().unwrap().clone();
+    let ask = msgs(1).last().unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        ask.contains("noesis nap: this conversation has reached 100 tokens"),
+        "{ask}"
+    );
+    // After the nap: the wake, then the header.
+    let fresh = msgs(2);
+    assert_eq!(fresh.len(), 2);
+    let wake = fresh[0]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        wake.contains("CHECKPOINT: echo hi ran") && wake.contains("say hi"),
+        "{wake}"
+    );
+    // The resume extends the conversation after the nap, byte for byte.
+    let (before, after) = (msgs(2), msgs(3));
+    assert_eq!(
+        serde_json::to_string(&after[..before.len()]).unwrap(),
+        serde_json::to_string(&before).unwrap()
+    );
+    assert_eq!(after[before.len()]["content"][0]["text"], "Said hi.");
+    assert_eq!(after[before.len() + 1]["content"], "again");
+}
+
 fn sigint(pid: u32) {
     let ok = Command::new("kill")
         .args(["-INT", &pid.to_string()])

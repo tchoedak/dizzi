@@ -94,6 +94,14 @@ enum Cmd {
         /// ablation).
         #[arg(long)]
         no_gating: bool,
+        /// Nap when the context reaches this many tokens: the model writes a
+        /// checkpoint and the conversation starts over from it.
+        #[arg(long, value_name = "TOKENS", default_value_t = noesis_loop::nap::DEFAULT_NAP_AT)]
+        nap_at: u64,
+        /// Never nap; a session that fills the context window fails (the
+        /// nap's ablation).
+        #[arg(long, conflicts_with = "nap_at")]
+        no_nap: bool,
     },
     /// The ablation runner (D9, docs/bench.md): tasks from git history, run
     /// by each arm, compared.
@@ -339,6 +347,8 @@ fn main() -> ExitCode {
             no_review,
             no_header,
             no_gating,
+            nap_at,
+            no_nap,
         } => run_agent(run::RunArgs {
             prompt,
             resume,
@@ -350,6 +360,7 @@ fn main() -> ExitCode {
             review: !no_review && !no_daemon,
             header: !no_header,
             gating: !no_gating,
+            nap_at: (!no_nap).then_some(nap_at),
         }),
         Cmd::Bench { action } => run_bench(action),
         Cmd::Sleep { days, dry_run } => run_sleep(days, dry_run),

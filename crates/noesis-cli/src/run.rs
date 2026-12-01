@@ -38,6 +38,8 @@ pub struct RunArgs {
     pub review: bool,
     pub header: bool,
     pub gating: bool,
+    /// Context, in tokens, at which the session naps; `None` never does.
+    pub nap_at: Option<u64>,
 }
 
 enum Input {
@@ -216,14 +218,20 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     };
     agent.header = args.header;
     agent.gating = args.gating;
+    agent.nap_at = args.nap_at;
     eprintln!(
-        "noesis run · {} · effort {} · {} · sandbox {} · header {} · gating {} · transcript {}",
+        "noesis run · {} · effort {} · {} · sandbox {} · header {} · gating {} · nap {} · transcript {}",
         agent.settings.model,
         agent.settings.effort,
         agent.workspace.root.display(),
         if args.sandbox { "on" } else { "OFF" },
         if args.header { "on" } else { "off" },
         if args.gating { "on" } else { "off" },
+        args.nap_at.map_or("off".to_string(), |n| if n % 1000 == 0 {
+            format!("at {}k", n / 1000)
+        } else {
+            format!("at {n}")
+        }),
         agent.transcript_path().display()
     );
 

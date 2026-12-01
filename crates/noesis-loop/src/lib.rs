@@ -9,6 +9,7 @@ pub mod harness;
 pub mod header;
 pub mod history;
 pub mod interrupt;
+pub mod nap;
 pub mod resume;
 pub mod sse;
 pub mod tools;
