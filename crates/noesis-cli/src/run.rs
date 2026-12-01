@@ -9,6 +9,7 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use noesis_client::DaemonClient;
@@ -17,9 +18,13 @@ use noesis_loop::api::{Anthropic, Settings, Usage};
 use noesis_loop::gating::GateStats;
 use noesis_loop::harness::{Daemon, Detached, Harness};
 use noesis_loop::tools::Workspace;
+use signal_hook::consts::SIGINT;
 
 /// Review wakes followed in one `-p` run.
 const MAX_WAKES: usize = 3;
+
+/// Two Ctrl-Cs at the prompt this close together quit.
+const QUIT_WINDOW: Duration = Duration::from_secs(2);
 
 pub struct RunArgs {
     pub prompt: Option<String>,
@@ -222,6 +227,13 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         agent.transcript_path().display()
     );
 
+    // Ctrl-C interrupts the turn; a second one before the turn has stopped
+    // (a command that ignores it) exits.
+    let flag = agent.workspace.interrupt.flag();
+    signal_hook::flag::register_conditional_shutdown(SIGINT, 130, flag.clone())
+        .context("install the Ctrl-C handler")?;
+    signal_hook::flag::register(SIGINT, flag).context("install the Ctrl-C handler")?;
+
     if let Some(p) = args.prompt {
         let mut end = agent.turn(&p, Origin::Human)?;
         eprintln!(
@@ -230,6 +242,9 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         );
         if let Some(g) = gate_line(&agent.gate.stats) {
             eprintln!("{g}");
+        }
+        if end.stop_reason == "interrupted" {
+            return Ok(130);
         }
         let first = end.stop_reason.clone();
         // Every turn goes to review: noesisd reviews the human's turns and
@@ -258,7 +273,9 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         return Ok(if first == "refusal" { 3 } else { 0 });
     }
 
-    eprintln!("Type a request; /exit or end of input quits.");
+    eprintln!(
+        "Type a request; Ctrl-C interrupts a turn; /exit, end of input or Ctrl-C twice quits."
+    );
     let (tx, rx) = mpsc::channel::<Input>();
     let stdin_tx = tx.clone();
     thread::spawn(move || {
@@ -279,7 +296,24 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         let _ = std::io::stderr().flush();
     };
     prompt();
-    while let Ok(input) = rx.recv() {
+    let mut last_idle_interrupt: Option<Instant> = None;
+    loop {
+        let input = match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(i) => i,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if agent.workspace.interrupt.raised() {
+                    agent.workspace.interrupt.clear();
+                    if last_idle_interrupt.is_some_and(|t| t.elapsed() < QUIT_WINDOW) {
+                        break;
+                    }
+                    last_idle_interrupt = Some(Instant::now());
+                    eprint!("\n(Ctrl-C again to quit)");
+                    prompt();
+                }
+                continue;
+            }
+        };
         let (text, origin) = match input {
             Input::Eof => break,
             Input::Line(l) if l.trim() == "/exit" => break,
@@ -308,7 +342,8 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         if let Some(g) = gate_line(&agent.gate.stats) {
             eprintln!("{g}");
         }
-        if args.review {
+        // An interrupted turn is the human steering, not one to review.
+        if args.review && end.stop_reason != "interrupted" {
             let harness = agent.harness();
             let req = agent.review_request(&end, &origin);
             let tx = tx.clone();

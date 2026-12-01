@@ -2,12 +2,14 @@
 //! Builds requests, retries what is retryable, and accounts tokens and cost.
 
 use std::io::{BufRead, BufReader};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 
+use crate::interrupt::Interrupted;
 use crate::sse::{Accumulator, Shown, StreamError};
 
 pub const API_VERSION: &str = "2026-10-21";
@@ -31,7 +33,10 @@ const RETRIES: u32 = 3;
 /// `on` is told what to show while the response arrives; the return value is
 /// the whole message, as a non-streaming request would have returned it.
 pub trait Model: Send + Sync {
-    fn send(&self, body: &Value, on: &mut dyn FnMut(Shown)) -> Result<Value>;
+    /// Sends one request, showing its events through `on`. Once `stop` is
+    /// set, it gives up at the next event or retry with `Interrupted`, which
+    /// closes the connection, so the API stops generating.
+    fn send(&self, body: &Value, stop: &AtomicBool, on: &mut dyn FnMut(Shown)) -> Result<Value>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,10 +137,13 @@ impl Anthropic {
 }
 
 impl Model for Anthropic {
-    fn send(&self, body: &Value, on: &mut dyn FnMut(Shown)) -> Result<Value> {
+    fn send(&self, body: &Value, stop: &AtomicBool, on: &mut dyn FnMut(Shown)) -> Result<Value> {
         let url = format!("{}/v1/messages", self.base);
         let mut attempt = 0;
         loop {
+            if stop.load(Ordering::SeqCst) {
+                return Err(Interrupted.into());
+            }
             let res = self
                 .agent
                 .post(&url)
@@ -148,9 +156,12 @@ impl Model for Anthropic {
                 )
                 .send_json(body.clone());
             let wait = match res {
-                Ok(r) => match read_stream(r, on) {
+                Ok(r) => match read_stream(r, stop, on) {
                     Ok(m) => return Ok(m),
                     Err(e) => {
+                        if e.is::<Interrupted>() {
+                            return Err(e);
+                        }
                         let retryable =
                             e.downcast_ref::<StreamError>().is_some_and(|s| s.retryable);
                         if !retryable || attempt >= RETRIES {
@@ -181,7 +192,11 @@ impl Model for Anthropic {
                 }
             };
             attempt += 1;
-            thread::sleep(wait);
+            // The backoff ends early on an interrupt.
+            let until = std::time::Instant::now() + wait;
+            while std::time::Instant::now() < until && !stop.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(50));
+            }
         }
     }
 }
@@ -189,9 +204,12 @@ impl Model for Anthropic {
 /// Reads a response's events as they arrive. A connection that drops
 /// mid-stream is a retryable `StreamError`, as is a stream that stops
 /// without `message_stop`.
-fn read_stream(r: ureq::Response, on: &mut dyn FnMut(Shown)) -> Result<Value> {
+fn read_stream(r: ureq::Response, stop: &AtomicBool, on: &mut dyn FnMut(Shown)) -> Result<Value> {
     let mut acc = Accumulator::default();
     for line in BufReader::new(r.into_reader()).lines() {
+        if stop.load(Ordering::SeqCst) {
+            return Err(Interrupted.into());
+        }
         let line = line.map_err(|e| StreamError {
             message: format!("the connection broke mid-stream: {e}"),
             retryable: true,

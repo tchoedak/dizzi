@@ -52,11 +52,12 @@ A tracer bullet tests the Phase 2 bet directly: is noesis's own loop good enough
   - After the turn, it goes to `review.turn` in the background. Findings start a continuation with `stop_hook_active`, and that turn also goes to review, which is how noesisd links it as the fix turn.
 - **The output gate.** Each tool result passes through the gate before it enters the conversation (section 6). noesisd, the evidence gate and the header see the raw output.
 - **The workspace header.** Before every request the loop renders the header and adds it after the last user message (section 5).
+- **Interrupts.** Ctrl-C stops the turn: a model request is dropped at once (it runs on its own thread, and closes its connection at the next event, so the API stops generating), and a running command is killed with everything it started. The model gets the results of the calls that ran, "not run" for the rest, and a note that the human interrupted; a response cut off is discarded, as a broken stream is. The REPL then waits for the next prompt; `-p` exits 130. A second Ctrl-C before the turn has stopped exits at once, and two at the prompt within 2 seconds quit. Each bash command runs in its own process group, so the terminal's Ctrl-C reaches only noesis, which decides what to kill; the same group kill ends a timed-out command's children.
 - **Cost.** Each turn prints tokens (input, cache reads and writes, output) and an estimate in dollars at list price, for the turn and for the session.
 
 ### Not in the tracer bullet
 
-- **A TUI, interrupts or permission prompts.** The sandbox is the only boundary. There is no threat gate yet (item 4).
+- **A TUI or permission prompts.** The sandbox is the only boundary. There is no threat gate yet (item 4).
 - **MCP, subagents, web tools, images.**
 - **Codex or other providers** (D5).
 

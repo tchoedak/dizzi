@@ -373,8 +373,8 @@ paths: crates/noesis-contracts/src/lib.rs
 group: phase2
 purpose: Phase 2 own agent loop: rebuild workspace each turn, run frame and fine models (1.x, 11.x).
 does: render WorkspaceHeader; gate tool output; call frame and fine models; send HostEvents to noesisd; keep the history through History (pure), the same path resume replays
-paths: crates/noesis-loop/src/agent.rs; crates/noesis-cli/src/run.rs; crates/noesis-loop/src/history.rs; crates/noesis-loop/src/resume.rs
-notes: Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns, tool dispatch, gate continuations, the background review; the workspace header and the output gate added 2026-11-25; streaming 2026-11-29; resume (noesis run --resume, the history replayed from the transcript byte for byte) 2026-11-30. Not yet: interrupts.
+paths: crates/noesis-loop/src/agent.rs; crates/noesis-cli/src/run.rs; crates/noesis-loop/src/history.rs; crates/noesis-loop/src/resume.rs; crates/noesis-loop/src/interrupt.rs
+notes: Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns, tool dispatch, gate continuations, the background review; the workspace header and the output gate added 2026-11-25; streaming 2026-11-29; resume (noesis run --resume, the history replayed from the transcript byte for byte) 2026-11-30; Ctrl-C interrupts (the request on its own thread, the command's process group killed) 2026-11-30.
 -> calls WorkspaceHeaderTransform (Ledger -> header)
 -> calls OutputGatePolicy (raw output -> admitted)
 -> calls ModelProviderAdapter (frame + fine) [weak]
