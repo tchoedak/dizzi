@@ -4,6 +4,7 @@ mod bench;
 mod editor;
 mod episode_hooks;
 mod eval;
+mod eval_harness;
 mod eval_memory;
 mod eval_review;
 mod hook;
@@ -15,7 +16,7 @@ mod transcript;
 mod util;
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{bail, Context, Result};
@@ -191,6 +192,14 @@ enum EvalWhat {
     Review {
         /// Look back this many days.
         #[arg(long, default_value_t = 14)]
+        days: u32,
+    },
+    /// noesis run against Claude Code on the human's own sessions, in the
+    /// workspaces where both ran: corrections, interrupts and cost. Reads
+    /// the transcripts; no daemon needed.
+    Harness {
+        /// Look back this many days.
+        #[arg(long, default_value_t = 30)]
         days: u32,
     },
 }
@@ -394,6 +403,9 @@ fn main() -> ExitCode {
         Cmd::Eval {
             what: EvalWhat::Intentions { days },
         } => run_eval_intentions(days),
+        Cmd::Eval {
+            what: EvalWhat::Harness { days },
+        } => run_eval_harness(days),
     };
     match res {
         Ok(code) => code,
@@ -551,6 +563,82 @@ fn run_eval_review(days: u32) -> Result<ExitCode> {
         },
     )?;
     print!("{}", eval_review::render(&r, days));
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Every `.jsonl` one level under `dir`'s subdirectories, or directly in it
+/// with `flat`; nothing when `dir` does not exist.
+fn jsonl_files(dir: &Path, flat: bool) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let read = |d: &Path| -> Result<Vec<PathBuf>> {
+        match std::fs::read_dir(d) {
+            Ok(e) => e
+                .map(|e| Ok(e?.path()))
+                .collect::<std::io::Result<Vec<_>>>()
+                .with_context(|| format!("list {}", d.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e).with_context(|| format!("list {}", d.display())),
+        }
+    };
+    let dirs = if flat {
+        vec![dir.to_path_buf()]
+    } else {
+        read(dir)?.into_iter().filter(|p| p.is_dir()).collect()
+    };
+    for d in dirs {
+        out.extend(
+            read(&d)?
+                .into_iter()
+                .filter(|p| p.extension().is_some_and(|x| x == "jsonl")),
+        );
+    }
+    Ok(out)
+}
+
+fn run_eval_harness(days: u32) -> Result<ExitCode> {
+    let since = now_secs()? - i64::from(days) * 86_400;
+    let cutoff = std::time::SystemTime::UNIX_EPOCH
+        + std::time::Duration::from_secs(u64::try_from(since).unwrap_or(0));
+    let mut files = jsonl_files(
+        &noesis_contracts::paths::noesis_home()?.join("sessions"),
+        true,
+    )?;
+    // Every Claude Code profile in the home directory (~/.claude,
+    // ~/.claude-<name>), as noesisd reads them.
+    // A home that does not exist has no profiles; one that cannot be read
+    // is an error, not an empty Claude Code column.
+    let home = noesis_contracts::paths::user_home()?;
+    let entries = match std::fs::read_dir(&home) {
+        Ok(e) => e.collect::<std::io::Result<Vec<_>>>(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+    .with_context(|| format!("list {}", home.display()))?;
+    for e in entries {
+        let p = e.path();
+        if p.is_dir()
+            && p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".claude"))
+        {
+            files.extend(jsonl_files(&p.join("projects"), false)?);
+        }
+    }
+    let mut sessions = Vec::new();
+    for f in files {
+        // A file last written before the window cannot start in it.
+        let modified = std::fs::metadata(&f)
+            .and_then(|m| m.modified())
+            .with_context(|| format!("stat {}", f.display()))?;
+        if modified < cutoff {
+            continue;
+        }
+        let text = std::fs::read_to_string(&f).with_context(|| format!("read {}", f.display()))?;
+        sessions.extend(eval_harness::session(&text));
+    }
+    print!(
+        "{}",
+        eval_harness::render(&eval_harness::tally(&sessions, since), days)
+    );
     Ok(ExitCode::SUCCESS)
 }
 

@@ -274,6 +274,9 @@ pub struct Usage {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    /// The part of `cache_write` cached for an hour, at 2x input instead of
+    /// 1.25x. Claude Code uses it; `noesis run` does not.
+    pub cache_write_1h: u64,
     /// Server-side web searches, billed apart from tokens.
     pub web_searches: u64,
 }
@@ -287,6 +290,9 @@ impl Usage {
             output: n("output_tokens"),
             cache_read: n("cache_read_input_tokens"),
             cache_write: n("cache_creation_input_tokens"),
+            cache_write_1h: u["cache_creation"]["ephemeral_1h_input_tokens"]
+                .as_u64()
+                .unwrap_or(0),
             web_searches: u["server_tool_use"]["web_search_requests"]
                 .as_u64()
                 .unwrap_or(0),
@@ -318,11 +324,12 @@ impl Usage {
         self.output += o.output;
         self.cache_read += o.cache_read;
         self.cache_write += o.cache_write;
+        self.cache_write_1h += o.cache_write_1h;
         self.web_searches += o.web_searches;
     }
 
     /// US dollars at first-party list prices (input, output, cache read per
-    /// million tokens; cache writes at 1.25x input). Tokens only: web
+    /// million tokens; cache writes at 1.25x input, 2x for an hour). Tokens only: web
     /// searches are counted, not priced. `None` for a model whose price is
     /// not listed here.
     pub fn dollars(&self, model: &str) -> Option<f64> {
@@ -337,7 +344,9 @@ impl Usage {
             self.input as f64 * i / m
                 + self.output as f64 * o / m
                 + self.cache_read as f64 * r / m
-                + self.cache_write as f64 * i * 1.25 / m,
+                + (self.cache_write - self.cache_write_1h.min(self.cache_write)) as f64 * i * 1.25
+                    / m
+                + self.cache_write_1h.min(self.cache_write) as f64 * i * 2.0 / m,
         )
     }
 }
