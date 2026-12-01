@@ -1,20 +1,17 @@
 //! The Anthropic provider: the Messages API over raw HTTP (Rust has no
 //! official SDK). The conversation is already in this API's shape, so the
 //! request is the history as it is; this module adds what is Anthropic's
-//! own (thinking, effort, caching, fallbacks, the beta headers), retries
-//! what is retryable, and knows which models have which features.
+//! own (thinking, effort, caching, fallbacks, the beta headers) and knows
+//! which models have which features. Retries are `http`'s.
 
-use std::io::{BufRead, BufReader};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
-use std::time::Duration;
+use std::sync::atomic::AtomicBool;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
-use crate::api::{Caps, Model, Request};
-use crate::interrupt::Interrupted;
-use crate::sse::{Accumulator, Shown, StreamError};
+use crate::api::{Caps, Model, Pricing, Request};
+use crate::http;
+use crate::sse::{Accumulator, Shown};
 
 pub const API_VERSION: &str = "2026-10-21";
 /// Refusal fallbacks: on a policy decline the API reruns the request on a
@@ -23,10 +20,6 @@ pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 /// Turn-scoped system messages (`clear_at: "next_user_message"`), which
 /// carry the workspace header.
 pub const CLEAR_AT_BETA: &str = "mid-conversation-system-clear-at-2026-08-21";
-/// The API sends a ping at least this often while a response streams, so a
-/// longer silence means the connection is gone.
-const READ_TIMEOUT: Duration = Duration::from_secs(300);
-const RETRIES: u32 = 3;
 
 /// What `model` can do on this API.
 pub fn caps(model: &str) -> Caps {
@@ -124,8 +117,8 @@ pub fn body(r: &Request) -> Value {
 
 pub struct Anthropic {
     agent: ureq::Agent,
-    base: String,
-    key: String,
+    url: String,
+    headers: Vec<(&'static str, String)>,
 }
 
 impl Anthropic {
@@ -138,116 +131,49 @@ impl Anthropic {
                 anyhow!("ANTHROPIC_API_KEY is not set: dizzi run calls the Messages API with your API key")
             })?;
         let base = std::env::var("ANTHROPIC_BASE_URL")
-            .unwrap_or_else(|_| "https://api.anthropic.com".into())
-            .trim_end_matches('/')
-            .to_string();
-        // No overall timeout: a long response streams for as long as it
-        // takes. A silent connection is caught by the read timeout.
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(30))
-            .timeout_read(READ_TIMEOUT)
-            .build();
-        Ok(Self { agent, base, key })
+            .unwrap_or_else(|_| "https://api.anthropic.com".into());
+        Ok(Self {
+            agent: http::agent(),
+            url: format!("{}/v1/messages", base.trim_end_matches('/')),
+            headers: vec![
+                ("x-api-key", key),
+                ("anthropic-version", API_VERSION.into()),
+                ("anthropic-beta", format!("{FALLBACK_BETA},{CLEAR_AT_BETA}")),
+            ],
+        })
     }
 }
 
 impl Model for Anthropic {
     fn send(&self, req: &Request, stop: &AtomicBool, on: &mut dyn FnMut(Shown)) -> Result<Value> {
-        let url = format!("{}/v1/messages", self.base);
-        let body = body(req);
-        let mut attempt = 0;
-        loop {
-            if stop.load(Ordering::SeqCst) {
-                return Err(Interrupted.into());
-            }
-            let res = self
-                .agent
-                .post(&url)
-                .set("content-type", "application/json")
-                .set("x-api-key", &self.key)
-                .set("anthropic-version", API_VERSION)
-                .set(
-                    "anthropic-beta",
-                    &format!("{FALLBACK_BETA},{CLEAR_AT_BETA}"),
-                )
-                .send_json(body.clone());
-            let wait = match res {
-                Ok(r) => match read_stream(r, stop, on) {
-                    Ok(m) => return Ok(m),
-                    Err(e) => {
-                        if e.is::<Interrupted>() {
-                            return Err(e);
-                        }
-                        let retryable =
-                            e.downcast_ref::<StreamError>().is_some_and(|s| s.retryable);
-                        if !retryable || attempt >= RETRIES {
-                            return Err(e.context("read the API's response stream"));
-                        }
-                        on(Shown::Retry(format!("{e:#}")));
-                        Duration::from_secs(1 << attempt)
-                    }
-                },
-                Err(ureq::Error::Status(code, r)) => {
-                    let retry_after = r
-                        .header("retry-after")
-                        .and_then(|v| v.trim().parse::<u64>().ok());
-                    let should_retry = r.header("x-should-retry") != Some("false");
-                    let text = r.into_string().unwrap_or_default();
-                    let retryable =
-                        (code == 429 || code == 408 || code == 409 || code >= 500) && should_retry;
-                    if !retryable || attempt >= RETRIES {
-                        bail!("the API returned {code}: {}", error_message(&text));
-                    }
-                    Duration::from_secs(retry_after.unwrap_or(1 << attempt).min(60))
-                }
-                Err(e) => {
-                    if attempt >= RETRIES {
-                        return Err(anyhow!(e).context("call the Messages API"));
-                    }
-                    Duration::from_secs(1 << attempt)
-                }
-            };
-            attempt += 1;
-            // The backoff ends early on an interrupt.
-            let until = std::time::Instant::now() + wait;
-            while std::time::Instant::now() < until && !stop.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(50));
-            }
-        }
-    }
-}
-
-/// Reads a response's events as they arrive. A connection that drops
-/// mid-stream is a retryable `StreamError`, as is a stream that stops
-/// without `message_stop`.
-fn read_stream(r: ureq::Response, stop: &AtomicBool, on: &mut dyn FnMut(Shown)) -> Result<Value> {
-    let mut acc = Accumulator::default();
-    for line in BufReader::new(r.into_reader()).lines() {
-        if stop.load(Ordering::SeqCst) {
-            return Err(Interrupted.into());
-        }
-        let line = line.map_err(|e| StreamError {
-            message: format!("the connection broke mid-stream: {e}"),
-            retryable: true,
-        })?;
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
+        let post = http::Post {
+            agent: &self.agent,
+            url: &self.url,
+            headers: &self.headers,
+            body: &body(req),
+            what: "the Messages API",
         };
-        let ev: Value = serde_json::from_str(data.trim())
-            .map_err(|e| anyhow!("an event from the API is not JSON: {e}"))?;
-        if let Some(s) = acc.feed(&ev)? {
-            on(s);
-        }
+        http::stream(&post, stop, on, &|| Box::new(Events::default()))
     }
-    acc.finish()
+
+    fn pricing(&self, model: &str) -> Pricing {
+        Pricing::Anthropic(model.to_string())
+    }
 }
 
-/// The API's error message, or the raw body.
-fn error_message(body: &str) -> String {
-    serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
-        .unwrap_or_else(|| body.chars().take(500).collect())
+/// The Messages API's events, each a JSON object.
+#[derive(Default)]
+struct Events(Accumulator);
+
+impl http::Assembler for Events {
+    fn feed(&mut self, data: &str) -> Result<Option<Shown>> {
+        let ev: Value = serde_json::from_str(data)
+            .map_err(|e| anyhow!("an event from the API is not JSON: {e}"))?;
+        self.0.feed(&ev)
+    }
+    fn finish(self: Box<Self>) -> Result<Value> {
+        self.0.finish()
+    }
 }
 
 #[cfg(test)]
@@ -295,14 +221,5 @@ mod tests {
         assert!(caps("claude-opus-5-5").turn_scoped_system);
         assert!(!caps("claude-sonnet-5").turn_scoped_system);
         assert!(!caps("claude-haiku-5-5").web);
-    }
-
-    #[test]
-    fn error_bodies_give_their_message() {
-        assert_eq!(
-            error_message(r#"{"error": {"message": "bad key"}}"#),
-            "bad key"
-        );
-        assert_eq!(error_message("plain"), "plain");
     }
 }

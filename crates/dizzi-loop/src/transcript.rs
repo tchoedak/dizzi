@@ -73,7 +73,7 @@ impl Transcript {
     pub fn session(&mut self, system: &str, settings: &Settings, workspace: &Path) -> Result<()> {
         self.write(
             json!({"type": "system", "subtype": "dizzi_session", "isMeta": true,
-            "system": system, "provider": settings.provider.as_str(),
+            "system": system, "provider": settings.provider.name(),
             "model": settings.model, "effort": settings.effort.as_str(),
             "maxTokens": settings.max_tokens, "web": settings.web, "cwd": workspace.display().to_string()}),
         )

@@ -25,6 +25,60 @@ pub trait Model: Send + Sync {
     /// set, it gives up at the next event or retry with `Interrupted`, which
     /// closes the connection, so the API stops generating.
     fn send(&self, req: &Request, stop: &AtomicBool, on: &mut dyn FnMut(Shown)) -> Result<Value>;
+
+    /// The value `e` is sent as, `None` if this provider sends no effort,
+    /// or an error if it has no level for `e`. Checked at startup.
+    fn effort(&self, e: Effort) -> Result<Option<&'static str>> {
+        Ok(Some(e.as_str()))
+    }
+
+    /// How `model`'s tokens are priced.
+    fn pricing(&self, _model: &str) -> Pricing {
+        Pricing::Unknown
+    }
+}
+
+/// Dollars per million tokens.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Price {
+    pub input: f64,
+    pub output: f64,
+    /// Cached input; the input price when not given.
+    pub cache_read: Option<f64>,
+}
+
+/// How a session's tokens turn into dollars.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pricing {
+    /// Anthropic's list prices for this model, if listed.
+    Anthropic(String),
+    PerMillion(Price),
+    /// A model on this machine.
+    Free,
+    Unknown,
+}
+
+impl Pricing {
+    /// `None` when the price, or the token counts, are not known.
+    pub fn dollars(&self, u: &Usage) -> Option<f64> {
+        if u.unreported {
+            return None;
+        }
+        match self {
+            Pricing::Anthropic(model) => u.dollars(model),
+            Pricing::PerMillion(p) => {
+                let m = 1_000_000.0;
+                Some(
+                    (u.input + u.cache_write) as f64 * p.input / m
+                        + u.output as f64 * p.output / m
+                        + u.cache_read as f64 * p.cache_read.unwrap_or(p.input) / m,
+                )
+            }
+            Pricing::Free => Some(0.0),
+            Pricing::Unknown => None,
+        }
+    }
 }
 
 /// One request, before any provider has shaped it.
@@ -40,24 +94,30 @@ pub struct Request<'a> {
 
 /// Who serves the model. Written to the transcript, so a resumed session
 /// goes back to the same one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Provider {
     Anthropic,
+    /// A host with an OpenAI-compatible Chat Completions API, by its name in
+    /// `~/.dizzi/providers.toml` (`ollama` is built in).
+    Chat(String),
 }
 
-impl Provider {
-    pub const ALL: [Provider; 1] = [Provider::Anthropic];
+/// Names that will mean another API, so a Chat host may not take them.
+const RESERVED: [&str; 1] = ["openai"];
 
-    pub fn as_str(self) -> &'static str {
+impl Provider {
+    pub fn name(&self) -> &str {
         match self {
             Provider::Anthropic => "anthropic",
+            Provider::Chat(n) => n,
         }
     }
 
     /// What `model` can do with this provider.
-    pub fn caps(self, model: &str) -> Caps {
+    pub fn caps(&self, model: &str) -> Caps {
         match self {
             Provider::Anthropic => crate::anthropic::caps(model),
+            Provider::Chat(_) => crate::chat::CAPS,
         }
     }
 }
@@ -65,13 +125,19 @@ impl Provider {
 impl FromStr for Provider {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self> {
-        Provider::ALL
-            .into_iter()
-            .find(|p| p.as_str() == s)
-            .ok_or_else(|| {
-                let known: Vec<&str> = Provider::ALL.iter().map(|p| p.as_str()).collect();
-                anyhow!("unknown provider {s:?}; dizzi knows {}", known.join(", "))
-            })
+        if s == "anthropic" {
+            return Ok(Provider::Anthropic);
+        }
+        if RESERVED.contains(&s) {
+            bail!("the {s} provider is not built yet; a Chat Completions host needs another name in ~/.dizzi/providers.toml");
+        }
+        let valid = !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        if !valid {
+            bail!("{s:?} is not a provider name (lowercase letters, digits and -)");
+        }
+        Ok(Provider::Chat(s.to_string()))
     }
 }
 
@@ -165,8 +231,9 @@ impl Settings {
     /// The model as the human names it: bare for Anthropic, which is the
     /// default, `provider:model` otherwise.
     pub fn model_label(&self) -> String {
-        match self.provider {
+        match &self.provider {
             Provider::Anthropic => self.model.clone(),
+            Provider::Chat(n) => format!("{n}:{}", self.model),
         }
     }
 }
@@ -195,6 +262,9 @@ pub struct Usage {
     pub cache_write_1h: u64,
     /// Server-side web searches, billed apart from tokens.
     pub web_searches: u64,
+    /// A response came without token counts (some Chat Completions hosts),
+    /// so these are a floor and no price is given.
+    pub unreported: bool,
 }
 
 impl Usage {
@@ -212,6 +282,7 @@ impl Usage {
             web_searches: u["server_tool_use"]["web_search_requests"]
                 .as_u64()
                 .unwrap_or(0),
+            unreported: u["unreported"] == true,
         }
     }
 
@@ -242,6 +313,7 @@ impl Usage {
         self.cache_write += o.cache_write;
         self.cache_write_1h += o.cache_write_1h;
         self.web_searches += o.web_searches;
+        self.unreported |= o.unreported;
     }
 
     /// US dollars at first-party list prices (input, output, cache read per
@@ -282,12 +354,49 @@ mod tests {
             parse_model("anthropic:claude-sonnet-5-5").unwrap(),
             (Provider::Anthropic, "claude-sonnet-5-5".into())
         );
-        let e = parse_model("nope:m").unwrap_err().to_string();
-        assert!(
-            e.contains("unknown provider \"nope\"") && e.contains("anthropic"),
-            "{e}"
+        // Ollama's tags keep their colon.
+        assert_eq!(
+            parse_model("ollama:qwen3:4b").unwrap(),
+            (Provider::Chat("ollama".into()), "qwen3:4b".into())
         );
+        let e = parse_model("openai:gpt-5").unwrap_err().to_string();
+        assert!(e.contains("not built yet"), "{e}");
+        assert!(parse_model("Bad Name:m").is_err());
         assert!(parse_model("anthropic:").is_err());
+        let s = Settings {
+            provider: Provider::Chat("ollama".into()),
+            model: "qwen3:4b".into(),
+            ..Settings::default()
+        };
+        assert_eq!(s.model_label(), "ollama:qwen3:4b");
+        assert!(!s.caps().web);
+    }
+
+    #[test]
+    fn pricing_covers_listed_per_million_free_and_unreported() {
+        let u = Usage {
+            input: 1_000_000,
+            output: 1_000_000,
+            cache_read: 1_000_000,
+            ..Usage::default()
+        };
+        let p = Pricing::PerMillion(Price {
+            input: 1.0,
+            output: 2.0,
+            cache_read: None,
+        });
+        assert_eq!(p.dollars(&u), Some(4.0));
+        assert_eq!(Pricing::Free.dollars(&u), Some(0.0));
+        assert_eq!(Pricing::Unknown.dollars(&u), None);
+        assert_eq!(
+            Pricing::Anthropic("claude-opus-5-5".into()).dollars(&u),
+            u.dollars("claude-opus-5-5")
+        );
+        let mut total = u;
+        total.add(Usage::of(
+            &serde_json::json!({"usage": {"unreported": true}}),
+        ));
+        assert_eq!(Pricing::Free.dollars(&total), None);
     }
 
     #[test]

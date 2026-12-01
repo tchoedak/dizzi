@@ -14,6 +14,7 @@ dizzi-contracts.workspace = true
 dizzi-episodes.workspace = true
 regex.workspace = true
 serde.workspace = true
+toml.workspace = true
 serde_json.workspace = true
 ureq = { version = "2", features = ["json"] }
 uuid.workspace = true
