@@ -8,6 +8,7 @@ pub mod gating;
 pub mod harness;
 pub mod header;
 pub mod history;
+pub mod instructions;
 pub mod interrupt;
 pub mod nap;
 pub mod resume;

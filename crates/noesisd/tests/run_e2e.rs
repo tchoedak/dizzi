@@ -215,6 +215,7 @@ EOF"#;
         .args(["run", "-p", "add a library with f", "--no-sandbox"])
         .current_dir(&repo)
         .env("NOESIS_HOME", &home)
+        .env("CLAUDE_CONFIG_DIR", &home)
         .env("ANTHROPIC_BASE_URL", &url)
         .env("ANTHROPIC_API_KEY", format!("test-{}", "key"))
         .env_remove("NOESIS_HOOKS")
@@ -348,6 +349,7 @@ fn the_repl_reads_prompts_until_exit_and_runs_without_a_daemon() {
         .args(["run", "--no-sandbox"])
         .current_dir(tmp.path())
         .env("NOESIS_HOME", &home)
+        .env("CLAUDE_CONFIG_DIR", &home)
         .env("ANTHROPIC_BASE_URL", &url)
         .env("ANTHROPIC_API_KEY", format!("test-{}", "key"))
         .stdin(Stdio::piped())
@@ -407,6 +409,7 @@ fn the_bash_tool_does_not_see_the_api_key() {
         ])
         .current_dir(tmp.path())
         .env("NOESIS_HOME", &home)
+        .env("CLAUDE_CONFIG_DIR", &home)
         .env("ANTHROPIC_BASE_URL", &url)
         .env("ANTHROPIC_API_KEY", &key)
         .env("ANTHROPIC_AUTH_TOKEN", &key)
@@ -447,6 +450,7 @@ fn a_stream_that_breaks_is_sent_again_and_only_the_whole_answer_is_kept() {
         ])
         .current_dir(tmp.path())
         .env("NOESIS_HOME", &home)
+        .env("CLAUDE_CONFIG_DIR", &home)
         .env("ANTHROPIC_BASE_URL", &url)
         .env("ANTHROPIC_API_KEY", format!("test-{}", "key"))
         .output()
@@ -504,6 +508,7 @@ fn a_resumed_session_extends_the_last_request_byte_for_byte() {
             .args(args)
             .current_dir(tmp.path())
             .env("NOESIS_HOME", &home)
+            .env("CLAUDE_CONFIG_DIR", &home)
             .env("ANTHROPIC_BASE_URL", &url)
             .env("ANTHROPIC_API_KEY", format!("test-{}", "key"))
             .output()
@@ -581,6 +586,7 @@ fn a_session_past_its_nap_limit_naps_mid_turn_and_resumes_after_the_nap() {
             .args(args)
             .current_dir(tmp.path())
             .env("NOESIS_HOME", &home)
+            .env("CLAUDE_CONFIG_DIR", &home)
             .env("ANTHROPIC_BASE_URL", &url)
             .env("ANTHROPIC_API_KEY", format!("test-{}", "key"))
             .output()
@@ -634,6 +640,55 @@ fn a_session_past_its_nap_limit_naps_mid_turn_and_resumes_after_the_nap() {
     assert_eq!(after[before.len() + 1]["content"], "again");
 }
 
+#[test]
+fn the_humans_own_instructions_and_the_repos_go_in_the_system_prompt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("h");
+    let claude = tmp.path().join("cc");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&claude).unwrap();
+    fs::write(tmp.path().join("soul.md"), "Say it once.").unwrap();
+    fs::write(
+        claude.join("CLAUDE.md"),
+        "Never use the em dash.\n@../soul.md\n",
+    )
+    .unwrap();
+    fs::write(tmp.path().join("AGENTS.md"), "Run make test.").unwrap();
+    let (url, seen) = stub(vec![reply(
+        "end_turn",
+        json!([{"type": "text", "text": "ok"}]),
+    )]);
+    let out = Command::new(noesis_bin())
+        .args([
+            "run",
+            "--no-sandbox",
+            "--no-daemon",
+            "--no-review",
+            "-p",
+            "hi",
+        ])
+        .current_dir(tmp.path())
+        .env("NOESIS_HOME", &home)
+        .env("CLAUDE_CONFIG_DIR", &claude)
+        .env("ANTHROPIC_BASE_URL", &url)
+        .env("ANTHROPIC_API_KEY", format!("test-{}", "key"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("instructions: ") && stderr.contains("CLAUDE.md (+1 included), AGENTS.md"),
+        "{stderr}"
+    );
+    let seen = seen.lock().unwrap();
+    let system = seen[0].1["system"][0]["text"].as_str().unwrap().to_string();
+    let user = system
+        .find("Never use the em dash.\nSay it once.")
+        .expect(&system);
+    let repo = system.find("Run make test.").expect(&system);
+    assert!(user < repo, "{system}");
+}
+
 fn sigint(pid: u32) {
     let ok = Command::new("kill")
         .args(["-INT", &pid.to_string()])
@@ -678,6 +733,7 @@ fn ctrl_c_interrupts_the_turn_and_the_repl_goes_on() {
         .args(["run", "--no-sandbox", "--no-daemon"])
         .current_dir(tmp.path())
         .env("NOESIS_HOME", &home)
+        .env("CLAUDE_CONFIG_DIR", &home)
         .env("ANTHROPIC_BASE_URL", &url)
         .env("ANTHROPIC_API_KEY", format!("test-{}", "key"))
         .stdin(Stdio::piped())
@@ -739,6 +795,7 @@ fn ctrl_c_ends_a_one_prompt_run_with_130_and_it_resumes() {
             .args(args)
             .current_dir(tmp.path())
             .env("NOESIS_HOME", &home)
+            .env("CLAUDE_CONFIG_DIR", &home)
             .env("ANTHROPIC_BASE_URL", &url)
             .env("ANTHROPIC_API_KEY", format!("test-{}", "key"))
             .stdout(Stdio::piped())

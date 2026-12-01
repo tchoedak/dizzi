@@ -80,6 +80,32 @@ fn dollars(u: &Usage, model: &str) -> String {
         .map_or("price unknown".into(), |d| format!("~${d:.2}"))
 }
 
+/// Which instruction files the system prompt holds, so a missing or cut
+/// one is seen at startup, not discovered from the model's behavior.
+fn instructions_line(loaded: &[noesis_loop::instructions::Loaded], resumed: bool) -> String {
+    if resumed {
+        return "as the session started (its system prompt is reused)".into();
+    }
+    if loaded.is_empty() {
+        return "none (no ~/.noesis/AGENTS.md, Claude Code CLAUDE.md or repository AGENTS.md)"
+            .into();
+    }
+    loaded
+        .iter()
+        .map(|l| {
+            let mut s = l.name.clone();
+            if l.included > 0 {
+                s.push_str(&format!(" (+{} included)", l.included));
+            }
+            if let Some(total) = l.cut_from {
+                s.push_str(&format!(" CUT from {total} characters"));
+            }
+            s
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Web searches are billed apart from tokens and not in the dollars.
 fn searches(u: &Usage) -> String {
     match u.web_searches {
@@ -240,7 +266,14 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     };
     let out = Box::new(std::io::stdout());
     let mut agent = match resumed {
-        None => Agent::new(model, harness, workspace, settings, &sessions, out)?,
+        None => {
+            let user = noesis_loop::instructions::user(
+                home,
+                &crate::transcript::claude_config_dir()?,
+                &noesis_contracts::paths::user_home()?,
+            );
+            Agent::new(model, harness, workspace, settings, user, &sessions, out)?
+        }
         Some(mut r) => {
             let note = format!(
                 "resumed session {}: {} prompts so far, last: {}",
@@ -287,6 +320,11 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
             "off".to_string()
         },
         agent.transcript_path().display()
+    );
+
+    eprintln!(
+        "instructions: {}",
+        instructions_line(&agent.instructions, args.resume.is_some())
     );
 
     // Ctrl-C interrupts the turn; a second one before the turn has stopped
