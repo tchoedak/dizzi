@@ -465,6 +465,7 @@ mod tests {
             output: 200,
             cache_read: 12_000,
             cache_write: 0,
+            cache_write_1h: 0,
             web_searches: 0,
         };
         let line = cost_line(&u, &u, "claude-opus-5-5");
@@ -492,6 +493,7 @@ mod tests {
             output: 200,
             cache_read: 12_000,
             cache_write: 0,
+            cache_write_1h: 0,
             web_searches: 0,
         };
         assert_eq!(
@@ -507,6 +509,7 @@ mod tests {
             output: 200,
             cache_read: 12_000,
             cache_write: 0,
+            cache_write_1h: 0,
             web_searches: 0,
         };
         // 0.80 input + 0.60 output + 0.20 cache read + 0.20 cache write.
@@ -515,6 +518,7 @@ mod tests {
             output: 30_000,
             cache_read: 1_000_000,
             cache_write: 40_000,
+            cache_write_1h: 0,
             web_searches: 0,
         };
         let line = cost_line(&turn, &total, "claude-opus-5-5");

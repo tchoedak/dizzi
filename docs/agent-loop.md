@@ -85,7 +85,11 @@ The tracer bullet stays if, on real tasks the human brings, it can work through 
 - how many corrections the human had to make (the correction heuristic from memory.md section 6)
 - the cost per finished task
 
-This is recorded per task by hand to start with; an eval runner (D9) comes once there are enough tasks.
+`noesis eval harness [--days 30]` reads the human's own sessions and prints, per workspace where both ran, each harness's sessions, prompts, corrected follow-up prompts, interrupts and cost, then the pooled correction difference with its interval and the cost per prompt. It needs no daemon. Whether each task got done is not in the transcripts and stays the human's call; the ablation runner ([bench.md](bench.md)) covers well-specified tasks.
+
+- **Which sessions:** every `noesis run` session, and interactive Claude Code sessions only (entrypoint `cli`) from every profile in the home directory: `-p` runs and the sessions noesisd starts for sleep and review are not the human working.
+- **Corrections:** the wording heuristic on each prompt after a session's first (memory.md section 6), as in the review and memory reports.
+- **Cost:** list price. For Claude Code, its own `cost-state` record, which covers requests its transcript never shows (in one session checked, about 5% more than the transcript's usage); for `noesis run`, its transcript's usage, which records every request. Hour-long cache writes are priced at 2x input. Web searches are not included.
 
 ## 5. The workspace header (1.1, 1.4, 12.3)
 
