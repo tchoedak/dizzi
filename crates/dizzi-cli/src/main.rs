@@ -78,12 +78,13 @@ enum Cmd {
         /// unless given; a different model is refused.
         #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "SESSION")]
         resume: Option<String>,
-        /// [default: claude-opus-5-5]
+        /// provider:model, or a bare Anthropic model name. Providers:
+        /// anthropic. [default: claude-opus-5-5]
         #[arg(long)]
         model: Option<String>,
         /// low, medium, high, xhigh or max. [default: high]
         #[arg(long)]
-        effort: Option<String>,
+        effort: Option<dizzi_loop::api::Effort>,
         /// [default: 64000]
         #[arg(long)]
         max_tokens: Option<u32>,
@@ -791,13 +792,6 @@ fn run_bench(action: BenchCmd) -> Result<ExitCode> {
 }
 
 fn run_agent(args: run::RunArgs) -> Result<ExitCode> {
-    if args
-        .effort
-        .as_deref()
-        .is_some_and(|e| !matches!(e, "low" | "medium" | "high" | "xhigh" | "max"))
-    {
-        bail!("--effort must be low, medium, high, xhigh or max");
-    }
     let home = paths::dizzi_home()?;
     let socket = paths::socket_path(&home);
     run::run(args, &home, socket).map(ExitCode::from)

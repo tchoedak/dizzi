@@ -12,7 +12,7 @@ use anyhow::Result;
 use dizzi_contracts::{ReviewRequested, SessionStarted, StopRequested, ToolEnded};
 use serde_json::{json, Value};
 
-use crate::api::{request, supports_turn_scoped_system, web_tools, Model, Settings, Usage};
+use crate::api::{Model, Request, Settings, Usage};
 use crate::gating::OutputGate;
 use crate::harness::Harness;
 use crate::header::{self, Body, Ledger};
@@ -125,7 +125,7 @@ impl Agent {
             system.push_str(&c);
         }
         transcript.session(&system, &settings, &workspace.root)?;
-        let history = History::new(supports_turn_scoped_system(&settings.model));
+        let history = History::new(settings.caps().turn_scoped_system);
         Ok(Self {
             model,
             harness,
@@ -239,13 +239,7 @@ impl Agent {
         }
         let mut usage = Usage::default();
         let mut gate_blocks = 0;
-        let mut tools = definitions();
-        if self.settings.web {
-            tools
-                .as_array_mut()
-                .expect("the tool list")
-                .extend(web_tools());
-        }
+        let tools = definitions();
         // The last response paused in the API's own tool loop (web search):
         // it is sent back as it is, with no message after it, and the API
         // resumes it.
@@ -264,13 +258,7 @@ impl Agent {
             if self.workspace.interrupt.raised() {
                 return self.interrupted(&prompt_id, vec![], usage, gate_blocks);
             }
-            let body = request(
-                &self.settings,
-                &self.system,
-                &tools,
-                self.history.messages(),
-            );
-            let Some(resp) = self.ask(body)? else {
+            let Some(resp) = self.ask(&tools)? else {
                 return self.interrupted(&prompt_id, vec![], usage, gate_blocks);
             };
             let u = Usage::of(&resp);
@@ -402,8 +390,7 @@ impl Agent {
         if self.workspace.interrupt.raised() {
             return Ok(false);
         }
-        let body = request(&self.settings, &self.system, tools, self.history.messages());
-        let Some(resp) = self.ask(body)? else {
+        let Some(resp) = self.ask(tools)? else {
             return Ok(false);
         };
         let u = Usage::of(&resp);
@@ -424,7 +411,7 @@ impl Agent {
                 resp["stop_reason"]
             ));
         }
-        self.history = History::new(supports_turn_scoped_system(&self.settings.model));
+        self.history = History::new(self.settings.caps().turn_scoped_system);
         self.gate = OutputGate::default();
         self.transcript.nap(prompt_id, context)?;
         self.ledger.context(0);
@@ -437,7 +424,7 @@ impl Agent {
     /// One model request, shown as it streams. It runs on its own thread so
     /// an interrupt returns at once (`None`) even while the API is silent;
     /// the request then stops at its next event and closes the connection.
-    fn ask(&mut self, body: Value) -> Result<Option<Value>> {
+    fn ask(&mut self, tools: &Value) -> Result<Option<Value>> {
         enum Msg {
             Shown(Shown),
             Done(Result<Value>),
@@ -446,9 +433,18 @@ impl Agent {
         let (tx, rx) = mpsc::channel();
         let model = self.model.clone();
         let worker_stop = stop.clone();
+        // The worker owns copies, since an interrupt returns before it ends.
+        let (settings, system, tools) = (self.settings.clone(), self.system.clone(), tools.clone());
+        let messages = self.history.messages().to_vec();
         thread::spawn(move || {
             let shown = tx.clone();
-            let r = model.send(&body, &worker_stop, &mut |s| {
+            let req = Request {
+                settings: &settings,
+                system: &system,
+                tools: &tools,
+                messages: &messages,
+            };
+            let r = model.send(&req, &worker_stop, &mut |s| {
                 let _ = shown.send(Msg::Shown(s));
             });
             let _ = tx.send(Msg::Done(r));
@@ -612,7 +608,8 @@ mod tests {
     use super::*;
     use dizzi_contracts::SessionStarted;
 
-    /// Answers requests from a script and keeps every request body.
+    /// Answers requests from a script and keeps every request body, as the
+    /// Anthropic provider would send it.
     struct Scripted {
         replies: Mutex<Vec<Value>>,
         seen: Mutex<Vec<Value>>,
@@ -632,11 +629,11 @@ mod tests {
         /// it, so these tests exercise the streaming path too.
         fn send(
             &self,
-            body: &Value,
+            req: &Request,
             _stop: &AtomicBool,
             on: &mut dyn FnMut(Shown),
         ) -> Result<Value> {
-            self.seen.lock().unwrap().push(body.clone());
+            self.seen.lock().unwrap().push(crate::anthropic::body(req));
             let reply = self
                 .replies
                 .lock()
@@ -1285,8 +1282,13 @@ mod tests {
     }
 
     impl Model for Silent {
-        fn send(&self, body: &Value, stop: &AtomicBool, _: &mut dyn FnMut(Shown)) -> Result<Value> {
-            self.seen.lock().unwrap().push(body.clone());
+        fn send(
+            &self,
+            req: &Request,
+            stop: &AtomicBool,
+            _: &mut dyn FnMut(Shown),
+        ) -> Result<Value> {
+            self.seen.lock().unwrap().push(crate::anthropic::body(req));
             while !stop.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_millis(10));
             }

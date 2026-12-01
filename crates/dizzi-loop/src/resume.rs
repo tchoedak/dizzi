@@ -8,7 +8,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 
-use crate::api::{supports_turn_scoped_system, Settings, Usage};
+use crate::api::{Provider, Settings, Usage};
 use crate::header::Ledger;
 use crate::history::History;
 
@@ -57,8 +57,16 @@ pub fn replay(transcript: &str) -> Result<Resumed> {
             .ok_or_else(|| anyhow!("the session entry has no {k}"))
     };
     let settings = Settings {
+        // Sessions recorded before providers existed all ran on Anthropic.
+        provider: match start.get("provider") {
+            None => Provider::Anthropic,
+            Some(p) => p
+                .as_str()
+                .ok_or_else(|| anyhow!("the session entry's provider is not text"))?
+                .parse()?,
+        },
         model: text("model")?,
-        effort: text("effort")?,
+        effort: text("effort")?.parse()?,
         max_tokens: start["maxTokens"]
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
@@ -71,7 +79,7 @@ pub fn replay(transcript: &str) -> Result<Resumed> {
         session_id: text("sessionId")?,
         system: text("system")?,
         cwd: text("cwd")?,
-        history: History::new(supports_turn_scoped_system(&settings.model)),
+        history: History::new(settings.caps().turn_scoped_system),
         settings,
         ledger: Ledger::default(),
         total: Usage::default(),
@@ -120,7 +128,7 @@ pub fn replay(transcript: &str) -> Result<Resumed> {
                 r.total.add(u);
             }
             (Some("system"), Some("nap")) => {
-                r.history = History::new(supports_turn_scoped_system(&r.settings.model));
+                r.history = History::new(r.settings.caps().turn_scoped_system);
                 r.ledger.context(0);
             }
             // Gated outputs and anything newer: not part of the conversation.
@@ -140,6 +148,27 @@ mod tests {
         let e = replay(old).unwrap_err().to_string();
         assert!(e.contains("before dizzi run could resume"), "{e}");
         assert!(replay("").is_err());
+    }
+
+    #[test]
+    fn the_provider_is_read_and_sessions_from_before_it_are_anthropic() {
+        let start = |extra: &str| {
+            format!(
+                r#"{{"type":"system","subtype":"dizzi_session","sessionId":"s","system":"sys","model":"claude-opus-5-5","effort":"high","maxTokens":64000,"cwd":"/w"{extra}}}"#
+            )
+        };
+        let old = replay(&start("")).unwrap();
+        assert_eq!(old.settings.provider, Provider::Anthropic);
+        assert_eq!(old.settings.effort, crate::api::Effort::High);
+        let new = replay(&start(r#","provider":"anthropic""#)).unwrap();
+        assert_eq!(new.settings, old.settings);
+        let e = format!(
+            "{:#}",
+            replay(&start(r#","provider":"elsewhere""#)).unwrap_err()
+        );
+        assert!(e.contains("unknown provider"), "{e}");
+        let bad = start("").replace(r#""high""#, r#""turbo""#);
+        assert!(replay(&bad).is_err());
     }
 
     #[test]

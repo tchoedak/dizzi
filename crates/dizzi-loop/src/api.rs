@@ -1,270 +1,186 @@
-//! ModelAdapter: the Messages API over raw HTTP (Rust has no official SDK).
-//! Builds requests, retries what is retryable, and accounts tokens and cost.
+//! The model, provider-neutral: what dizzi asks of any model API, the
+//! session's settings, and token accounting. The conversation is kept in
+//! the Messages API's shape (content blocks), which the transcript, dizzid's
+//! readers and resume already use; each provider translates it at its edge.
 
-use std::io::{BufRead, BufReader};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
-use std::time::Duration;
+use std::str::FromStr;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{anyhow, bail, Result};
-use serde_json::{json, Value};
+use serde_json::Value;
 
-use crate::interrupt::Interrupted;
-use crate::sse::{Accumulator, Shown, StreamError};
+use crate::sse::Shown;
 
-pub const API_VERSION: &str = "2026-10-21";
-/// Refusal fallbacks: on a policy decline the API reruns the request on a
-/// fallback model it picks by category.
-pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
-/// Turn-scoped system messages (`clear_at: "next_user_message"`), which
-/// carry the workspace header.
-pub const CLEAR_AT_BETA: &str = "mid-conversation-system-clear-at-2026-08-21";
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
-pub const DEFAULT_EFFORT: &str = "high";
 /// Responses stream, so HTTP timeouts do not bound this: room for a long
 /// turn without cutting it off.
 pub const DEFAULT_MAX_TOKENS: u32 = 64_000;
-/// The API sends a ping at least this often while a response streams, so a
-/// longer silence means the connection is gone.
-const READ_TIMEOUT: Duration = Duration::from_secs(300);
-const RETRIES: u32 = 3;
 
-/// Anything that answers a Messages request: the API, or a script in tests.
+/// Anything that answers a request: a provider's API, or a script in tests.
 /// `on` is told what to show while the response arrives; the return value is
-/// the whole message, as a non-streaming request would have returned it.
+/// the whole message in the Messages API's shape, as a non-streaming request
+/// would have returned it.
 pub trait Model: Send + Sync {
     /// Sends one request, showing its events through `on`. Once `stop` is
     /// set, it gives up at the next event or retry with `Interrupted`, which
     /// closes the connection, so the API stops generating.
-    fn send(&self, body: &Value, stop: &AtomicBool, on: &mut dyn FnMut(Shown)) -> Result<Value>;
+    fn send(&self, req: &Request, stop: &AtomicBool, on: &mut dyn FnMut(Shown)) -> Result<Value>;
+}
+
+/// One request, before any provider has shaped it.
+#[derive(Debug, Clone, Copy)]
+pub struct Request<'a> {
+    pub settings: &'a Settings,
+    pub system: &'a str,
+    /// dizzi's own tools, as Messages API definitions. The provider adds
+    /// any it runs itself (the web tools) when `settings.web` is set.
+    pub tools: &'a Value,
+    pub messages: &'a [Value],
+}
+
+/// Who serves the model. Written to the transcript, so a resumed session
+/// goes back to the same one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    Anthropic,
+}
+
+impl Provider {
+    pub const ALL: [Provider; 1] = [Provider::Anthropic];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Provider::Anthropic => "anthropic",
+        }
+    }
+
+    /// What `model` can do with this provider.
+    pub fn caps(self, model: &str) -> Caps {
+        match self {
+            Provider::Anthropic => crate::anthropic::caps(model),
+        }
+    }
+}
+
+impl FromStr for Provider {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        Provider::ALL
+            .into_iter()
+            .find(|p| p.as_str() == s)
+            .ok_or_else(|| {
+                let known: Vec<&str> = Provider::ALL.iter().map(|p| p.as_str()).collect();
+                anyhow!("unknown provider {s:?}; dizzi knows {}", known.join(", "))
+            })
+    }
+}
+
+/// `provider:model`, or a bare model name, which is Anthropic's.
+pub fn parse_model(s: &str) -> Result<(Provider, String)> {
+    let (provider, name) = match s.split_once(':') {
+        Some((p, m)) => (p.parse()?, m),
+        None => (Provider::Anthropic, s),
+    };
+    if name.trim().is_empty() {
+        bail!("{s:?} names no model");
+    }
+    Ok((provider, name.to_string()))
+}
+
+/// What a model can do, which shapes the tool list and the history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caps {
+    /// Web search and fetch, run by the provider.
+    pub web: bool,
+    /// System messages inside the conversation that clear at the next user
+    /// message, which carry the workspace header.
+    pub turn_scoped_system: bool,
+}
+
+/// How hard the model works on a request. Each provider maps these to its
+/// own levels, and refuses one it has no level for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl Effort {
+    pub const ALL: [Effort; 5] = [
+        Effort::Low,
+        Effort::Medium,
+        Effort::High,
+        Effort::Xhigh,
+        Effort::Max,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::Xhigh => "xhigh",
+            Effort::Max => "max",
+        }
+    }
+}
+
+impl FromStr for Effort {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        Effort::ALL
+            .into_iter()
+            .find(|e| e.as_str() == s)
+            .ok_or_else(|| anyhow!("effort must be low, medium, high, xhigh or max, not {s:?}"))
+    }
+}
+
+impl std::fmt::Display for Effort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
+    pub provider: Provider,
+    /// The model's name at its provider.
     pub model: String,
-    pub effort: String,
+    pub effort: Effort,
     pub max_tokens: u32,
-    /// The server-side web tools (search and fetch) are offered. Part of
+    /// The provider's web tools (search and fetch) are offered. Part of
     /// the tool list, so fixed for a session: changing it would drop the
     /// session's thinking.
     pub web: bool,
 }
 
+impl Settings {
+    pub fn caps(&self) -> Caps {
+        self.provider.caps(&self.model)
+    }
+
+    /// The model as the human names it: bare for Anthropic, which is the
+    /// default, `provider:model` otherwise.
+    pub fn model_label(&self) -> String {
+        match self.provider {
+            Provider::Anthropic => self.model.clone(),
+        }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            provider: Provider::Anthropic,
             model: DEFAULT_MODEL.into(),
-            effort: DEFAULT_EFFORT.into(),
+            effort: Effort::High,
             max_tokens: DEFAULT_MAX_TOKENS,
             web: true,
         }
     }
-}
-
-/// Models with the `_20260209` web tools, which filter what they fetch with
-/// code before it enters the context (dynamic filtering).
-pub fn supports_web(model: &str) -> bool {
-    matches!(
-        model,
-        "claude-fable-5-2"
-            | "claude-fable-5-1"
-            | "claude-fable-5"
-            | "claude-opus-5-5"
-            | "claude-opus-5"
-            | "claude-opus-4-8"
-            | "claude-opus-4-7"
-            | "claude-opus-4-6"
-            | "claude-sonnet-5-5"
-            | "claude-sonnet-5"
-            | "claude-sonnet-4-6"
-    )
-}
-
-/// The server-side web tools: the API runs them and returns their results
-/// in the response, so nothing local executes.
-pub fn web_tools() -> [Value; 2] {
-    [
-        json!({"type": "web_search_20260209", "name": "web_search"}),
-        json!({"type": "web_fetch_20260209", "name": "web_fetch"}),
-    ]
-}
-
-/// Models that accept `fallbacks: "default"`.
-pub fn supports_fallbacks(model: &str) -> bool {
-    matches!(
-        model,
-        "claude-fable-5-2"
-            | "claude-fable-5-1"
-            | "claude-opus-5-5"
-            | "claude-opus-5"
-            | "claude-sonnet-5-5"
-    )
-}
-
-/// Models that accept `role: "system"` messages in `messages`, and with the
-/// beta, `clear_at`. Elsewhere the header goes as a text block in the user
-/// message, as the API docs advise.
-pub fn supports_turn_scoped_system(model: &str) -> bool {
-    matches!(
-        model,
-        "claude-fable-5-2"
-            | "claude-fable-5-1"
-            | "claude-fable-5"
-            | "claude-opus-5-5"
-            | "claude-opus-5"
-            | "claude-opus-4-8"
-            | "claude-sonnet-5-5"
-            | "claude-haiku-5-5"
-    )
-}
-
-/// The request body. History is sent as is: assistant content goes back
-/// unchanged, thinking blocks included, so the history stays append-only.
-pub fn request(s: &Settings, system: &str, tools: &Value, messages: &[Value]) -> Value {
-    let mut body = json!({
-        "model": s.model,
-        "max_tokens": s.max_tokens,
-        "system": [{"type": "text", "text": system}],
-        "tools": tools,
-        "messages": messages,
-        "stream": true,
-        "thinking": {"type": "adaptive"},
-        "output_config": {"effort": s.effort},
-        // Caches the longest stable prefix: the system prompt, tools and
-        // history up to the last block.
-        "cache_control": {"type": "ephemeral"},
-    });
-    if supports_fallbacks(&s.model) {
-        body["fallbacks"] = json!("default");
-    }
-    body
-}
-
-pub struct Anthropic {
-    agent: ureq::Agent,
-    base: String,
-    key: String,
-}
-
-impl Anthropic {
-    /// `ANTHROPIC_API_KEY`, and `ANTHROPIC_BASE_URL` if set.
-    pub fn from_env() -> Result<Self> {
-        let key = std::env::var("ANTHROPIC_API_KEY")
-            .ok()
-            .filter(|k| !k.trim().is_empty())
-            .ok_or_else(|| {
-                anyhow!("ANTHROPIC_API_KEY is not set: dizzi run calls the Messages API with your API key")
-            })?;
-        let base = std::env::var("ANTHROPIC_BASE_URL")
-            .unwrap_or_else(|_| "https://api.anthropic.com".into())
-            .trim_end_matches('/')
-            .to_string();
-        // No overall timeout: a long response streams for as long as it
-        // takes. A silent connection is caught by the read timeout.
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(30))
-            .timeout_read(READ_TIMEOUT)
-            .build();
-        Ok(Self { agent, base, key })
-    }
-}
-
-impl Model for Anthropic {
-    fn send(&self, body: &Value, stop: &AtomicBool, on: &mut dyn FnMut(Shown)) -> Result<Value> {
-        let url = format!("{}/v1/messages", self.base);
-        let mut attempt = 0;
-        loop {
-            if stop.load(Ordering::SeqCst) {
-                return Err(Interrupted.into());
-            }
-            let res = self
-                .agent
-                .post(&url)
-                .set("content-type", "application/json")
-                .set("x-api-key", &self.key)
-                .set("anthropic-version", API_VERSION)
-                .set(
-                    "anthropic-beta",
-                    &format!("{FALLBACK_BETA},{CLEAR_AT_BETA}"),
-                )
-                .send_json(body.clone());
-            let wait = match res {
-                Ok(r) => match read_stream(r, stop, on) {
-                    Ok(m) => return Ok(m),
-                    Err(e) => {
-                        if e.is::<Interrupted>() {
-                            return Err(e);
-                        }
-                        let retryable =
-                            e.downcast_ref::<StreamError>().is_some_and(|s| s.retryable);
-                        if !retryable || attempt >= RETRIES {
-                            return Err(e.context("read the API's response stream"));
-                        }
-                        on(Shown::Retry(format!("{e:#}")));
-                        Duration::from_secs(1 << attempt)
-                    }
-                },
-                Err(ureq::Error::Status(code, r)) => {
-                    let retry_after = r
-                        .header("retry-after")
-                        .and_then(|v| v.trim().parse::<u64>().ok());
-                    let should_retry = r.header("x-should-retry") != Some("false");
-                    let text = r.into_string().unwrap_or_default();
-                    let retryable =
-                        (code == 429 || code == 408 || code == 409 || code >= 500) && should_retry;
-                    if !retryable || attempt >= RETRIES {
-                        bail!("the API returned {code}: {}", error_message(&text));
-                    }
-                    Duration::from_secs(retry_after.unwrap_or(1 << attempt).min(60))
-                }
-                Err(e) => {
-                    if attempt >= RETRIES {
-                        return Err(anyhow!(e).context("call the Messages API"));
-                    }
-                    Duration::from_secs(1 << attempt)
-                }
-            };
-            attempt += 1;
-            // The backoff ends early on an interrupt.
-            let until = std::time::Instant::now() + wait;
-            while std::time::Instant::now() < until && !stop.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(50));
-            }
-        }
-    }
-}
-
-/// Reads a response's events as they arrive. A connection that drops
-/// mid-stream is a retryable `StreamError`, as is a stream that stops
-/// without `message_stop`.
-fn read_stream(r: ureq::Response, stop: &AtomicBool, on: &mut dyn FnMut(Shown)) -> Result<Value> {
-    let mut acc = Accumulator::default();
-    for line in BufReader::new(r.into_reader()).lines() {
-        if stop.load(Ordering::SeqCst) {
-            return Err(Interrupted.into());
-        }
-        let line = line.map_err(|e| StreamError {
-            message: format!("the connection broke mid-stream: {e}"),
-            retryable: true,
-        })?;
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let ev: Value = serde_json::from_str(data.trim())
-            .map_err(|e| anyhow!("an event from the API is not JSON: {e}"))?;
-        if let Some(s) = acc.feed(&ev)? {
-            on(s);
-        }
-    }
-    acc.finish()
-}
-
-/// The API's error message, or the raw body.
-fn error_message(body: &str) -> String {
-    serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
-        .unwrap_or_else(|| body.chars().take(500).collect())
 }
 
 /// Tokens used, and their estimated cost where the model's price is known.
@@ -354,29 +270,33 @@ impl Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn requests_carry_thinking_effort_caching_and_fallbacks_where_supported() {
-        let tools = json!([]);
-        let msgs = vec![json!({"role": "user", "content": "hi"})];
-        let b = request(&Settings::default(), "sys", &tools, &msgs);
-        assert_eq!(b["model"], "claude-opus-5-5");
-        assert_eq!(b["stream"], true);
-        assert_eq!(b["max_tokens"], 64_000);
-        assert_eq!(b["thinking"]["type"], "adaptive");
-        assert_eq!(b["output_config"]["effort"], "high");
-        assert_eq!(b["cache_control"]["type"], "ephemeral");
-        assert_eq!(b["fallbacks"], "default");
-        assert_eq!(b["system"][0]["text"], "sys");
-        let haiku = Settings {
-            model: "claude-haiku-5-5".into(),
-            ..Settings::default()
-        };
-        assert!(request(&haiku, "s", &tools, &msgs)
-            .get("fallbacks")
-            .is_none());
-        assert!(supports_turn_scoped_system("claude-opus-5-5"));
-        assert!(!supports_turn_scoped_system("claude-sonnet-5"));
+    fn models_parse_with_or_without_a_provider() {
+        assert_eq!(
+            parse_model("claude-opus-5-5").unwrap(),
+            (Provider::Anthropic, "claude-opus-5-5".into())
+        );
+        assert_eq!(
+            parse_model("anthropic:claude-sonnet-5-5").unwrap(),
+            (Provider::Anthropic, "claude-sonnet-5-5".into())
+        );
+        let e = parse_model("nope:m").unwrap_err().to_string();
+        assert!(
+            e.contains("unknown provider \"nope\"") && e.contains("anthropic"),
+            "{e}"
+        );
+        assert!(parse_model("anthropic:").is_err());
+    }
+
+    #[test]
+    fn efforts_round_trip_and_reject_the_unknown() {
+        for e in Effort::ALL {
+            assert_eq!(e.as_str().parse::<Effort>().unwrap(), e);
+        }
+        assert!("extreme".parse::<Effort>().is_err());
+        assert!(Effort::Low < Effort::Max);
     }
 
     #[test]
@@ -404,9 +324,5 @@ mod tests {
         let d = u.dollars("claude-opus-5-5").unwrap();
         assert!((d - (4.0 + 2.0 + 0.2)).abs() < 1e-9, "{d}");
         assert_eq!(u.dollars("some-other-model"), None);
-        assert_eq!(
-            error_message(r#"{"error": {"message": "bad key"}}"#),
-            "bad key"
-        );
     }
 }
