@@ -7,12 +7,15 @@ mod eval;
 mod eval_harness;
 mod eval_memory;
 mod eval_review;
+mod focus;
 mod hook;
 mod later;
+mod mascot;
 mod prompt;
 mod review_hook;
 mod run;
 mod transcript;
+mod tty;
 mod util;
 
 use std::io::Read;
@@ -109,6 +112,10 @@ enum Cmd {
         /// session resumes with the tools it started with.
         #[arg(long)]
         no_web: bool,
+        /// Print each turn as plain lines even at a terminal, instead of
+        /// the live box that collapses to one line when the turn ends.
+        #[arg(long)]
+        plain: bool,
     },
     /// The ablation runner (D9, docs/bench.md): tasks from git history, run
     /// by each arm, compared.
@@ -365,6 +372,7 @@ fn main() -> ExitCode {
             nap_at,
             no_nap,
             no_web,
+            plain,
         } => run_agent(run::RunArgs {
             prompt,
             resume,
@@ -378,6 +386,7 @@ fn main() -> ExitCode {
             gating: !no_gating,
             nap_at: (!no_nap).then_some(nap_at),
             web: !no_web,
+            plain,
         }),
         Cmd::Bench { action } => run_bench(action),
         Cmd::Sleep { days, dry_run } => run_sleep(days, dry_run),

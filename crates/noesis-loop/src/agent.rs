@@ -3,7 +3,6 @@
 //! answer with their results, until it ends its turn and noesisd's gate
 //! lets it stop. History is append-only.
 
-use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -24,12 +23,10 @@ use crate::resume::Resumed;
 use crate::sse::Shown;
 use crate::tools::{definitions, Workspace};
 use crate::transcript::Transcript;
+use crate::view::{self, Event, View};
 
 /// Model requests in one turn before the loop stops it.
 pub const MAX_STEPS: usize = 200;
-/// Characters of a tool's result echoed to the terminal.
-const ECHO_CHARS: usize = 200;
-
 /// What the model is told after the human interrupts a turn.
 pub const INTERRUPTED: &str = "[The human interrupted this turn. Whatever you were writing or running was stopped; anything not shown above never happened. Wait for their next message.]";
 
@@ -70,7 +67,7 @@ pub struct Agent {
     system: String,
     history: History,
     pub total: Usage,
-    out: Box<dyn Write + Send>,
+    view: Box<dyn View>,
     /// What the workspace header is rendered from.
     ledger: Ledger,
     /// Send the workspace header before each request (1.1). The ablation
@@ -88,43 +85,6 @@ pub struct Agent {
     pub instructions: Vec<Loaded>,
 }
 
-/// Shows a streaming response as it arrives: text as it is written,
-/// thinking and tool calls as one marker line each. `open_line` is whether
-/// text left the cursor mid-line.
-fn show(out: &mut Box<dyn Write + Send>, open_line: &mut bool, s: Shown) {
-    let line = |out: &mut Box<dyn Write + Send>, open: &mut bool, l: &str| {
-        if *open {
-            let _ = writeln!(out);
-            *open = false;
-        }
-        let _ = writeln!(out, "{l}");
-    };
-    match s {
-        Shown::Text(t) => {
-            let _ = write!(out, "{t}");
-            *open_line = !t.is_empty() || *open_line;
-        }
-        // Text blocks in a row (an answer with citations is several) run
-        // on as one; whatever comes next starts its own line.
-        Shown::ServerCall(name, what) => line(
-            out,
-            open_line,
-            &format!(
-                "  · {name} {}",
-                what.chars().take(ECHO_CHARS).collect::<String>()
-            ),
-        ),
-        Shown::Thinking => line(out, open_line, "[thinking]"),
-        Shown::Tool(name) => line(out, open_line, &format!("[tool: {name}]")),
-        Shown::Retry(why) => line(
-            out,
-            open_line,
-            &format!("[noesis: the response stream broke ({why}); sending the request again]"),
-        ),
-    }
-    let _ = out.flush();
-}
-
 impl Agent {
     pub fn new(
         model: Arc<dyn Model>,
@@ -133,7 +93,7 @@ impl Agent {
         settings: Settings,
         user: Option<Loaded>,
         transcript_dir: &std::path::Path,
-        out: Box<dyn Write + Send>,
+        view: Box<dyn View>,
     ) -> Result<Self> {
         let session_id = uuid::Uuid::new_v4().to_string();
         let mut transcript = Transcript::create(transcript_dir, &session_id)?;
@@ -176,7 +136,7 @@ impl Agent {
             system,
             history,
             total: Usage::default(),
-            out,
+            view,
             ledger: Ledger::default(),
             header: true,
             gate: OutputGate::default(),
@@ -197,7 +157,7 @@ impl Agent {
         workspace: Workspace,
         r: Resumed,
         transcript_dir: &std::path::Path,
-        out: Box<dyn Write + Send>,
+        view: Box<dyn View>,
     ) -> Result<Self> {
         if std::path::Path::new(&r.cwd) != workspace.root {
             anyhow::bail!(
@@ -217,7 +177,7 @@ impl Agent {
             system: r.system,
             history: r.history,
             total: r.total,
-            out,
+            view,
             ledger: r.ledger,
             header: true,
             gate: OutputGate::default(),
@@ -231,10 +191,14 @@ impl Agent {
         self.transcript.path().to_path_buf()
     }
 
+    /// A line from noesis itself.
     fn say(&mut self, s: &str) {
-        // (Model text is shown as it streams, by `show`.)
-        let _ = writeln!(self.out, "{s}");
-        let _ = self.out.flush();
+        self.view.show(Event::Note(s.to_string()));
+    }
+
+    /// What the loop has seen this session (the header's source).
+    pub fn ledger(&self) -> &Ledger {
+        &self.ledger
     }
 
     fn push_human(&mut self, prompt_id: &str, text: &str) -> Result<()> {
@@ -489,10 +453,15 @@ impl Agent {
             });
             let _ = tx.send(Msg::Done(r));
         });
-        let mut open_line = false;
         let end = loop {
             match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(Msg::Shown(s)) => show(&mut self.out, &mut open_line, s),
+                Ok(Msg::Shown(s)) => self.view.show(match s {
+                    Shown::Text(t) => Event::Text(t),
+                    Shown::ServerCall(name, what) => Event::ServerCall { name, what },
+                    Shown::Thinking => Event::Thinking,
+                    Shown::Tool(name) => Event::Calling(name),
+                    Shown::Retry(why) => Event::Retry(why),
+                }),
                 Ok(Msg::Done(r)) => break r.map(Some),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if self.workspace.interrupt.raised() {
@@ -505,9 +474,7 @@ impl Agent {
                 }
             }
         };
-        if open_line {
-            let _ = writeln!(self.out);
-        }
+        self.view.show(Event::ResponseEnd);
         end
     }
 
@@ -544,20 +511,17 @@ impl Agent {
             _ => input["path"].as_str().unwrap_or_default().to_string(),
         };
         // Shown before it runs, so the human sees what an interrupt would stop.
-        self.say(&format!("  · {name} {label}"));
+        self.view.show(Event::ToolStart {
+            name: name.to_string(),
+            label,
+        });
         let started = std::time::Instant::now();
         let o = self.workspace.run(name, input);
-        if o.is_error {
-            let first: String = o
-                .content
-                .lines()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or_default()
-                .chars()
-                .take(ECHO_CHARS)
-                .collect();
-            self.say(&format!("    [error] {first}"));
-        }
+        self.view.show(Event::ToolEnd {
+            ok: !o.is_error,
+            summary: view::summary(name, input, &o),
+            error: view::first_error(&o),
+        });
         let mut seen = o.host_input.clone();
         if let Some(rel) = o.host_input["file_path"].as_str().and_then(|p| {
             std::path::Path::new(p)
@@ -732,7 +696,7 @@ mod tests {
             settings,
             None,
             &dir.path().join("t"),
-            Box::new(std::io::sink()),
+            Box::new(crate::view::Plain::new(Box::new(std::io::sink()))),
         )
         .unwrap();
         (dir, a)
@@ -1039,7 +1003,7 @@ mod tests {
             Settings::default(),
             Some(user),
             &_d.path().join("t2"),
-            Box::new(std::io::sink()),
+            Box::new(crate::view::Plain::new(Box::new(std::io::sink()))),
         )
         .unwrap();
         assert!(b.system.contains(
@@ -1089,7 +1053,7 @@ mod tests {
             ws,
             r,
             &dir.path().join("t"),
-            Box::new(std::io::sink()),
+            Box::new(crate::view::Plain::new(Box::new(std::io::sink()))),
         )
         .unwrap();
         assert_eq!(b.session_id, a.session_id);
@@ -1298,7 +1262,7 @@ mod tests {
             ws,
             r,
             &dir.path().join("t"),
-            Box::new(std::io::sink()),
+            Box::new(crate::view::Plain::new(Box::new(std::io::sink()))),
         )
         .err()
         .unwrap()
@@ -1344,7 +1308,7 @@ mod tests {
             Settings::default(),
             None,
             &dir.path().join("t"),
-            Box::new(std::io::sink()),
+            Box::new(crate::view::Plain::new(Box::new(std::io::sink()))),
         )
         .unwrap();
         interrupt_after(&a, 100);

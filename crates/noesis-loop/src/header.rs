@@ -134,7 +134,7 @@ impl Ledger {
 
     /// Whether code changed after the last passing check (the evidence
     /// gate's question, answered from what this loop saw).
-    fn verified(&self) -> Option<bool> {
+    pub fn verified(&self) -> Option<bool> {
         let edit = self.last_edit?;
         Some(
             matches!(&self.last_check, Some(c) if c.result == CheckResult::Passed && c.step >= edit),

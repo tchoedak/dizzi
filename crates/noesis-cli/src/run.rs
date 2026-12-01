@@ -18,9 +18,13 @@ use noesis_loop::api::{supports_web, Anthropic, Settings, Usage};
 use noesis_loop::gating::GateStats;
 use noesis_loop::harness::{Daemon, Detached, Harness};
 use noesis_loop::tools::Workspace;
+use noesis_loop::view::{Plain, View};
 use signal_hook::consts::SIGINT;
 
+use crate::focus::{summary_line, Focus, Line, Style, Summary};
+use crate::mascot::{Face, DOZING};
 use crate::prompt::Read;
+use crate::tty::Tty;
 
 /// Review wakes followed in one `-p` run.
 const MAX_WAKES: usize = 3;
@@ -44,6 +48,114 @@ pub struct RunArgs {
     pub nap_at: Option<u64>,
     /// Offer the server-side web tools (false: `--no-web`).
     pub web: bool,
+    /// Print turns as plain lines even at a terminal (`--plain`).
+    pub plain: bool,
+}
+
+/// How turns reach the screen: the live box at a terminal, else plain
+/// lines.
+struct Screen {
+    focus: Option<Focus>,
+    /// The terminal the human types at, quieted while a turn runs.
+    tty: Option<Tty>,
+}
+
+/// `path` with the home directory as `~`.
+fn tilde(path: &Path) -> String {
+    match noesis_contracts::paths::user_home() {
+        Ok(home) => match path.strip_prefix(&home) {
+            Ok(rest) => format!("~/{}", rest.display()),
+            Err(_) => path.display().to_string(),
+        },
+        Err(_) => path.display().to_string(),
+    }
+}
+
+/// Color unless `NO_COLOR` is set or the terminal is dumb.
+fn color() -> bool {
+    std::env::var_os("NO_COLOR").map_or(true, |v| v.is_empty())
+        && std::env::var("TERM").map_or(true, |t| t != "dumb")
+}
+
+/// What the face means, in words, for a finished turn's line.
+fn verdict(stop_reason: &str, face: Face) -> &'static str {
+    match stop_reason {
+        "interrupted" => "interrupted",
+        "refusal" => "declined",
+        "max_steps" => "stopped after too many requests",
+        _ => match face {
+            Face::Verified => "verified",
+            Face::Unverified => "unverified: code changed after the last passing check",
+            _ => "",
+        },
+    }
+}
+
+/// Runs one turn and shows it; returns how it ended and the face it left.
+fn run_turn(
+    screen: &Screen,
+    agent: &mut Agent,
+    text: &str,
+    origin: Origin,
+) -> Result<(TurnEnd, Face)> {
+    let Some(focus) = &screen.focus else {
+        let end = agent.turn(text, origin)?;
+        eprintln!(
+            "{}",
+            cost_line(&end.usage, &agent.total, &agent.settings.model)
+        );
+        if let Some(g) = gate_line(&agent.gate.stats) {
+            eprintln!("{g}");
+        }
+        let face = Face::after(&end.stop_reason, agent.ledger());
+        return Ok((end, face));
+    };
+    if let Some(t) = &screen.tty {
+        t.hush().context("quiet the terminal for the turn")?;
+    }
+    focus.begin();
+    let r = agent.turn(text, origin);
+    let fin = focus.end();
+    if let Some(t) = &screen.tty {
+        t.restore().context("restore the terminal")?;
+    }
+    let end = r?;
+    let face = Face::after(&end.stop_reason, agent.ledger());
+    let color = focus.color();
+    let model = &agent.settings.model;
+    let line = summary_line(&Summary {
+        face,
+        calls: fin.calls,
+        took: fin.took,
+        cost: &dollars(&end.usage, model),
+        context: &k(agent.ledger().context_tokens),
+        session: &dollars(&agent.total, model),
+        verdict: verdict(&end.stop_reason, face),
+    });
+    let mut out = String::new();
+    out.push_str(&line.render(color));
+    out.push('\n');
+    for n in fin.notes.iter().filter(|n| *n != "noesis: interrupted") {
+        let l = Line::new()
+            .push(Style::Yellow, "! ")
+            .push(Style::Dim, n.as_str());
+        out.push_str(&l.render(color));
+        out.push('\n');
+    }
+    if let Some(g) = gate_line(&agent.gate.stats) {
+        out.push_str(&Line::new().push(Style::Faint, g).render(color));
+        out.push('\n');
+    }
+    let answer = end.text.trim();
+    if !answer.is_empty() {
+        let width = crossterm::terminal::size().map_or(80, |(w, _)| w as usize);
+        out.push('\n');
+        out.push_str(&crate::focus::wrap(answer, width.saturating_sub(1)));
+        out.push('\n');
+    }
+    print!("{out}");
+    std::io::stdout().flush()?;
+    Ok((end, face))
 }
 
 enum Input {
@@ -233,6 +345,16 @@ pub fn newest_session(sessions: &Path, root: &Path) -> Result<String> {
 pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     let cwd = std::env::current_dir().context("current directory")?;
     let workspace = Workspace::new(&workspace_root(&cwd), args.sandbox)?;
+    let color = color();
+    let screen = Screen {
+        focus: (std::io::stdout().is_terminal() && !args.plain)
+            .then(|| Focus::new(workspace.live.clone(), color)),
+        tty: None,
+    };
+    let screen = Screen {
+        tty: (screen.focus.is_some() && std::io::stdin().is_terminal()).then(Tty::default),
+        ..screen
+    };
     let sessions = home.join("sessions");
     let resumed = match &args.resume {
         None => None,
@@ -264,7 +386,10 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     } else {
         Arc::new(Detached)
     };
-    let out = Box::new(std::io::stdout());
+    let out: Box<dyn View> = match &screen.focus {
+        Some(f) => f.view(),
+        None => Box::new(Plain::new(Box::new(std::io::stdout()))),
+    };
     let mut agent = match resumed {
         None => {
             let user = noesis_loop::instructions::user(
@@ -299,50 +424,90 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     agent.header = args.header;
     agent.gating = args.gating;
     agent.nap_at = args.nap_at;
-    eprintln!(
-        "noesis run · {} · effort {} · {} · sandbox {} · header {} · gating {} · nap {} · web {} · transcript {}",
-        agent.settings.model,
-        agent.settings.effort,
-        agent.workspace.root.display(),
-        if args.sandbox { "on" } else { "OFF" },
-        if args.header { "on" } else { "off" },
-        if args.gating { "on" } else { "off" },
-        args.nap_at.map_or("off".to_string(), |n| if n % 1000 == 0 {
+    let nap = args.nap_at.map_or("off".to_string(), |n| {
+        if n % 1000 == 0 {
             format!("at {}k", n / 1000)
         } else {
             format!("at {n}")
-        }),
-        if agent.settings.web {
-            "on".to_string()
-        } else if args.web && !supports_web(&agent.settings.model) {
-            format!("off (not on {})", agent.settings.model)
-        } else {
-            "off".to_string()
-        },
-        agent.transcript_path().display()
+        }
+    });
+    let web = if agent.settings.web {
+        "on".to_string()
+    } else if args.web && !supports_web(&agent.settings.model) {
+        format!("off (not on {})", agent.settings.model)
+    } else {
+        "off".to_string()
+    };
+    let banner = Line::new()
+        .push(Style::Accent, "[-_-]")
+        .push(Style::Dim, "ᶻ")
+        .push(
+            Style::Bold,
+            format!("  noesis {}", env!("CARGO_PKG_VERSION")),
+        )
+        .push(
+            Style::Dim,
+            format!(
+                " · {} · effort {} · sandbox {}",
+                agent.settings.model,
+                agent.settings.effort,
+                if args.sandbox { "on" } else { "OFF" },
+            ),
+        );
+    let place = Line::new().push(
+        Style::Faint,
+        format!(
+            "{} · transcript {}",
+            tilde(&agent.workspace.root),
+            tilde(&agent.transcript_path())
+        ),
     );
-
-    eprintln!(
-        "instructions: {}",
-        instructions_line(&agent.instructions, args.resume.is_some())
+    let details = Line::new().push(
+        Style::Faint,
+        format!(
+            "header {} · gating {} · nap {nap} · web {web}",
+            if args.header { "on" } else { "off" },
+            if args.gating { "on" } else { "off" },
+        ),
     );
+    let instructions = Line::new().push(
+        Style::Faint,
+        format!(
+            "instructions: {}",
+            instructions_line(&agent.instructions, args.resume.is_some())
+        ),
+    );
+    let styled = color && std::io::stderr().is_terminal();
+    for l in [banner, place, details, instructions] {
+        eprintln!("{}", l.render(styled));
+    }
 
     // Ctrl-C interrupts the turn; a second one before the turn has stopped
     // (a command that ignores it) exits.
     let flag = agent.workspace.interrupt.flag();
-    signal_hook::flag::register_conditional_shutdown(SIGINT, 130, flag.clone())
-        .context("install the Ctrl-C handler")?;
-    signal_hook::flag::register(SIGINT, flag).context("install the Ctrl-C handler")?;
+    if screen.focus.is_some() {
+        // The live box hid the cursor and the turn quieted the terminal;
+        // the exit puts both back.
+        let tty = screen.tty.clone().unwrap_or_default();
+        let mut signals =
+            signal_hook::iterator::Signals::new([SIGINT]).context("install the Ctrl-C handler")?;
+        thread::spawn(move || {
+            for _ in signals.forever() {
+                if flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let _ = tty.restore();
+                    eprintln!();
+                    std::process::exit(130);
+                }
+            }
+        });
+    } else {
+        signal_hook::flag::register_conditional_shutdown(SIGINT, 130, flag.clone())
+            .context("install the Ctrl-C handler")?;
+        signal_hook::flag::register(SIGINT, flag).context("install the Ctrl-C handler")?;
+    }
 
     if let Some(p) = args.prompt {
-        let mut end = agent.turn(&p, Origin::Human)?;
-        eprintln!(
-            "{}",
-            cost_line(&end.usage, &agent.total, &agent.settings.model)
-        );
-        if let Some(g) = gate_line(&agent.gate.stats) {
-            eprintln!("{g}");
-        }
+        let (mut end, _) = run_turn(&screen, &mut agent, &p, Origin::Human)?;
         if end.stop_reason == "interrupted" {
             return Ok(130);
         }
@@ -359,29 +524,33 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
                     break;
                 };
                 eprintln!("noesis review: a second model found something; continuing");
-                end = agent.turn(&w, Origin::Review)?;
+                end = run_turn(&screen, &mut agent, &w, Origin::Review)?.0;
                 origin = Origin::Review;
-                eprintln!(
-                    "{}",
-                    cost_line(&end.usage, &agent.total, &agent.settings.model)
-                );
-                if let Some(g) = gate_line(&agent.gate.stats) {
-                    eprintln!("{g}");
-                }
             }
         }
         return Ok(if first == "refusal" { 3 } else { 0 });
     }
 
     eprintln!(
-        "Type a request; Ctrl-C interrupts a turn; /exit, end of input or Ctrl-C twice quits."
+        "{}",
+        Line::new()
+            .push(
+                Style::Faint,
+                "Type a request; Ctrl-C interrupts a turn; /exit, end of input or Ctrl-C twice quits."
+            )
+            .render(color && std::io::stderr().is_terminal())
     );
     let (tx, rx) = mpsc::channel::<Input>();
     // At a terminal, the line editor reads the prompt; otherwise (a pipe, a
     // script) each line is one prompt.
-    let mut term = std::io::stdin()
-        .is_terminal()
-        .then(crate::prompt::Terminal::default);
+    let mut term = std::io::stdin().is_terminal().then(|| {
+        let mut t = crate::prompt::Terminal::default();
+        if screen.focus.is_some() {
+            t.face = Face::Idle.glyph();
+            t.color = color;
+        }
+        t
+    });
     if term.is_none() {
         let stdin_tx = tx.clone();
         thread::spawn(move || {
@@ -460,20 +629,18 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
                 (w, Origin::Review)
             }
         };
-        let end: TurnEnd = match agent.turn(&text, origin.clone()) {
-            Ok(e) => e,
+        let end: TurnEnd = match run_turn(&screen, &mut agent, &text, origin.clone()) {
+            Ok((e, face)) => {
+                if let Some(t) = term.as_mut().filter(|t| !t.face.is_empty()) {
+                    t.face = face.glyph();
+                }
+                e
+            }
             Err(e) => {
                 eprintln!("noesis: the turn failed: {e:#}");
                 continue;
             }
         };
-        eprintln!(
-            "{}",
-            cost_line(&end.usage, &agent.total, &agent.settings.model)
-        );
-        if let Some(g) = gate_line(&agent.gate.stats) {
-            eprintln!("{g}");
-        }
         // An interrupted turn is the human steering, not one to review.
         if args.review && end.stop_reason != "interrupted" {
             let harness = agent.harness();
@@ -488,7 +655,15 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     }
     // Hand the terminal back before the last line.
     drop(term);
-    eprintln!("{}", session_line(&agent.total, &agent.settings.model));
+    let last = session_line(&agent.total, &agent.settings.model);
+    if screen.focus.is_some() {
+        let l = Line::new()
+            .push(Style::Accent, DOZING)
+            .push(Style::Dim, format!(" {last}"));
+        eprintln!("{}", l.render(color));
+    } else {
+        eprintln!("{last}");
+    }
     Ok(0)
 }
 

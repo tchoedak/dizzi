@@ -8,7 +8,7 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -96,6 +96,39 @@ pub struct Workspace {
     pub sandbox: bool,
     /// Kills a running command when the human interrupts the turn.
     pub interrupt: Interrupt,
+    /// The running command's latest output, for a view to show while it
+    /// runs. Emptied when a command starts.
+    pub live: Live,
+}
+
+/// The tail of a running command's output.
+#[derive(Debug, Clone, Default)]
+pub struct Live(Arc<Mutex<String>>);
+
+/// Output kept for the view; a view shows a few lines of it.
+const LIVE_CHARS: usize = 4000;
+
+impl Live {
+    pub fn text(&self) -> String {
+        self.0.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    fn clear(&self) {
+        if let Ok(mut s) = self.0.lock() {
+            s.clear();
+        }
+    }
+
+    fn push(&self, bytes: &[u8]) {
+        if let Ok(mut s) = self.0.lock() {
+            s.push_str(&String::from_utf8_lossy(bytes));
+            let n = s.chars().count();
+            if n > LIVE_CHARS {
+                let cut = s.char_indices().nth(n - LIVE_CHARS).map_or(0, |(i, _)| i);
+                s.drain(..cut);
+            }
+        }
+    }
 }
 
 /// What a call did, for the model and for noesisd.
@@ -139,6 +172,7 @@ impl Workspace {
             root,
             sandbox,
             interrupt: Interrupt::default(),
+            live: Live::default(),
         })
     }
 
@@ -318,9 +352,21 @@ impl Workspace {
         };
         let mut stdout = child.stdout.take().expect("piped stdout");
         let (done, output) = mpsc::channel();
+        self.live.clear();
+        let live = self.live.clone();
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
+            let mut chunk = [0u8; 8192];
+            loop {
+                match stdout.read(&mut chunk) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        live.push(&chunk[..n]);
+                    }
+                }
+            }
             let _ = done.send(buf);
         });
         // Done when the command has exited and its output is closed. A

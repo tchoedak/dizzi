@@ -26,6 +26,7 @@ serde_json.workspace = true
 signal-hook.workspace = true
 crossterm.workspace = true
 unicode-width.workspace = true
+rustix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
