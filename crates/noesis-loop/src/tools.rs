@@ -8,6 +8,7 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -316,30 +317,61 @@ impl Workspace {
             Err(e) => return fail(format!("could not start the command: {e}")),
         };
         let mut stdout = child.stdout.take().expect("piped stdout");
-        let reader = thread::spawn(move || {
+        let (done, output) = mpsc::channel();
+        thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = stdout.read_to_end(&mut buf);
-            buf
+            let _ = done.send(buf);
         });
+        // Done when the command has exited and its output is closed. A
+        // background child can hold the output open after the shell exits,
+        // so the timeout and the interrupt apply until both are true.
         let started = Instant::now();
-        let mut interrupted = false;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(s)) => break Some(s),
-                Ok(None) if self.interrupt.raised() => {
-                    kill_group(&mut child);
-                    interrupted = true;
-                    break None;
+        let mut status = None;
+        let mut out = None;
+        // (interrupted, when) once the group was killed.
+        let mut killed: Option<(bool, Instant)> = None;
+        loop {
+            if status.is_none() && killed.is_none() {
+                match child.try_wait() {
+                    Ok(s) => status = s,
+                    Err(e) => {
+                        kill_group(&mut child);
+                        return fail(format!("waiting for the command failed: {e}"));
+                    }
                 }
-                Ok(None) if started.elapsed() >= Duration::from_secs(secs) => {
-                    kill_group(&mut child);
-                    break None;
-                }
-                Ok(None) => thread::sleep(Duration::from_millis(50)),
-                Err(e) => return fail(format!("waiting for the command failed: {e}")),
             }
-        };
-        let out = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
+            if out.is_none() {
+                match output.recv_timeout(Duration::from_millis(50)) {
+                    Ok(b) => out = Some(b),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => out = Some(Vec::new()),
+                }
+            } else {
+                thread::sleep(Duration::from_millis(50));
+            }
+            match killed {
+                // A process that left the group can keep the pipe open; its
+                // output is given up after a grace period.
+                Some((_, at)) if out.is_none() && at.elapsed() >= Duration::from_secs(2) => {
+                    out = Some(Vec::new())
+                }
+                Some(_) if out.is_some() => break,
+                None if out.is_some() && status.is_some() => break,
+                None if self.interrupt.raised() => {
+                    kill_group(&mut child);
+                    killed = Some((true, Instant::now()));
+                }
+                None if started.elapsed() >= Duration::from_secs(secs) => {
+                    kill_group(&mut child);
+                    killed = Some((false, Instant::now()));
+                }
+                _ => {}
+            }
+        }
+        let out = String::from_utf8_lossy(&out.unwrap_or_default()).into_owned();
+        let interrupted = killed.is_some_and(|(i, _)| i);
+        let status = if killed.is_some() { None } else { status };
         match status {
             None => Outcome {
                 content: if interrupted {
@@ -533,6 +565,31 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(1900));
         thread::sleep(Duration::from_millis(1500));
         assert!(!w.root.join("late.txt").exists());
+    }
+
+    #[test]
+    fn a_background_child_holding_the_output_cannot_outlast_the_timeout_or_an_interrupt() {
+        let (_d, w) = ws(false);
+        let started = Instant::now();
+        let r = w.run(
+            "bash",
+            &json!({"command": "sleep 30 & exit 0", "timeout_secs": 1}),
+        );
+        assert!(r.content.contains("[killed after 1s]"), "{r:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let i = w.interrupt.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            i.raise();
+        });
+        let started = Instant::now();
+        let r = w.run(
+            "bash",
+            &json!({"command": "sleep 30 & exit 0", "timeout_secs": null}),
+        );
+        assert!(r.content.contains("the human interrupted"), "{r:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[cfg(target_os = "macos")]
