@@ -88,6 +88,7 @@ fn noesis(home: &Path, url: &str, args: &[&str], extra: &[(&str, &str)]) -> Outp
     let mut c = Command::new(env!("CARGO_BIN_EXE_noesis"));
     c.args(args)
         .env("NOESIS_HOME", home)
+        .env("CLAUDE_CONFIG_DIR", home)
         .env("ANTHROPIC_BASE_URL", url)
         .env("ANTHROPIC_API_KEY", format!("test-{}", "key"))
         .env("GIT_CONFIG_GLOBAL", "/dev/null");

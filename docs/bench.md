@@ -53,7 +53,7 @@ The human's checkouts are only read. Each repository is cloned into `bench/repos
 
 - **Without noesisd and review on every arm,** and with noesis's hooks off in Claude Code, so the arms differ only in the loop and the mechanism toggled. The evidence gate, memory and review are measured by their own A/Bs.
 - **Same model and effort:** Claude Opus 5.5 at `high`.
-- **The same repository instructions:** `noesis run` now puts the repo's `AGENTS.md` (or `CLAUDE.md`) in its system prompt, as Claude Code does. Without it the comparison would be unfair.
+- **The same instructions:** `noesis run` puts the human's own instructions (Claude Code's user `CLAUDE.md`, since a run's fresh home has no `AGENTS.md`) and the repo's `AGENTS.md` (or `CLAUDE.md`) in its system prompt, as Claude Code does. Without them the comparison would be unfair. Runs from before 2026-11-30 had only the repo's.
 - **Claude Code runs with the human's own settings,** its sandbox and other hooks included: the baseline is Claude Code as it is used.
 - **The API key goes only to the `noesis run` arms.** Claude Code runs without it, so on the subscription rather than billed to the key outside `--max-cost`, and no suite can call the API with it.
 - **Sandbox:** the `noesis run` arms keep their Seatbelt sandbox (`--no-sandbox` for Linux).

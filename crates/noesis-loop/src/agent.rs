@@ -18,6 +18,7 @@ use crate::gating::OutputGate;
 use crate::harness::Harness;
 use crate::header::{self, Body, Ledger};
 use crate::history::History;
+use crate::instructions::{self, Loaded};
 use crate::nap;
 use crate::resume::Resumed;
 use crate::sse::Shown;
@@ -40,43 +41,6 @@ Work like a careful senior engineer:
 - If you could not verify something, say so plainly; never claim success you did not observe.
 - If the request is ambiguous in a way that changes the work, ask before starting.
 - End your turn with a short report: what you changed, what you ran and its result, and anything left open.";
-
-/// Characters of a repository's agent instructions put in the system prompt.
-pub const MAX_INSTRUCTIONS_CHARS: usize = 20_000;
-
-/// The repository's instructions for agents, as Claude Code and Codex read
-/// them: `AGENTS.md`, else `CLAUDE.md`, at the workspace root. A line that is
-/// only `@<path>` is replaced by that file, one level deep. A file that cannot
-/// be read is named in place of its content, not skipped silently.
-pub fn project_instructions(root: &std::path::Path) -> Option<(String, String)> {
-    let name = ["AGENTS.md", "CLAUDE.md"]
-        .into_iter()
-        .find(|n| root.join(n).is_file())?;
-    let text = std::fs::read_to_string(root.join(name)).ok()?;
-    let mut out = String::new();
-    for line in text.lines() {
-        match line
-            .trim()
-            .strip_prefix('@')
-            .filter(|p| !p.is_empty() && !p.contains(' '))
-        {
-            Some(include) => match std::fs::read_to_string(root.join(include)) {
-                Ok(t) => out.push_str(&t),
-                Err(e) => out.push_str(&format!("[{include} could not be read: {e}]")),
-            },
-            None => out.push_str(line),
-        }
-        out.push('\n');
-    }
-    let total = out.chars().count();
-    if total > MAX_INSTRUCTIONS_CHARS {
-        out = out.chars().take(MAX_INSTRUCTIONS_CHARS).collect();
-        out.push_str(&format!(
-            "\n[cut at {MAX_INSTRUCTIONS_CHARS} of {total} characters; read {name} for the rest]"
-        ));
-    }
-    Some((name.to_string(), out))
-}
 
 /// Where a turn's input came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +83,9 @@ pub struct Agent {
     /// Context, in tokens, at which the session naps (13.3); `None` never
     /// does (`noesis run --no-nap`).
     pub nap_at: Option<u64>,
+    /// The instruction files in the system prompt, the human's first. Empty
+    /// for a resumed session, whose recorded prompt is reused.
+    pub instructions: Vec<Loaded>,
 }
 
 /// Shows a streaming response as it arrives: text as it is written,
@@ -164,6 +131,7 @@ impl Agent {
         harness: Arc<dyn Harness>,
         workspace: Workspace,
         settings: Settings,
+        user: Option<Loaded>,
         transcript_dir: &std::path::Path,
         out: Box<dyn Write + Send>,
     ) -> Result<Self> {
@@ -177,11 +145,21 @@ impl Agent {
             "{BASE_SYSTEM}\n\nThe workspace root is {}.",
             workspace.root.display()
         );
-        if let Some((name, text)) = project_instructions(&workspace.root) {
+        let home = noesis_contracts::paths::user_home().unwrap_or_default();
+        let repo = instructions::repo(&workspace.root, &home);
+        if let Some(u) = &user {
             system.push_str(&format!(
-                "\n\nThe repository's instructions for agents ({name}):\n\n{text}"
+                "\n\nThe human's own instructions for agents, in every repository ({}):\n\n{}",
+                u.name, u.text
             ));
         }
+        if let Some(r) = &repo {
+            system.push_str(&format!(
+                "\n\nThe repository's instructions for agents ({}):\n\n{}",
+                r.name, r.text
+            ));
+        }
+        let instructions = user.into_iter().chain(repo).collect();
         if let Some(c) = context {
             system.push_str("\n\n");
             system.push_str(&c);
@@ -204,6 +182,7 @@ impl Agent {
             gate: OutputGate::default(),
             gating: true,
             nap_at: Some(nap::DEFAULT_NAP_AT),
+            instructions,
         })
     }
 
@@ -244,6 +223,7 @@ impl Agent {
             gate: OutputGate::default(),
             gating: true,
             nap_at: Some(nap::DEFAULT_NAP_AT),
+            instructions: Vec::new(),
         })
     }
 
@@ -750,6 +730,7 @@ mod tests {
             harness,
             ws,
             settings,
+            None,
             &dir.path().join("t"),
             Box::new(std::io::sink()),
         )
@@ -1037,36 +1018,6 @@ mod tests {
 
     #[test]
     fn the_repos_agent_instructions_go_in_the_system_prompt() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(project_instructions(dir.path()), None);
-        std::fs::write(dir.path().join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
-        std::fs::write(
-            dir.path().join("AGENTS.md"),
-            "Run `make test`.\n@docs/style.md\n@gone.md\n",
-        )
-        .unwrap();
-        std::fs::create_dir(dir.path().join("docs")).unwrap();
-        std::fs::write(dir.path().join("docs/style.md"), "No em dashes.").unwrap();
-        let (name, text) = project_instructions(dir.path()).unwrap();
-        assert_eq!(name, "AGENTS.md");
-        assert!(
-            text.contains("Run `make test`.") && text.contains("No em dashes."),
-            "{text}"
-        );
-        assert!(text.contains("[gone.md could not be read"), "{text}");
-        std::fs::remove_file(dir.path().join("AGENTS.md")).unwrap();
-        std::fs::write(
-            dir.path().join("AGENTS.md"),
-            "x".repeat(MAX_INSTRUCTIONS_CHARS + 10),
-        )
-        .unwrap();
-        let (_, text) = project_instructions(dir.path()).unwrap();
-        assert!(
-            text.ends_with("read AGENTS.md for the rest]"),
-            "{}",
-            &text[text.len() - 80..]
-        );
-
         let model = Scripted::new(vec![reply(
             "end_turn",
             json!([{"type": "text", "text": "ok"}]),
@@ -1075,18 +1026,27 @@ mod tests {
         std::fs::write(a.workspace.root.join("AGENTS.md"), "Use uv.").unwrap();
         // Read at session start: a fresh agent in this workspace sees it.
         let ws = Workspace::new(&a.workspace.root, false).unwrap();
+        let user = Loaded {
+            name: "~/.claude/CLAUDE.md".into(),
+            text: "No em dashes.\n".into(),
+            included: 0,
+            cut_from: None,
+        };
         let b = Agent::new(
             model.clone(),
             Arc::new(Recorder::default()),
             ws,
             Settings::default(),
+            Some(user),
             &_d.path().join("t2"),
             Box::new(std::io::sink()),
         )
         .unwrap();
-        assert!(b
-            .system
-            .contains("The repository's instructions for agents (AGENTS.md):\n\nUse uv."));
+        assert!(b.system.contains(
+            "The human's own instructions for agents, in every repository (~/.claude/CLAUDE.md):\n\nNo em dashes.\n\n\nThe repository's instructions for agents (AGENTS.md):\n\nUse uv."
+        ), "{}", b.system);
+        let names: Vec<&str> = b.instructions.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["~/.claude/CLAUDE.md", "AGENTS.md"]);
         a.turn("hi", Origin::Human).unwrap();
     }
 
@@ -1382,6 +1342,7 @@ mod tests {
             Arc::new(Recorder::default()),
             ws,
             Settings::default(),
+            None,
             &dir.path().join("t"),
             Box::new(std::io::sink()),
         )
