@@ -1,23 +1,23 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/noesis-contracts",
-    "crates/noesis-episodes",
-    "crates/noesis-memory",
-    "crates/noesis-review",
-    "crates/noesis-intentions",
-    "crates/noesis-loop",
-    "crates/noesis-bench",
-    "crates/noesis-client",
-    "crates/noesis-cli",
-    "crates/noesisd",
+    "crates/dizzi-contracts",
+    "crates/dizzi-episodes",
+    "crates/dizzi-memory",
+    "crates/dizzi-review",
+    "crates/dizzi-intentions",
+    "crates/dizzi-loop",
+    "crates/dizzi-bench",
+    "crates/dizzi-client",
+    "crates/dizzi-cli",
+    "crates/dizzid",
 ]
 
 [workspace.package]
 version = "0.0.1"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/tchoedak/noesis-agent"
+repository = "https://github.com/tchoedak/dizzi"
 rust-version = "1.80"
 
 [workspace.dependencies]
@@ -35,14 +35,14 @@ tempfile = "3"
 thiserror = "2"
 toml = "0.8"
 uuid = { version = "1", features = ["v4"] }
-noesis-contracts = { path = "crates/noesis-contracts" }
-noesis-client = { path = "crates/noesis-client" }
-noesis-episodes = { path = "crates/noesis-episodes" }
-noesis-memory = { path = "crates/noesis-memory" }
-noesis-review = { path = "crates/noesis-review" }
-noesis-intentions = { path = "crates/noesis-intentions" }
-noesis-loop = { path = "crates/noesis-loop" }
-noesis-bench = { path = "crates/noesis-bench" }
+dizzi-contracts = { path = "crates/dizzi-contracts" }
+dizzi-client = { path = "crates/dizzi-client" }
+dizzi-episodes = { path = "crates/dizzi-episodes" }
+dizzi-memory = { path = "crates/dizzi-memory" }
+dizzi-review = { path = "crates/dizzi-review" }
+dizzi-intentions = { path = "crates/dizzi-intentions" }
+dizzi-loop = { path = "crates/dizzi-loop" }
+dizzi-bench = { path = "crates/dizzi-bench" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

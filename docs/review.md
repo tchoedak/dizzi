@@ -8,11 +8,11 @@ Built on items 0-2: the read-only agent launch from the fixer and sleep, the tur
 
 | Part | Path |
 |---|---|
-| Pure rules: eligibility, the reviewer's brief and schema, parsing findings, the wake message, the report | `crates/noesis-review` |
-| Store (`reviews`) | `crates/noesisd/src/store/reviews.rs` |
-| Orchestration: claiming a turn, the arm draw, running the reviewer, the fix-turn link, gathering the report | `crates/noesisd/src/review.rs` |
-| Hook | `noesis hook review` (`crates/noesis-cli/src/review_hook.rs`), a `Stop` hook with `asyncRewake` |
-| CLI | `noesis eval review [--days N]` (`crates/noesis-cli/src/eval_review.rs`) |
+| Pure rules: eligibility, the reviewer's brief and schema, parsing findings, the wake message, the report | `crates/dizzi-review` |
+| Store (`reviews`) | `crates/dizzid/src/store/reviews.rs` |
+| Orchestration: claiming a turn, the arm draw, running the reviewer, the fix-turn link, gathering the report | `crates/dizzid/src/review.rs` |
+| Hook | `dizzi hook review` (`crates/dizzi-cli/src/review_hook.rs`), a `Stop` hook with `asyncRewake` |
+| CLI | `dizzi eval review [--days N]` (`crates/dizzi-cli/src/eval_review.rs`) |
 
 **Deciding metric:** defects that escape to the human. Measured as the share of reviewed turns whose next human prompt corrects the turn, against withheld turns (section 4).
 - Secondary metrics: whether the next human turn re-edits the reviewed turn's files, findings per review, the share of woken turns that changed code, review latency and failures.
@@ -52,7 +52,7 @@ At `Stop`, a turn is eligible when all of these hold:
 - The woken continuation has a new `prompt_id` and `stop_hook_active: true`.
 - It appears in the transcript as a `<task-notification>` user entry, which the prompt reader already skips, so it never counts as a human prompt.
 
-So `noesis hook review` sends `review.turn` to noesisd and waits (up to 10 minutes). noesisd:
+So `dizzi hook review` sends `review.turn` to dizzid and waits (up to 10 minutes). dizzid:
 1. Decides eligibility and claims the turn.
 2. Draws the arm: `withheld(session, prompt, withhold_rate)`, the same hash draw memory uses.
 3. Runs the reviewer, read-only and in a fresh context, in the turn's repo: `codex exec -s read-only` by default, the other model family from the Claude Code author.
@@ -65,7 +65,7 @@ So `noesis hook review` sends `review.turn` to noesisd and waits (up to 10 minut
 6. On the **reviewed** arm, findings at or above `wake_at` (`P1` by default) wake the session with a message listing them. The message tells the model to check each against the code, fix the real ones and run checks, and say which ones it rejects and why.
 7. On the **withheld** arm the review still runs (`shadow = true`) and its findings are recorded, but the session is not woken. That measures what review would have caught on the turns it was kept from.
 
-A failed or timed-out review is recorded and logged, and the session is not woken. Review is advisory, not a safety path, so a failure loses a review, never a turn. `noesis eval review` reports every failure.
+A failed or timed-out review is recorded and logged, and the session is not woken. Review is advisory, not a safety path, so a failure loses a review, never a turn. `dizzi eval review` reports every failure.
 
 **The fix-turn link.** The next stop in the session with `stop_hook_active: true`, whose first tool call (if any) came after a waking review ended, is that review's fix turn. Its `prompt_id` is recorded on the review and never reviewed.
 
@@ -75,13 +75,13 @@ If the human types a prompt before the review finishes, the wake still arrives a
 
 `reviews` in `state.db`, one row per claimed turn:
 - id, session, prompt, repo, arm (`reviewed` or `withheld`)
-- status: `running`, `done`, `failed`, `timed-out`, `unrun` (withheld with shadow off) or `interrupted` (noesisd stopped mid-review)
+- status: `running`, `done`, `failed`, `timed-out`, `unrun` (withheld with shadow off) or `interrupted` (dizzid stopped mid-review)
 - reviewer, files, base commit, started and ended times
 - findings (JSON), invalid findings dropped, whether it woke the session, the fix turn's prompt, the error
 
-Rows left `running` when noesisd starts are marked `interrupted`.
+Rows left `running` when dizzid starts are marked `interrupted`.
 
-## 4. The report: `noesis eval review --days N`
+## 4. The report: `dizzi eval review --days N`
 
 Per arm, counting every claimed turn whatever became of its review, so a failed or timed-out review counts against review (intention to treat):
 - turns, and reviews by status
@@ -115,8 +115,8 @@ Install the hook next to the existing `Stop` entry in Claude Code's settings:
 
 ```json
 "Stop": [{"hooks": [
-  {"type": "command", "command": "noesis hook stop", "timeout": 15},
-  {"type": "command", "command": "noesis hook review", "asyncRewake": true, "timeout": 600}
+  {"type": "command", "command": "dizzi hook stop", "timeout": 15},
+  {"type": "command", "command": "dizzi hook review", "asyncRewake": true, "timeout": 600}
 ]}]
 ```
 

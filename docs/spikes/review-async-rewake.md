@@ -1,6 +1,6 @@
 # Spike: waking a session from a background Stop hook
 
-Date: 2026-11-22. Claude Code 2.1.330, interactive session in tmux, Haiku, hooks from a `--settings` file, noesis's own hooks off.
+Date: 2026-11-22. Claude Code 2.1.330, interactive session in tmux, Haiku, hooks from a `--settings` file, dizzi's own hooks off.
 
 ## Question
 
@@ -28,8 +28,8 @@ In the transcript, the wake is a `user` entry whose content starts with `<task-n
 ## Conclusions
 
 - The review runs in the background, and exit 2 with the findings on stderr delivers them. The human never waits.
-- A woken turn gets a new `prompt_id` and `stop_hook_active: true`, so noesis has to link it to the review that woke it itself. Item 1's turn key cannot do that.
-- `noesis_episodes::prompts` already skips entries starting with `<`, so a wake is never counted as a human prompt.
+- A woken turn gets a new `prompt_id` and `stop_hook_active: true`, so dizzi has to link it to the review that woke it itself. Item 1's turn key cannot do that.
+- `dizzi_episodes::prompts` already skips entries starting with `<`, so a wake is never counted as a human prompt.
 
 ## Not verified
 

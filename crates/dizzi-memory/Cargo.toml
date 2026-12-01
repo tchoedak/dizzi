@@ -1,0 +1,17 @@
+[package]
+name = "dizzi-memory"
+description = "Pure place-indexed memory rules: places, verifiers, selection"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dizzi-contracts.workspace = true
+dizzi-episodes.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

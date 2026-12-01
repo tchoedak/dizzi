@@ -1,6 +1,6 @@
 # System-Level Decisions
 
-Open and proposed decisions for Noesis's system shape.
+Open and proposed decisions for Dizzi's system shape.
 Each entry has a status: **Proposed** (recommendation, awaiting sign-off), **Accepted**, or **Open** (no recommendation yet).
 Once accepted, each decision moves into its own ADR under `docs/adr/`.
 
@@ -13,7 +13,7 @@ Idea references like `(2.6)` point to [inspiration.md](inspiration.md).
 **Recommendation:** Rust for the daemon, CLI and hook adapter.
 
 **Why:**
-- **Hook latency.** In Phase 1 (D3) a Noesis binary runs on every tool call. A static binary that starts in milliseconds fits there; a runtime with a slow cold start adds cost to every action.
+- **Hook latency.** In Phase 1 (D3) a Dizzi binary runs on every tool call. A static binary that starts in milliseconds fits there; a runtime with a slow cold start adds cost to every action.
 - **Correctness for a long-running safety component.** The daemon gates destructive actions (6.1) and owns memory. Exhaustive enums for event and state machines, no null, and explicit error types make silent failures harder to write.
 - **Sandboxing.** Phase 2 needs OS sandbox primitives (Seatbelt on macOS, Landlock/seccomp on Linux). Rust has a good story here, and Codex is precedent.
 - **Tooling fits.** SQLite (`rusqlite`), TUI (`ratatui`), async I/O (`tokio`) are mature.
@@ -33,13 +33,13 @@ Visual: [`.vizeng/system.json`](../.vizeng/system.json) (model view: [`.vizeng/s
 
 ```
  ┌──────────────┐  ┌───────────────┐  ┌──────────────────────┐
- │ noesis (CLI) │  │ noesis tui    │  │ noesis hook <event>  │  clients
+ │ dizzi (CLI) │  │ dizzi tui    │  │ dizzi hook <event>  │  clients
  └──────┬───────┘  └──────┬────────┘  └──────────┬───────────┘
         └─────────────────┼──────────────────────┘
                 JSON-RPC 2.0 over Unix socket (+ NDJSON event stream)
                           │
                  ┌────────┴─────────┐
-                 │     noesisd      │  per-user daemon
+                 │     dizzid      │  per-user daemon
                  │ salience, threat,│
                  │ predictions,     │
                  │ intentions, sleep│
@@ -74,7 +74,7 @@ Covers: 2.x (predictions, evidence-gated done via the stop hook), 3.x/4.x (memor
 
 **Why:** we get ablation data on real work within weeks, and Phase 2 is designed against measured needs rather than guesses.
 
-**Amended 2026-11-24: Phase 2 starts now, as a tracer bullet** ([agent-loop.md](agent-loop.md)). Phase 1 data arrives slowly, about 1 or 2 hooked sessions a day. The spike already shows the host is the limit for 1.1, 8.2, 8.3 and 13.3. So `noesis run` tests the Phase 2 bet directly, on real tasks side by side with Claude Code. Phase 1 keeps running and measuring.
+**Amended 2026-11-24: Phase 2 starts now, as a tracer bullet** ([agent-loop.md](agent-loop.md)). Phase 1 data arrives slowly, about 1 or 2 hooked sessions a day. The spike already shows the host is the limit for 1.1, 8.2, 8.3 and 13.3. So `dizzi run` tests the Phase 2 bet directly, on real tasks side by side with Claude Code. Phase 1 keeps running and measuring.
 
 ---
 
@@ -84,13 +84,13 @@ Covers: 2.x (predictions, evidence-gated done via the stop hook), 3.x/4.x (memor
 - **SQLite (WAL):** memories, location index, verifiers, intentions, open loops, caution markers, habit registry, model scoreboard.
 - **Location index (4.1):** memories keyed by `(repo_id, path glob | symbol | command pattern)`. `repo_id` derived from the normalized remote URL, falling back to the root path.
 - **Cue retrieval (4.2):** SQLite FTS5 first. Embeddings deferred until memory-precision metrics show FTS is the bottleneck.
-- **Location on disk:** `~/.noesis/` by default, so repo knowledge is never accidentally committed. An opt-in, committed `.noesis/` for team-shared intentions is a later decision.
+- **Location on disk:** `~/.dizzi/` by default, so repo knowledge is never accidentally committed. An opt-in, committed `.dizzi/` for team-shared intentions is a later decision.
 
 ---
 
 ## D5. Model providers - Proposed: provider-agnostic from day one
 
-Built so far (2026-11-24): one provider, the Anthropic Messages API over raw HTTP (`crates/noesis-loop/src/api.rs`, behind the `Model` trait). OpenAI comes when the asymmetric pair moves into the loop.
+Built so far (2026-11-24): one provider, the Anthropic Messages API over raw HTTP (`crates/dizzi-loop/src/api.rs`, behind the `Model` trait). OpenAI comes when the asymmetric pair moves into the loop.
 
 - Our own thin provider trait: messages, tools, streaming, token accounting, cost.
 - First providers: Anthropic and OpenAI (needed for the asymmetric pair, 11.1).
@@ -100,15 +100,15 @@ Built so far (2026-11-24): one provider, the Anthropic Messages API over raw HTT
 
 ## D6. Sandbox and isolation - Proposed
 
-- **Phase 1:** inherit the host harness's sandbox; Noesis adds the threat layer on top (6.x).
+- **Phase 1:** inherit the host harness's sandbox; Dizzi adds the threat layer on top (6.x).
 - **Phase 2:** own OS-level sandbox (Seatbelt / Landlock + seccomp) and one git worktree per deliberative thread (9.2).
-  - Built 2026-11-24: Seatbelt for `noesis run`'s `bash`. Writes are allowed only in the workspace, temporary directories and tool caches. Linux refuses to run without `--no-sandbox` until Landlock is built.
+  - Built 2026-11-24: Seatbelt for `dizzi run`'s `bash`. Writes are allowed only in the workspace, temporary directories and tool caches. Linux refuses to run without `--no-sandbox` until Landlock is built.
 
 ---
 
 ## D7. Configuration - Proposed: one TOML file
 
-- `~/.noesis/config.toml` plus an optional per-repo override.
+- `~/.dizzi/config.toml` plus an optional per-repo override.
 - Every mechanism in inspiration.md has an ablation flag (`[mechanisms] predictions = true`, ...), required for D9.
 - Caution ratchet (6.6): settings that lower protections for capital or production can only be changed by a human through the CLI with confirmation, never via tools the agent can call.
 
@@ -123,11 +123,11 @@ Built so far (2026-11-24): one provider, the Anthropic Messages API over raw HTT
 
 ## D9. Evaluation harness - Partly accepted
 
-- **Replay corpus:** past real sessions with known outcomes, converted to Noesis episodes.
+- **Replay corpus:** past real sessions with known outcomes, converted to Dizzi episodes.
 - **Ablation runner:** same task set, one mechanism toggled at a time, results compared on the metric listed for that idea in inspiration.md.
 - Lives in-repo under `eval/`; Python allowed for analysis only (D1).
 
-**Amended 2026-11-25: the ablation runner is built** as `noesis bench` ([bench.md](bench.md)), in Rust like the rest (`noesis-bench` for the pure rules, the CLI for the effects), not under `eval/`. Its tasks come from the human's repositories' git history with the tests shown to the agent, and its data stays in `~/.noesis/bench/`, since those repositories are private. The replay corpus is still proposed; `noesis eval` already replays past sessions for the Phase 1 baselines.
+**Amended 2026-11-25: the ablation runner is built** as `dizzi bench` ([bench.md](bench.md)), in Rust like the rest (`dizzi-bench` for the pure rules, the CLI for the effects), not under `eval/`. Its tasks come from the human's repositories' git history with the tests shown to the agent, and its data stays in `~/.dizzi/bench/`, since those repositories are private. The replay corpus is still proposed; `dizzi eval` already replays past sessions for the Phase 1 baselines.
 
 ---
 
@@ -139,8 +139,8 @@ Permissive with an explicit patent grant, the norm for infrastructure tooling.
 
 ## D11. Naming - Accepted
 
-- Project and binaries: **noesis** (`noesis`, `noesisd`).
-- Public repositories and package registries: **noesis-agent** (GitHub repo, crates, Homebrew formula).
+- Project and binaries: **dizzi** (`dizzi`, `dizzid`).
+- Public repositories and package registries: **dizzi** (GitHub repo, crates, Homebrew formula).
 
 ## D12. Maintainer contact - Accepted
 
@@ -148,10 +148,10 @@ Maintainer contact for security reports and Code of Conduct enforcement: tchoeda
 
 ## D13. Feedback loop - Accepted
 
-Remote: private GitHub repo `noesis-agent`, made public at first release.
+Remote: private GitHub repo `dizzi`, made public at first release.
 Sequencing: built first, as build item 0. It initially runs over Claude Code transcripts, so every later feature is developed under the loop.
 
-The human annotates episodes (in-session `fb:` prefix, the `noesis trace` web timeline, the CLI). Each note goes to a headless fixer agent (`codex exec` by default) in its own worktree on branch `feedback/<id>-<slug>`. The agent pushes the branch and replies on the note.
+The human annotates episodes (in-session `fb:` prefix, the `dizzi trace` web timeline, the CLI). Each note goes to a headless fixer agent (`codex exec` by default) in its own worktree on branch `feedback/<id>-<slug>`. The agent pushes the branch and replies on the note.
 The fixer runs under the installed release, never its own build. Session content stays local, and a leak gate checks every push.
 Full design: [feedback-loop.md](feedback-loop.md).
 

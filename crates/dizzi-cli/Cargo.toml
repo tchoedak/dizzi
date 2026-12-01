@@ -1,0 +1,35 @@
+[package]
+name = "dizzi-cli"
+description = "The dizzi command: hook entry points, feedback, status"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "dizzi"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+dizzi-bench.workspace = true
+dizzi-client.workspace = true
+dizzi-contracts.workspace = true
+dizzi-episodes.workspace = true
+dizzi-memory.workspace = true
+dizzi-intentions.workspace = true
+dizzi-loop.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+signal-hook.workspace = true
+crossterm.workspace = true
+unicode-width.workspace = true
+rustix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

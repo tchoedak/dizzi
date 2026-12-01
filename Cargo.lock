@@ -200,6 +200,133 @@ dependencies = [
 ]
 
 [[package]]
+name = "dizzi-bench"
+version = "0.0.1"
+dependencies = [
+ "dizzi-contracts",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "dizzi-cli"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "crossterm",
+ "dizzi-bench",
+ "dizzi-client",
+ "dizzi-contracts",
+ "dizzi-episodes",
+ "dizzi-intentions",
+ "dizzi-loop",
+ "dizzi-memory",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "tempfile",
+ "unicode-width",
+]
+
+[[package]]
+name = "dizzi-client"
+version = "0.0.1"
+dependencies = [
+ "dizzi-contracts",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "dizzi-contracts"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "dizzi-episodes"
+version = "0.0.1"
+dependencies = [
+ "dizzi-contracts",
+ "regex",
+ "serde_json",
+]
+
+[[package]]
+name = "dizzi-intentions"
+version = "0.0.1"
+dependencies = [
+ "dizzi-contracts",
+ "dizzi-memory",
+ "regex",
+ "serde_json",
+]
+
+[[package]]
+name = "dizzi-loop"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "dizzi-client",
+ "dizzi-contracts",
+ "dizzi-episodes",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
+ "uuid",
+]
+
+[[package]]
+name = "dizzi-memory"
+version = "0.0.1"
+dependencies = [
+ "dizzi-contracts",
+ "dizzi-episodes",
+ "regex",
+ "serde_json",
+]
+
+[[package]]
+name = "dizzi-review"
+version = "0.0.1"
+dependencies = [
+ "dizzi-contracts",
+ "dizzi-episodes",
+ "dizzi-memory",
+ "serde_json",
+]
+
+[[package]]
+name = "dizzid"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "dizzi-client",
+ "dizzi-contracts",
+ "dizzi-episodes",
+ "dizzi-intentions",
+ "dizzi-loop",
+ "dizzi-memory",
+ "dizzi-review",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "uuid",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -548,131 +675,6 @@ dependencies = [
  "log",
  "wasi",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "noesis-bench"
-version = "0.0.1"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "noesis-cli"
-version = "0.0.1"
-dependencies = [
- "anyhow",
- "clap",
- "crossterm",
- "noesis-bench",
- "noesis-client",
- "noesis-contracts",
- "noesis-episodes",
- "noesis-intentions",
- "noesis-loop",
- "noesis-memory",
- "rustix 1.1.6",
- "serde",
- "serde_json",
- "signal-hook",
- "tempfile",
- "unicode-width",
-]
-
-[[package]]
-name = "noesis-client"
-version = "0.0.1"
-dependencies = [
- "noesis-contracts",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "noesis-contracts"
-version = "0.0.1"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "noesis-episodes"
-version = "0.0.1"
-dependencies = [
- "noesis-contracts",
- "regex",
- "serde_json",
-]
-
-[[package]]
-name = "noesis-intentions"
-version = "0.0.1"
-dependencies = [
- "noesis-contracts",
- "noesis-memory",
- "regex",
- "serde_json",
-]
-
-[[package]]
-name = "noesis-loop"
-version = "0.0.1"
-dependencies = [
- "anyhow",
- "noesis-client",
- "noesis-contracts",
- "noesis-episodes",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "ureq",
- "uuid",
-]
-
-[[package]]
-name = "noesis-memory"
-version = "0.0.1"
-dependencies = [
- "noesis-contracts",
- "noesis-episodes",
- "regex",
- "serde_json",
-]
-
-[[package]]
-name = "noesis-review"
-version = "0.0.1"
-dependencies = [
- "noesis-contracts",
- "noesis-episodes",
- "noesis-memory",
- "serde_json",
-]
-
-[[package]]
-name = "noesisd"
-version = "0.0.1"
-dependencies = [
- "anyhow",
- "noesis-client",
- "noesis-contracts",
- "noesis-episodes",
- "noesis-intentions",
- "noesis-loop",
- "noesis-memory",
- "noesis-review",
- "regex",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "toml",
- "uuid",
 ]
 
 [[package]]

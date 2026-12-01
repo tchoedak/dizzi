@@ -1,6 +1,6 @@
 # Place-indexed memory and sleep (build item 2)
 
-Status: **Slices 1-4 built** (section 8): memories surface on Claude Code and Codex with the withheld arm and recall checks; sleep forms new ones from recent sessions, judges the ones that were shown, revises its own, and reshapes weights; `noesis eval memory` reports whether any of it helps.
+Status: **Slices 1-4 built** (section 8): memories surface on Claude Code and Codex with the withheld arm and recall checks; sleep forms new ones from recent sessions, judges the ones that were shown, revises its own, and reshapes weights; `dizzi eval memory` reports whether any of it helps.
 Ideas: [inspiration 3](inspiration.md#3-sleep-offline-consolidation) (sleep) and [4](inspiration.md#4-memory-that-is-cheap-to-carry) (place-indexed memory), under principles P1, P3 and P4.
 Storage follows [D4](decisions.md#d4-storage---proposed-sqlite--append-only-episode-logs). Hooks are the ones [spike O5](spikes/o5-hook-surface.md) verified.
 
@@ -8,19 +8,19 @@ Storage follows [D4](decisions.md#d4-storage---proposed-sqlite--append-only-epis
 
 | Part | Path |
 |---|---|
-| Pure rules: places, globs, verifiers, remote normalization, ranking, the withheld draw, rendering | `crates/noesis-memory` |
-| Memory store (`memories`, `surfacings`, `recall_checks`) | `crates/noesisd/src/store/memory.rs` |
-| Orchestration: repo resolution, recall checks, recording, `noesis memory add` validation | `crates/noesisd/src/memory.rs` |
-| Hook path: the `episode.end` reply carries the episode's message, then the memory block | `crates/noesisd/src/server.rs` |
-| Sleep, pure: digest, checks on proposals, judgments and revisions, output schema, instructions, reshaping arithmetic, the diff | `crates/noesis-memory/src/{digest,proposal,reshape,diff}.rs`; prompts from transcripts in `crates/noesis-episodes/src/prompts.rs` |
-| Sleep, IO: gathering, verifying and decaying, the model step, applying, writing, delivery, the idle scheduler | `crates/noesisd/src/sleep.rs`; the read-only launch in `crates/noesisd/src/feedback/fixer.rs` |
-| Report, pure: arm assignment, turn outcomes, the correction heuristic, the interval | `crates/noesis-memory/src/report.rs` |
-| Report, IO: gathering turns and next prompts, the seeded-recall fixture | `crates/noesisd/src/memory_report.rs` |
-| CLI | `noesis memory add / list / show / reject`, `noesis sleep [--days N] [--dry-run]`, `noesis eval memory [--days N]` (`crates/noesis-cli/src/eval_memory.rs`) |
+| Pure rules: places, globs, verifiers, remote normalization, ranking, the withheld draw, rendering | `crates/dizzi-memory` |
+| Memory store (`memories`, `surfacings`, `recall_checks`) | `crates/dizzid/src/store/memory.rs` |
+| Orchestration: repo resolution, recall checks, recording, `dizzi memory add` validation | `crates/dizzid/src/memory.rs` |
+| Hook path: the `episode.end` reply carries the episode's message, then the memory block | `crates/dizzid/src/server.rs` |
+| Sleep, pure: digest, checks on proposals, judgments and revisions, output schema, instructions, reshaping arithmetic, the diff | `crates/dizzi-memory/src/{digest,proposal,reshape,diff}.rs`; prompts from transcripts in `crates/dizzi-episodes/src/prompts.rs` |
+| Sleep, IO: gathering, verifying and decaying, the model step, applying, writing, delivery, the idle scheduler | `crates/dizzid/src/sleep.rs`; the read-only launch in `crates/dizzid/src/feedback/fixer.rs` |
+| Report, pure: arm assignment, turn outcomes, the correction heuristic, the interval | `crates/dizzi-memory/src/report.rs` |
+| Report, IO: gathering turns and next prompts, the seeded-recall fixture | `crates/dizzid/src/memory_report.rs` |
+| CLI | `dizzi memory add / list / show / reject`, `dizzi sleep [--days N] [--dry-run]`, `dizzi eval memory [--days N]` (`crates/dizzi-cli/src/eval_memory.rs`) |
 
 ```sh
-noesis memory add --place 'path:crates/noesisd/src/store/*.rs' \
-  --verify 'contains:crates/noesisd/src/store/episodes.rs:fn add_column_if_missing' \
+dizzi memory add --place 'path:crates/dizzid/src/store/*.rs' \
+  --verify 'contains:crates/dizzid/src/store/episodes.rs:fn add_column_if_missing' \
   "Existing state.db files are never recreated: a new column needs add_column_if_missing() in open(), not just a SCHEMA edit."
 ```
 
@@ -59,7 +59,7 @@ One short claim, true at the place it is attached to and checkable there.
 | Field | Meaning |
 |---|---|
 | `repo_id` | Normalized remote URL, else the repo root path (D4) |
-| `place` | `path:<repo-relative path or glob>` or `cmd:<command class>`, e.g. `path:crates/noesisd/src/store/*.rs`, `cmd:cargo test` |
+| `place` | `path:<repo-relative path or glob>` or `cmd:<command class>`, e.g. `path:crates/dizzid/src/store/*.rs`, `cmd:cargo test` |
 | `cue` | Optional error signature that must also match, e.g. a `cmd:` memory that applies only when `database is locked` appears in the output |
 | `text` | At most 280 characters, imperative or factual, e.g. "Schema changes here need a migration in `migrate()`; existing `state.db` files are not recreated." |
 | `verifier` | Optional declarative check (section 4) |
@@ -71,7 +71,7 @@ Not memories:
 - Session-specific facts ("the user wants a PR").
 - Secrets: text is redacted (D8) before it is stored.
 
-Memories live in `~/.noesis/state.db`, never in the repo (D4).
+Memories live in `~/.dizzi/state.db`, never in the repo (D4).
 
 ## 2. Surfacing: walking into a place (4.1, 4.2, 3.6)
 
@@ -97,8 +97,8 @@ Memories live in `~/.noesis/state.db`, never in the repo (D4).
 **Format:** one block, tagged so the model and the transcript reader can tell it apart from tool output:
 
 ```
-noesis memory (from earlier work in this repo):
-- Existing state.db files are never recreated: a new column needs add_column_if_missing() in open(), not just a SCHEMA edit. [m-dbc71c, path:crates/noesisd/src/store/*.rs]
+dizzi memory (from earlier work in this repo):
+- Existing state.db files are never recreated: a new column needs add_column_if_missing() in open(), not just a SCHEMA edit. [m-dbc71c, path:crates/dizzid/src/store/*.rs]
 ```
 
 When the episode loop also has a message for the call (a prediction error), that message comes first and the memory block follows.
@@ -109,11 +109,11 @@ When the episode loop also has a message for the call (a prediction error), that
 
 Slice 2 forms memories: digest, model step, checks, writing, the diff. Slice 3 adds judging surfacings, rewriting, merging, archiving, spaced verification and the weight arithmetic. Both are built.
 
-**When:** the daemon checks every 5 minutes and runs when no episode has arrived for 30 minutes and no run started in the last 20 hours. `noesis sleep` runs it on demand; `--dry-run` runs the model and the checks but writes nothing and delivers nothing.
+**When:** the daemon checks every 5 minutes and runs when no episode has arrived for 30 minutes and no run started in the last 20 hours. `dizzi sleep` runs it on demand; `--dry-run` runs the model and the checks but writes nothing and delivers nothing.
 
 **Window:** sessions since the start of the last run that completed (`ok` or `nothing`); 7 days on the first run. A failed run does not move the window, so its sessions are read again; anything it did write is then caught as a duplicate.
 
-**Sessions launched by noesis are invisible to noesis:** the sleeper runs with `NOESIS_HOOKS=off`, which turns every `noesis hook` into a no-op, so a sleep run records no episodes, gets no memories and is never gated.
+**Sessions launched by dizzi are invisible to dizzi:** the sleeper runs with `DIZZI_HOOKS=off`, which turns every `dizzi hook` into a no-op, so a sleep run records no episodes, gets no memories and is never gated.
 
 **Input:** a digest of each session since the last sleep, built deterministically by the daemon, not by a model. It holds only the moments that suggest something was worth knowing:
 
@@ -160,7 +160,7 @@ Writing:
 - An item that fails a check is dropped and listed in the diff with its reason.
 - Everything the run changes (new memories, judgments, revisions, weights and states in every repo) is written in one transaction at the end; if it fails, nothing is written and the run is `failed`.
 
-**Reshaping, deterministic** (`crates/noesis-memory/src/reshape.rs`):
+**Reshaping, deterministic** (`crates/dizzi-memory/src/reshape.rs`):
 - *Where:* only memories of repos worked in since the last sleep. Decided 2026-11-20: decaying every memory every sleep would archive a whole repo's memories after two weeks away, though none had a chance to be used.
 - *Order:* due verifiers run and weights decay before the model step, so the digest shows current states; judgments and revisions apply after it; archiving comes last.
 - *Downscaling (3.3):* each sleep multiplies the weight by `decay` (default 0.85), squared without a verifier.
@@ -171,9 +171,9 @@ Writing:
 - *What the defaults mean:* an unused sleep memory without a verifier is archived after 4 sleeps in its repo; an unused human one with weight 1 and no verifier after 8.
 
 **Reviewable output (3.5):**
-- Each run writes a memory diff (added with evidence, dropped with reasons, failures) to `~/.noesis/sleep/<date>-<run>.md` and delivers it to agent-inbox as topic `noesis-sleep` (daily cadence). Every run is delivered, including empty and failed ones, so a missing edition means sleep did not run. A delivery failure is recorded on the run, never dropped.
-- The run's digest, instructions, answer and agent log stay in `~/.noesis/sleep/<run>/<repo>/` (0600), for auditing what the model saw.
-- `noesis memory` lists, shows, rejects and adds by hand.
+- Each run writes a memory diff (added with evidence, dropped with reasons, failures) to `~/.dizzi/sleep/<date>-<run>.md` and delivers it to agent-inbox as topic `dizzi-sleep` (daily cadence). Every run is delivered, including empty and failed ones, so a missing edition means sleep did not run. A delivery failure is recorded on the run, never dropped.
+- The run's digest, instructions, answer and agent log stay in `~/.dizzi/sleep/<run>/<repo>/` (0600), for auditing what the model saw.
+- `dizzi memory` lists, shows, rejects and adds by hand.
 
 **Out of scope for item 2:**
 - recombination across episodes (3.4)
@@ -206,7 +206,7 @@ Tables in `state.db`, owned by `MemoryStore`:
 - `recall_checks` (slice 4): `memory_id`, `session_id`, `held`, `at`, one row per verifier check before surfacing, for the stale rate.
 - `sleep_runs` (slice 2): `started_at`, `finished_at`, `status`, the proposal counts, `error`, `diff_path`.
 
-The pure parts live in `crates/noesis-memory`:
+The pure parts live in `crates/dizzi-memory`:
 - place matching and selection (built)
 - reshaping arithmetic, digest building and proposal validation (slices 2-3)
 - the report's arithmetic (slice 4)
@@ -233,10 +233,10 @@ They have no IO, so the eval can replay them.
 | Precision: share of shown memories judged `used` | Sleep judgments; model-judged, so a supporting metric only |
 | Stale rate: share of recall checks that fail, and of memories rejected by the human | `surfacings`, `memories` |
 | Store size and tokens surfaced per session | `memories`, `surfacings` |
-| Proposals rejected by the human | `noesis memory reject` counts |
+| Proposals rejected by the human | `dizzi memory reject` counts |
 | Recall on seeded facts | An eval fixture: memories seeded at known places, a scripted session walking into them |
 
-All of these are printed by `noesis eval memory --days N` (built 2026-11-21).
+All of these are printed by `dizzi eval memory --days N` (built 2026-11-21).
 
 **How the comparison is computed:**
 - **The unit is a turn** (session and prompt) with at least one surfacing.
@@ -261,7 +261,7 @@ All of these are printed by `noesis eval memory --days N` (built 2026-11-21).
 
 ## 7. Ablation flags
 
-Built, in `~/.noesis/config.toml`:
+Built, in `~/.dizzi/config.toml`:
 
 ```toml
 [memory]
@@ -298,23 +298,23 @@ spaced_verification = true # 4.4: run due verifiers during sleep
 Each slice ships on its own and can be measured before the next starts:
 
 1. **Store, hand-added memories, surfacing with the withheld arm, recall checks.** Built 2026-11-19.
-   - This is a tracer bullet: it measures whether a memory at a place changes the turn, using memories the human wrote with `noesis memory add`, before any model writes one.
+   - This is a tracer bullet: it measures whether a memory at a place changes the turn, using memories the human wrote with `dizzi memory add`, before any model writes one.
 2. **Sleep forming memories.** Built 2026-11-19.
-   - Digest, model step, validation, diff to agent-inbox, `noesis memory reject`.
+   - Digest, model step, validation, diff to agent-inbox, `dizzi memory reject`.
 3. **Reshaping.** Built 2026-11-20.
    - Decay, judgments, revisions, spaced verification.
-4. **`noesis eval memory`** and the seeded-recall fixture. Built 2026-11-21.
+4. **`dizzi eval memory`** and the seeded-recall fixture. Built 2026-11-21.
 
 ## Decided
 
 - **Sleep's new memories surface before the human reviews them** (2026-11-19).
   - They start as `probation` with weight 0.3, marked unreviewed in the diff.
   - They become `active` once a surfacing is judged `used` or a verifier passes on a later sleep.
-  - `noesis memory reject` is the veto. A rejected memory never surfaces again, and its place and text are passed to later sleeps as an example of what not to propose.
+  - `dizzi memory reject` is the veto. A rejected memory never surfaces again, and its place and text are passed to later sleeps as an example of what not to propose.
   - Why: waiting for approval would make memory grow only as fast as review attention, the scarcest resource, and leave the withheld arm empty.
-- **No `noesis eval memory-baseline`** (2026-11-22).
+- **No `dizzi eval memory-baseline`** (2026-11-22).
   - It was to be the repo version of section 0's measurement, rerunnable and extended to Codex rollouts.
-  - Why dropped: section 0 already did its job, choosing place-indexed memory. A revisit rate cannot say whether memory helps; the withheld comparison in `noesis eval memory` does, and it already counts Codex surfacings.
+  - Why dropped: section 0 already did its job, choosing place-indexed memory. A revisit rate cannot say whether memory helps; the withheld comparison in `dizzi eval memory` does, and it already counts Codex surfacings.
   - Revisit if the kill criterion fires, to tell "too few places to attach" from "memories did not help".
 - **Which model runs sleep:** `codex` by default, as for the fixer, because it suits non-interactive background work. This is a config value, not a design choice.
 
