@@ -13,6 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
+use crate::api::Settings;
+use crate::header::Ledger;
+
 pub struct Transcript {
     path: PathBuf,
     file: File,
@@ -65,12 +68,22 @@ impl Transcript {
         )
     }
 
-    /// The workspace header sent with a request. A system entry, so no
-    /// reader takes it for a prompt.
-    pub fn header(&mut self, prompt_id: &str, text: &str) -> Result<()> {
+    /// What a resume needs that no message carries: the system prompt as
+    /// sent, the settings and the workspace. The first entry of a session.
+    pub fn session(&mut self, system: &str, settings: &Settings, workspace: &Path) -> Result<()> {
+        self.write(
+            json!({"type": "system", "subtype": "noesis_session", "isMeta": true,
+            "system": system, "model": settings.model, "effort": settings.effort,
+            "maxTokens": settings.max_tokens, "cwd": workspace.display().to_string()}),
+        )
+    }
+
+    /// The workspace header sent with a request, and the ledger it was
+    /// rendered from. A system entry, so no reader takes it for a prompt.
+    pub fn header(&mut self, prompt_id: &str, text: &str, ledger: &Ledger) -> Result<()> {
         self.write(
             json!({"type": "system", "subtype": "noesis_header", "isMeta": true,
-            "promptId": prompt_id, "content": text}),
+            "promptId": prompt_id, "content": text, "ledger": ledger}),
         )
     }
 

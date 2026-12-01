@@ -14,6 +14,8 @@ use crate::api::{request, supports_turn_scoped_system, Model, Settings, Usage};
 use crate::gating::OutputGate;
 use crate::harness::Harness;
 use crate::header::{self, Body, Ledger};
+use crate::history::History;
+use crate::resume::Resumed;
 use crate::sse::Shown;
 use crate::tools::{definitions, Workspace};
 use crate::transcript::Transcript;
@@ -95,10 +97,7 @@ pub struct Agent {
     pub session_id: String,
     transcript: Transcript,
     system: String,
-    messages: Vec<Value>,
-    /// tool_use ids of the last assistant message that got no result,
-    /// answered first in the next user message.
-    unanswered: Vec<String>,
+    history: History,
     pub total: Usage,
     out: Box<dyn Write + Send>,
     /// What the workspace header is rendered from.
@@ -155,7 +154,7 @@ impl Agent {
         out: Box<dyn Write + Send>,
     ) -> Result<Self> {
         let session_id = uuid::Uuid::new_v4().to_string();
-        let transcript = Transcript::create(transcript_dir, &session_id)?;
+        let mut transcript = Transcript::create(transcript_dir, &session_id)?;
         let context = harness.session_start(&SessionStarted {
             session_id: session_id.clone(),
             cwd: Some(workspace.root.display().to_string()),
@@ -173,6 +172,8 @@ impl Agent {
             system.push_str("\n\n");
             system.push_str(&c);
         }
+        transcript.session(&system, &settings, &workspace.root)?;
+        let history = History::new(supports_turn_scoped_system(&settings.model));
         Ok(Self {
             model,
             harness,
@@ -181,11 +182,49 @@ impl Agent {
             session_id,
             transcript,
             system,
-            messages: Vec::new(),
-            unanswered: Vec::new(),
+            history,
             total: Usage::default(),
             out,
             ledger: Ledger::default(),
+            header: true,
+            gate: OutputGate::default(),
+            gating: true,
+        })
+    }
+
+    /// Continues a session from its transcript (`noesis run --resume`):
+    /// the same id, system prompt and history, appending to the same file.
+    /// noesisd is not told the session started again, since its context is
+    /// already in the recorded system prompt. The output gate starts empty,
+    /// so a file read before the resume is shown whole once more.
+    pub fn resume(
+        model: Arc<dyn Model>,
+        harness: Arc<dyn Harness>,
+        workspace: Workspace,
+        r: Resumed,
+        transcript_dir: &std::path::Path,
+        out: Box<dyn Write + Send>,
+    ) -> Result<Self> {
+        if std::path::Path::new(&r.cwd) != workspace.root {
+            anyhow::bail!(
+                "session {} ran in {}; resume it from there",
+                r.session_id,
+                r.cwd
+            );
+        }
+        let transcript = Transcript::create(transcript_dir, &r.session_id)?;
+        Ok(Self {
+            model,
+            harness,
+            workspace,
+            settings: r.settings,
+            session_id: r.session_id,
+            transcript,
+            system: r.system,
+            history: r.history,
+            total: r.total,
+            out,
+            ledger: r.ledger,
             header: true,
             gate: OutputGate::default(),
             gating: true,
@@ -202,47 +241,14 @@ impl Agent {
         let _ = self.out.flush();
     }
 
-    /// Results for tool calls the model made but that never ran.
-    fn take_unanswered(&mut self, why: &str) -> Vec<Value> {
-        self.unanswered
-            .drain(..)
-            .map(|id| json!({"type": "tool_result", "tool_use_id": id, "content": why, "is_error": true}))
-            .collect()
+    fn push_human(&mut self, prompt_id: &str, text: &str) -> Result<()> {
+        self.history.human(text);
+        self.transcript.human(prompt_id, text)
     }
 
-    fn push_user(
-        &mut self,
-        prompt_id: &str,
-        mut content: Vec<Value>,
-        human: Option<&str>,
-    ) -> Result<()> {
-        // A header no response followed (its request failed): a system
-        // message cannot be followed by a user message, and no thinking was
-        // made with it in view, so it goes.
-        if self.messages.last().is_some_and(|m| m["role"] == "system") {
-            self.messages.pop();
-        }
-        let mut blocks = self.take_unanswered("not run: the turn ended before this call ran");
-        blocks.append(&mut content);
-        match human {
-            Some(text) if blocks.is_empty() => {
-                self.transcript.human(prompt_id, text)?;
-                self.messages.push(json!({"role": "user", "content": text}));
-            }
-            Some(text) => {
-                // Unanswered calls first, then the prompt.
-                self.transcript.human(prompt_id, text)?;
-                blocks.push(json!({"type": "text", "text": text}));
-                self.messages
-                    .push(json!({"role": "user", "content": blocks}));
-            }
-            None => {
-                let c = Value::Array(blocks);
-                self.transcript.meta(prompt_id, &c)?;
-                self.messages.push(json!({"role": "user", "content": c}));
-            }
-        }
-        Ok(())
+    fn push_meta(&mut self, prompt_id: &str, content: Vec<Value>) -> Result<()> {
+        let sent = self.history.meta(content);
+        self.transcript.meta(prompt_id, &sent)
     }
 
     /// The workspace header for the next request: a turn-scoped system
@@ -252,22 +258,8 @@ impl Agent {
     fn push_header(&mut self, prompt_id: &str) -> Result<()> {
         let body = Body::gather(&self.workspace.root, self.workspace.sandbox);
         let text = header::render(&self.ledger, &body);
-        self.transcript.header(prompt_id, &text)?;
-        if supports_turn_scoped_system(&self.settings.model) {
-            self.messages
-                .push(json!({"role": "system", "clear_at": "next_user_message", "content": text}));
-            return Ok(());
-        }
-        let Some(last) = self.messages.last_mut().filter(|m| m["role"] == "user") else {
-            anyhow::bail!("the workspace header must follow a user message");
-        };
-        if let Some(t) = last["content"].as_str().map(str::to_string) {
-            last["content"] = json!([{"type": "text", "text": t}]);
-        }
-        if let Some(blocks) = last["content"].as_array_mut() {
-            blocks.push(json!({"type": "text", "text": text}));
-        }
-        Ok(())
+        self.history.header(&text)?;
+        self.transcript.header(prompt_id, &text, &self.ledger)
     }
 
     /// Runs one turn to its end.
@@ -280,12 +272,10 @@ impl Agent {
             Origin::Review => self.ledger.review_turn(),
         }
         match origin {
-            Origin::Human => self.push_user(&prompt_id, vec![], Some(input))?,
-            Origin::Review => self.push_user(
-                &prompt_id,
-                vec![json!({"type": "text", "text": input})],
-                None,
-            )?,
+            Origin::Human => self.push_human(&prompt_id, input)?,
+            Origin::Review => {
+                self.push_meta(&prompt_id, vec![json!({"type": "text", "text": input})])?
+            }
         }
         let mut usage = Usage::default();
         let mut gate_blocks = 0;
@@ -295,7 +285,12 @@ impl Agent {
             if self.header {
                 self.push_header(&prompt_id)?;
             }
-            let body = request(&self.settings, &self.system, &tools, &self.messages);
+            let body = request(
+                &self.settings,
+                &self.system,
+                &tools,
+                self.history.messages(),
+            );
             let model = self.model.clone();
             let out = &mut self.out;
             let mut open_line = false;
@@ -311,13 +306,8 @@ impl Agent {
             let content = resp["content"].clone();
             let blocks = content.as_array().cloned().unwrap_or_default();
             self.transcript.assistant(&prompt_id, &resp)?;
-            self.messages
-                .push(json!({"role": "assistant", "content": content}));
+            self.history.assistant(content);
             let calls: Vec<&Value> = blocks.iter().filter(|b| b["type"] == "tool_use").collect();
-            self.unanswered = calls
-                .iter()
-                .filter_map(|b| b["id"].as_str().map(str::to_string))
-                .collect();
             let stop = resp["stop_reason"].as_str().unwrap_or("").to_string();
             let text: String = blocks
                 .iter()
@@ -334,18 +324,21 @@ impl Agent {
                         results.push(r);
                         notes.extend(note);
                     }
-                    self.unanswered.clear();
                     for n in notes {
                         results.push(json!({"type": "text", "text": n}));
                     }
-                    self.push_user(&prompt_id, results, None)?;
+                    self.push_meta(&prompt_id, results)?;
                 }
                 "max_tokens" if !calls.is_empty() => {
                     // A call cut off mid-input is never run.
-                    let results = self.take_unanswered(
-                        "not run: your output hit max_tokens before this call was complete; make the call again in smaller steps",
-                    );
-                    self.push_user(&prompt_id, results, None)?;
+                    let results = self
+                        .history
+                        .unanswered()
+                        .into_iter()
+                        .map(|id| json!({"type": "tool_result", "tool_use_id": id, "is_error": true,
+                            "content": "not run: your output hit max_tokens before this call was complete; make the call again in smaller steps"}))
+                        .collect();
+                    self.push_meta(&prompt_id, results)?;
                 }
                 "refusal" => {
                     self.say("noesis: the model declined this request (refusal); its tool calls were not run.");
@@ -370,10 +363,9 @@ impl Agent {
                             gate_blocks += 1;
                             self.say(&format!("noesis gate: {r}"));
                             stop_hook_active = true;
-                            self.push_user(
+                            self.push_meta(
                                 &prompt_id,
                                 vec![json!({"type": "text", "text": format!("Stop hook feedback (noesis evidence gate): {r}")})],
-                                None,
                             )?;
                         }
                         _ => {
@@ -579,6 +571,14 @@ mod tests {
     }
 
     fn agent(model: Arc<Scripted>, harness: Arc<Recorder>) -> (tempfile::TempDir, Agent) {
+        agent_with(model, harness, Settings::default())
+    }
+
+    fn agent_with(
+        model: Arc<Scripted>,
+        harness: Arc<Recorder>,
+        settings: Settings,
+    ) -> (tempfile::TempDir, Agent) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("repo")).unwrap();
         let ws = Workspace::new(&dir.path().join("repo"), false).unwrap();
@@ -586,7 +586,7 @@ mod tests {
             model,
             harness,
             ws,
-            Settings::default(),
+            settings,
             &dir.path().join("t"),
             Box::new(std::io::sink()),
         )
@@ -788,8 +788,11 @@ mod tests {
             "end_turn",
             json!([{"type": "text", "text": "ok"}]),
         )]);
-        let (_d, mut a) = agent(model.clone(), Arc::new(Recorder::default()));
-        a.settings.model = "claude-sonnet-5".into();
+        let sonnet = Settings {
+            model: "claude-sonnet-5".into(),
+            ..Settings::default()
+        };
+        let (_d, mut a) = agent_with(model.clone(), Arc::new(Recorder::default()), sonnet);
         a.turn("hello", Origin::Human).unwrap();
         let seen = model.seen.lock().unwrap();
         let msgs = seen[0]["messages"].as_array().unwrap();
@@ -922,5 +925,101 @@ mod tests {
             .system
             .contains("The repository's instructions for agents (AGENTS.md):\n\nUse uv."));
         a.turn("hi", Origin::Human).unwrap();
+    }
+
+    /// A session resumed from its transcript sends, byte for byte, the
+    /// request the original would have sent next: tool results, a refused
+    /// call answered by a review's wake, and the headers all replay.
+    fn resumed_request_matches(settings: Settings) {
+        let model = Scripted::new(vec![
+            reply(
+                "tool_use",
+                json!([{"type": "thinking", "thinking": "", "signature": "sig-1"},
+                    {"type": "tool_use", "id": "t1", "name": "write_file",
+                    "input": {"path": "src/lib.rs", "content": "pub fn f() {}\n"}}]),
+            ),
+            reply("end_turn", json!([{"type": "text", "text": "Done."}])),
+            reply(
+                "refusal",
+                json!([{"type": "tool_use", "id": "t2", "name": "bash",
+                "input": {"command": "touch x", "timeout_secs": null}}]),
+            ),
+            reply("end_turn", json!([{"type": "text", "text": "Reviewed."}])),
+            reply("end_turn", json!([{"type": "text", "text": "Third."}])),
+        ]);
+        let (dir, mut a) = agent_with(model.clone(), Arc::new(Recorder::default()), settings);
+        a.turn("add f", Origin::Human).unwrap();
+        a.turn("now g", Origin::Human).unwrap();
+        a.turn("a finding", Origin::Review).unwrap();
+
+        let text = std::fs::read_to_string(a.transcript_path()).unwrap();
+        let r = crate::resume::replay(&text).unwrap();
+        assert_eq!((r.prompts, r.last_prompt.as_deref()), (2, Some("now g")));
+        let resumed_model = Scripted::new(vec![reply(
+            "end_turn",
+            json!([{"type": "text", "text": "Third."}]),
+        )]);
+        let ws = Workspace::new(&a.workspace.root, false).unwrap();
+        let mut b = Agent::resume(
+            resumed_model.clone(),
+            Arc::new(Recorder::default()),
+            ws,
+            r,
+            &dir.path().join("t"),
+            Box::new(std::io::sink()),
+        )
+        .unwrap();
+        assert_eq!(b.session_id, a.session_id);
+        assert_eq!(b.history, a.history);
+        assert_eq!(b.ledger, a.ledger);
+        assert_eq!(b.total, a.total);
+        assert_eq!(b.system, a.system);
+
+        b.turn("third", Origin::Human).unwrap();
+        a.turn("third", Origin::Human).unwrap();
+        let original = model.seen.lock().unwrap().last().unwrap().to_string();
+        let resumed = resumed_model.seen.lock().unwrap()[0].to_string();
+        assert_eq!(resumed, original);
+        // The refused call was answered before the review's findings.
+        assert!(original.contains(crate::history::NOT_RUN));
+    }
+
+    #[test]
+    fn a_resumed_session_sends_what_the_original_would_have() {
+        resumed_request_matches(Settings::default());
+    }
+
+    #[test]
+    fn a_resumed_session_matches_without_turn_scoped_headers() {
+        resumed_request_matches(Settings {
+            model: "claude-sonnet-5".into(),
+            ..Settings::default()
+        });
+    }
+
+    #[test]
+    fn a_session_resumes_only_in_its_own_workspace() {
+        let model = Scripted::new(vec![reply(
+            "end_turn",
+            json!([{"type": "text", "text": "ok"}]),
+        )]);
+        let (dir, mut a) = agent(model.clone(), Arc::new(Recorder::default()));
+        a.turn("hi", Origin::Human).unwrap();
+        let r =
+            crate::resume::replay(&std::fs::read_to_string(a.transcript_path()).unwrap()).unwrap();
+        std::fs::create_dir_all(dir.path().join("other")).unwrap();
+        let ws = Workspace::new(&dir.path().join("other"), false).unwrap();
+        let e = Agent::resume(
+            model,
+            Arc::new(Recorder::default()),
+            ws,
+            r,
+            &dir.path().join("t"),
+            Box::new(std::io::sink()),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(e.contains("resume it from there"), "{e}");
     }
 }

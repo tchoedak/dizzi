@@ -23,7 +23,11 @@ const MAX_WAKES: usize = 3;
 
 pub struct RunArgs {
     pub prompt: Option<String>,
-    pub settings: Settings,
+    /// A session id, or "" for the newest in this workspace.
+    pub resume: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub max_tokens: Option<u32>,
     pub sandbox: bool,
     pub daemon: bool,
     pub review: bool,
@@ -85,23 +89,126 @@ pub fn gate_line(s: &GateStats) -> Option<String> {
     })
 }
 
+/// The settings for this run: the flags given, else a resumed session's,
+/// else the defaults. A resumed session keeps its model, since its thinking
+/// blocks and its headers' shape belong to that model.
+pub fn settings_for(
+    recorded: Option<&Settings>,
+    model: Option<String>,
+    effort: Option<String>,
+    max_tokens: Option<u32>,
+) -> Result<Settings> {
+    let base = recorded.cloned().unwrap_or_default();
+    if let (Some(r), Some(m)) = (recorded, &model) {
+        if *m != r.model {
+            anyhow::bail!(
+                "the session ran on {}; resuming it on {m} would drop its thinking",
+                r.model
+            );
+        }
+    }
+    Ok(Settings {
+        model: model.unwrap_or(base.model),
+        effort: effort.unwrap_or(base.effort),
+        max_tokens: max_tokens.unwrap_or(base.max_tokens),
+    })
+}
+
+/// The newest session that ran in `root`, by its transcript's change time.
+pub fn newest_session(sessions: &Path, root: &Path) -> Result<String> {
+    let mut found: Option<(std::time::SystemTime, String)> = None;
+    let entries = match std::fs::read_dir(sessions) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!("no noesis run session to resume in {}", root.display())
+        }
+        Err(e) => return Err(e).with_context(|| format!("read {}", sessions.display())),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().map_or(true, |x| x != "jsonl") {
+            continue;
+        }
+        let file =
+            std::fs::File::open(&path).with_context(|| format!("open {}", path.display()))?;
+        let mut first = String::new();
+        std::io::BufReader::new(file)
+            .read_line(&mut first)
+            .with_context(|| format!("read {}", path.display()))?;
+        let Some((id, cwd)) = noesis_loop::resume::session_line(&first) else {
+            continue;
+        };
+        if Path::new(&cwd) != root {
+            continue;
+        }
+        let modified = std::fs::metadata(&path)?.modified()?;
+        if found.as_ref().map_or(true, |(t, _)| modified > *t) {
+            found = Some((modified, id));
+        }
+    }
+    found
+        .map(|(_, id)| id)
+        .ok_or_else(|| anyhow::anyhow!("no noesis run session to resume in {}", root.display()))
+}
+
 pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     let cwd = std::env::current_dir().context("current directory")?;
     let workspace = Workspace::new(&workspace_root(&cwd), args.sandbox)?;
+    let sessions = home.join("sessions");
+    let resumed = match &args.resume {
+        None => None,
+        Some(id) => {
+            let id = if id.is_empty() {
+                newest_session(&sessions, &workspace.root)?
+            } else {
+                id.clone()
+            };
+            let path = sessions.join(format!("{id}.jsonl"));
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("read {}", path.display()))?;
+            Some(
+                noesis_loop::resume::replay(&text)
+                    .with_context(|| format!("resume {}", path.display()))?,
+            )
+        }
+    };
+    let settings = settings_for(
+        resumed.as_ref().map(|r| &r.settings),
+        args.model,
+        args.effort,
+        args.max_tokens,
+    )?;
     let model = Arc::new(Anthropic::from_env()?);
     let harness: Arc<dyn Harness> = if args.daemon {
         Arc::new(Daemon::new(DaemonClient::new(socket)))
     } else {
         Arc::new(Detached)
     };
-    let mut agent = Agent::new(
-        model,
-        harness,
-        workspace,
-        args.settings.clone(),
-        &home.join("sessions"),
-        Box::new(std::io::stdout()),
-    )?;
+    let out = Box::new(std::io::stdout());
+    let mut agent = match resumed {
+        None => Agent::new(model, harness, workspace, settings, &sessions, out)?,
+        Some(mut r) => {
+            let note = format!(
+                "resumed session {}: {} prompts so far, last: {}",
+                r.session_id,
+                r.prompts,
+                r.last_prompt.as_deref().map_or("(none)".into(), |p| {
+                    let p: String = p
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(100)
+                        .collect();
+                    format!("{p:?}")
+                })
+            );
+            r.settings = settings;
+            let a = Agent::resume(model, harness, workspace, r, &sessions, out)?;
+            eprintln!("{note}");
+            a
+        }
+    };
     agent.header = args.header;
     agent.gating = args.gating;
     eprintln!(
@@ -268,5 +375,62 @@ mod tests {
         let line = cost_line(&turn, &total, "claude-opus-5-5");
         assert!(line.contains("· ~$0.01 |"), "{line}");
         assert!(line.ends_with("| session ~$1.80]"), "{line}");
+    }
+
+    #[test]
+    fn a_resumed_session_keeps_its_settings_unless_given_and_never_its_model() {
+        let recorded = Settings {
+            model: "claude-sonnet-5-5".into(),
+            effort: "low".into(),
+            max_tokens: 8000,
+        };
+        let s = settings_for(Some(&recorded), None, Some("max".into()), None).unwrap();
+        assert_eq!(
+            (s.model.as_str(), s.effort.as_str(), s.max_tokens),
+            ("claude-sonnet-5-5", "max", 8000)
+        );
+        let same = settings_for(
+            Some(&recorded),
+            Some("claude-sonnet-5-5".into()),
+            None,
+            None,
+        );
+        assert!(same.is_ok());
+        let e = settings_for(Some(&recorded), Some("claude-opus-5-5".into()), None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("would drop its thinking"), "{e}");
+        assert_eq!(
+            settings_for(None, None, None, None).unwrap(),
+            Settings::default()
+        );
+    }
+
+    #[test]
+    fn the_newest_session_is_the_newest_in_this_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = |id: &str, cwd: &str| {
+            format!(
+                r#"{{"type":"system","subtype":"noesis_session","sessionId":"{id}","cwd":"{cwd}"}}"#
+            ) + "\n"
+        };
+        let at = |name: &str, body: String, secs: u64| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+        at("a.jsonl", line("a", "/w"), 100);
+        at("b.jsonl", line("b", "/w"), 200);
+        at("c.jsonl", line("c", "/other"), 300);
+        at("old.jsonl", "{\"type\":\"user\"}\n".into(), 400);
+        assert_eq!(newest_session(dir.path(), Path::new("/w")).unwrap(), "b");
+        assert!(newest_session(dir.path(), Path::new("/none")).is_err());
+        assert!(newest_session(&dir.path().join("missing"), Path::new("/w")).is_err());
     }
 }

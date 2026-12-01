@@ -13,6 +13,7 @@ use std::process::Command;
 
 use noesis_episodes::evidence::{is_code_edit, verification_class};
 use noesis_episodes::observe::{verification_outcome, Outcome};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The header's hard cap in characters (1.4): items are cut to fit, never
@@ -24,7 +25,7 @@ const CHECK_CHARS: usize = 80;
 const FILES_SHOWN: usize = 8;
 
 /// How the last check ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CheckResult {
     Passed,
     Failed(Option<i32>),
@@ -33,7 +34,7 @@ pub enum CheckResult {
     Unclear,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Check {
     pub command: String,
     pub result: CheckResult,
@@ -41,8 +42,9 @@ pub struct Check {
     pub step: u32,
 }
 
-/// What the loop has seen this session.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// What the loop has seen this session. Each header entry in the transcript
+/// carries it, so a resumed session renders the header it would have.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ledger {
     /// The session's first human prompt.
     pub session_goal: Option<String>,

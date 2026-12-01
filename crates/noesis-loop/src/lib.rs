@@ -7,6 +7,8 @@ pub mod api;
 pub mod gating;
 pub mod harness;
 pub mod header;
+pub mod history;
+pub mod resume;
 pub mod sse;
 pub mod tools;
 pub mod transcript;

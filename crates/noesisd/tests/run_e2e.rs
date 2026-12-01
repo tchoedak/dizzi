@@ -482,3 +482,77 @@ fn a_stream_that_breaks_is_sent_again_and_only_the_whole_answer_is_kept() {
         .count();
     assert_eq!(assistants, 1);
 }
+
+#[test]
+fn a_resumed_session_extends_the_last_request_byte_for_byte() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("h");
+    fs::create_dir_all(&home).unwrap();
+    let (url, seen) = stub(vec![
+        reply(
+            "tool_use",
+            json!([{"type": "thinking", "thinking": "", "signature": "sig-1"},
+                {"type": "tool_use", "id": "t1", "name": "bash",
+                "input": {"command": "echo hi", "timeout_secs": null, "full_output": null}}]),
+        ),
+        reply("end_turn", json!([{"type": "text", "text": "Said hi."}])),
+        reply("end_turn", json!([{"type": "text", "text": "Second."}])),
+    ]);
+    let noesis = |args: &[&str]| {
+        Command::new(noesis_bin())
+            .args(["run", "--no-sandbox", "--no-daemon", "--no-review"])
+            .args(args)
+            .current_dir(tmp.path())
+            .env("NOESIS_HOME", &home)
+            .env("ANTHROPIC_BASE_URL", &url)
+            .env("ANTHROPIC_API_KEY", format!("test-{}", "key"))
+            .output()
+            .unwrap()
+    };
+    let ok = |out: &std::process::Output| {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    ok(&noesis(&["-p", "say hi", "--effort", "low"]));
+
+    // Another model would invalidate the session's thinking: refused
+    // before any request.
+    let other = noesis(&["--resume", "-p", "x", "--model", "claude-sonnet-5-5"]);
+    assert!(!other.status.success());
+    assert!(String::from_utf8_lossy(&other.stderr).contains("would drop its thinking"));
+    assert_eq!(seen.lock().unwrap().len(), 2);
+
+    let out = noesis(&["--resume", "-p", "now say bye"]);
+    ok(&out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("1 prompts so far, last: \"say hi\""),
+        "{stderr}"
+    );
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    let (last, resumed) = (&seen[1].1, &seen[2].1);
+    assert_eq!(resumed["system"], last["system"]);
+    assert_eq!(resumed["output_config"]["effort"], "low");
+    let before = last["messages"].as_array().unwrap();
+    let after = resumed["messages"].as_array().unwrap();
+    // The resumed request is the last one, then the answer to it, the new
+    // prompt and a fresh header.
+    assert_eq!(
+        serde_json::to_string(&after[..before.len()]).unwrap(),
+        serde_json::to_string(before).unwrap()
+    );
+    assert_eq!(after[before.len()]["content"][0]["text"], "Said hi.");
+    assert_eq!(after[before.len() + 1]["content"], "now say bye");
+    let header = after.last().unwrap()["content"].as_str().unwrap();
+    assert!(
+        header.contains("goal: now say bye") && header.contains("turn 2 · request 3"),
+        "{header}"
+    );
+    // One session, one transcript.
+    assert_eq!(fs::read_dir(home.join("sessions")).unwrap().count(), 1);
+}

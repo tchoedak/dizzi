@@ -63,13 +63,20 @@ enum Cmd {
         /// Run this one prompt, then exit.
         #[arg(short = 'p', long)]
         prompt: Option<String>,
-        #[arg(long, default_value = noesis_loop::api::DEFAULT_MODEL)]
-        model: String,
-        /// low, medium, high, xhigh or max.
-        #[arg(long, default_value = noesis_loop::api::DEFAULT_EFFORT)]
-        effort: String,
-        #[arg(long, default_value_t = noesis_loop::api::DEFAULT_MAX_TOKENS)]
-        max_tokens: u32,
+        /// Continue a session: this id, or without one the newest session
+        /// in this workspace. Its model, effort and max tokens carry over
+        /// unless given; a different model is refused.
+        #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "SESSION")]
+        resume: Option<String>,
+        /// [default: claude-opus-5-5]
+        #[arg(long)]
+        model: Option<String>,
+        /// low, medium, high, xhigh or max. [default: high]
+        #[arg(long)]
+        effort: Option<String>,
+        /// [default: 64000]
+        #[arg(long)]
+        max_tokens: Option<u32>,
         /// Run shell commands unconfined (required off macOS).
         #[arg(long)]
         no_sandbox: bool,
@@ -323,6 +330,7 @@ fn main() -> ExitCode {
         Cmd::Later { action } => run_later(action),
         Cmd::Run {
             prompt,
+            resume,
             model,
             effort,
             max_tokens,
@@ -333,11 +341,10 @@ fn main() -> ExitCode {
             no_gating,
         } => run_agent(run::RunArgs {
             prompt,
-            settings: noesis_loop::api::Settings {
-                model,
-                effort,
-                max_tokens,
-            },
+            resume,
+            model,
+            effort,
+            max_tokens,
             sandbox: !no_sandbox,
             daemon: !no_daemon,
             review: !no_review && !no_daemon,
@@ -661,10 +668,11 @@ fn run_bench(action: BenchCmd) -> Result<ExitCode> {
 }
 
 fn run_agent(args: run::RunArgs) -> Result<ExitCode> {
-    if !matches!(
-        args.settings.effort.as_str(),
-        "low" | "medium" | "high" | "xhigh" | "max"
-    ) {
+    if args
+        .effort
+        .as_deref()
+        .is_some_and(|e| !matches!(e, "low" | "medium" | "high" | "xhigh" | "max"))
+    {
         bail!("--effort must be low, medium, high, xhigh or max");
     }
     let home = paths::noesis_home()?;
