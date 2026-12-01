@@ -339,8 +339,8 @@ purpose: Sole caller of LLM APIs behind one provider trait (D5).
 does: messages, tools, streaming; token and cost accounting
 effects: HTTPS to Anthropic and OpenAI
 fails: errors mapped to ModelError {rate_limit, auth, overload, invalid}; retries bounded and logged
-paths: crates/dizzi-loop/src/api.rs; crates/dizzi-loop/src/sse.rs
-notes: Built 2026-11-24: the Anthropic Messages API over raw HTTP behind the Model trait; OpenAI not yet (D5). Streams since 2026-11-30: dizzi_loop::sse assembles the events into the non-streaming message (pure); a broken stream resends the request.
+paths: crates/dizzi-loop/src/api.rs; crates/dizzi-loop/src/anthropic.rs; crates/dizzi-loop/src/sse.rs
+notes: Built 2026-11-24: the Anthropic Messages API over raw HTTP behind the Model trait; OpenAI not yet (D5). Streams since 2026-11-30: dizzi_loop::sse assembles the events into the non-streaming message (pure); a broken stream resends the request. Provider-neutral since 2026-12-01: Model::send takes a Request; Settings carries Provider, model, Effort; Provider::caps gives per-model Caps. History stays in the Messages API's block shape; each provider translates at its edge (anthropic.rs).
 
 ## HostEventContract [Contract] (proposed)
 group: contracts

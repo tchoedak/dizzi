@@ -1,8 +1,9 @@
-//! Dizzi's own agent loop (D3 Phase 2, tracer bullet): a Messages API
-//! client, four local tools behind a sandbox and the API's web tools, a Claude Code-shaped transcript, and
+//! Dizzi's own agent loop (D3 Phase 2, tracer bullet): a provider-neutral
+//! model layer with an Anthropic Messages API client, four local tools behind a sandbox and the API's web tools, a Claude Code-shaped transcript, and
 //! the loop, wired to dizzid with the same RPCs the hooks send.
 
 pub mod agent;
+pub mod anthropic;
 pub mod api;
 pub mod gating;
 pub mod harness;

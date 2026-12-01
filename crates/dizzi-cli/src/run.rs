@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use dizzi_client::DaemonClient;
 use dizzi_loop::agent::{Agent, Origin, TurnEnd};
-use dizzi_loop::api::{supports_web, Anthropic, Settings, Usage};
+use dizzi_loop::anthropic::Anthropic;
+use dizzi_loop::api::{parse_model, Effort, Model, Provider, Settings, Usage};
 use dizzi_loop::gating::GateStats;
 use dizzi_loop::harness::{Daemon, Detached, Harness};
 use dizzi_loop::tools::Workspace;
@@ -36,8 +37,9 @@ pub struct RunArgs {
     pub prompt: Option<String>,
     /// A session id, or "" for the newest in this workspace.
     pub resume: Option<String>,
+    /// `provider:model`, or a bare Anthropic model name.
     pub model: Option<String>,
-    pub effort: Option<String>,
+    pub effort: Option<Effort>,
     pub max_tokens: Option<u32>,
     pub sandbox: bool,
     pub daemon: bool,
@@ -274,16 +276,23 @@ pub fn gate_line(s: &GateStats) -> Option<String> {
 pub fn settings_for(
     recorded: Option<&Settings>,
     model: Option<String>,
-    effort: Option<String>,
+    effort: Option<Effort>,
     max_tokens: Option<u32>,
     web: bool,
 ) -> Result<Settings> {
     let base = recorded.cloned().unwrap_or_default();
-    if let (Some(r), Some(m)) = (recorded, &model) {
-        if *m != r.model {
+    let model = model.as_deref().map(parse_model).transpose()?;
+    if let (Some(r), Some((p, m))) = (recorded, &model) {
+        if (*p, m.as_str()) != (r.provider, r.model.as_str()) {
             anyhow::bail!(
-                "the session ran on {}; resuming it on {m} would drop its thinking",
-                r.model
+                "the session ran on {}; resuming it on {} would drop its thinking",
+                r.model_label(),
+                Settings {
+                    provider: *p,
+                    model: m.clone(),
+                    ..base.clone()
+                }
+                .model_label()
             );
         }
     }
@@ -292,12 +301,13 @@ pub fn settings_for(
             "the session ran with the web tools; resuming it without them would drop its thinking"
         );
     }
-    let model = model.unwrap_or(base.model);
+    let (provider, model) = model.unwrap_or((base.provider, base.model));
     let web = match recorded {
         Some(r) => r.web,
-        None => web && supports_web(&model),
+        None => web && provider.caps(&model).web,
     };
     Ok(Settings {
+        provider,
         model,
         effort: effort.unwrap_or(base.effort),
         max_tokens: max_tokens.unwrap_or(base.max_tokens),
@@ -380,7 +390,9 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         args.max_tokens,
         args.web,
     )?;
-    let model = Arc::new(Anthropic::from_env()?);
+    let model: Arc<dyn Model> = match settings.provider {
+        Provider::Anthropic => Arc::new(Anthropic::from_env()?),
+    };
     let harness: Arc<dyn Harness> = if args.daemon {
         Arc::new(Daemon::new(DaemonClient::new(socket)))
     } else {
@@ -433,8 +445,8 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     });
     let web = if agent.settings.web {
         "on".to_string()
-    } else if args.web && !supports_web(&agent.settings.model) {
-        format!("off (not on {})", agent.settings.model)
+    } else if args.web && !agent.settings.caps().web {
+        format!("off (not on {})", agent.settings.model_label())
     } else {
         "off".to_string()
     };
@@ -449,7 +461,7 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
             Style::Dim,
             format!(
                 " · {} · effort {} · sandbox {}",
-                agent.settings.model,
+                agent.settings.model_label(),
                 agent.settings.effort,
                 if args.sandbox { "on" } else { "OFF" },
             ),
@@ -742,26 +754,26 @@ mod tests {
     #[test]
     fn a_resumed_session_keeps_its_settings_unless_given_and_never_its_model() {
         let recorded = Settings {
+            provider: Provider::Anthropic,
             model: "claude-sonnet-5-5".into(),
-            effort: "low".into(),
+            effort: Effort::Low,
             max_tokens: 8000,
             web: false,
         };
         // A session that ran without the web tools keeps running without.
-        let s = settings_for(Some(&recorded), None, Some("max".into()), None, true).unwrap();
+        let s = settings_for(Some(&recorded), None, Some(Effort::Max), None, true).unwrap();
         assert!(!s.web);
         assert_eq!(
-            (s.model.as_str(), s.effort.as_str(), s.max_tokens),
-            ("claude-sonnet-5-5", "max", 8000)
+            (s.model.as_str(), s.effort, s.max_tokens),
+            ("claude-sonnet-5-5", Effort::Max, 8000)
         );
-        let same = settings_for(
-            Some(&recorded),
-            Some("claude-sonnet-5-5".into()),
-            None,
-            None,
-            true,
-        );
-        assert!(same.is_ok());
+        for same in ["claude-sonnet-5-5", "anthropic:claude-sonnet-5-5"] {
+            assert!(settings_for(Some(&recorded), Some(same.into()), None, None, true).is_ok());
+        }
+        let e = settings_for(None, Some("nope:m".into()), None, None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("unknown provider"), "{e}");
         let e = settings_for(
             Some(&recorded),
             Some("claude-opus-5-5".into()),
