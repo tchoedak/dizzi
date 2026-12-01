@@ -44,6 +44,10 @@ pub struct Settings {
     pub model: String,
     pub effort: String,
     pub max_tokens: u32,
+    /// The server-side web tools (search and fetch) are offered. Part of
+    /// the tool list, so fixed for a session: changing it would drop the
+    /// session's thinking.
+    pub web: bool,
 }
 
 impl Default for Settings {
@@ -52,8 +56,37 @@ impl Default for Settings {
             model: DEFAULT_MODEL.into(),
             effort: DEFAULT_EFFORT.into(),
             max_tokens: DEFAULT_MAX_TOKENS,
+            web: true,
         }
     }
+}
+
+/// Models with the `_20260209` web tools, which filter what they fetch with
+/// code before it enters the context (dynamic filtering).
+pub fn supports_web(model: &str) -> bool {
+    matches!(
+        model,
+        "claude-fable-5-2"
+            | "claude-fable-5-1"
+            | "claude-fable-5"
+            | "claude-opus-5-5"
+            | "claude-opus-5"
+            | "claude-opus-4-8"
+            | "claude-opus-4-7"
+            | "claude-opus-4-6"
+            | "claude-sonnet-5-5"
+            | "claude-sonnet-5"
+            | "claude-sonnet-4-6"
+    )
+}
+
+/// The server-side web tools: the API runs them and returns their results
+/// in the response, so nothing local executes.
+pub fn web_tools() -> [Value; 2] {
+    [
+        json!({"type": "web_search_20260209", "name": "web_search"}),
+        json!({"type": "web_fetch_20260209", "name": "web_fetch"}),
+    ]
 }
 
 /// Models that accept `fallbacks: "default"`.
@@ -241,6 +274,8 @@ pub struct Usage {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    /// Server-side web searches, billed apart from tokens.
+    pub web_searches: u64,
 }
 
 impl Usage {
@@ -252,7 +287,30 @@ impl Usage {
             output: n("output_tokens"),
             cache_read: n("cache_read_input_tokens"),
             cache_write: n("cache_creation_input_tokens"),
+            web_searches: u["server_tool_use"]["web_search_requests"]
+                .as_u64()
+                .unwrap_or(0),
         }
+    }
+
+    /// The context the response was made with: the input of its last
+    /// sampling pass. When the API ran its own tool loop (web search), the
+    /// top-level counts are summed over every pass, which is right for the
+    /// bill but would overstate the context several times.
+    pub fn context_of(response: &Value) -> u64 {
+        let u = &response["usage"];
+        let last = u["iterations"]
+            .as_array()
+            .and_then(|i| i.last())
+            .unwrap_or(u);
+        [
+            "input_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        ]
+        .iter()
+        .map(|k| last[*k].as_u64().unwrap_or(0))
+        .sum()
     }
 
     pub fn add(&mut self, o: Usage) {
@@ -260,11 +318,13 @@ impl Usage {
         self.output += o.output;
         self.cache_read += o.cache_read;
         self.cache_write += o.cache_write;
+        self.web_searches += o.web_searches;
     }
 
     /// US dollars at first-party list prices (input, output, cache read per
-    /// million tokens; cache writes at 1.25x input). `None` for a model
-    /// whose price is not listed here.
+    /// million tokens; cache writes at 1.25x input). Tokens only: web
+    /// searches are counted, not priced. `None` for a model whose price is
+    /// not listed here.
     pub fn dollars(&self, model: &str) -> Option<f64> {
         let (i, o, r) = match model {
             "claude-opus-5-5" => (4.0, 20.0, 0.20),
@@ -316,6 +376,18 @@ mod tests {
             &json!({"usage": {"input_tokens": 1_000_000, "output_tokens": 100_000,
             "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}),
         );
+        let searched = Usage::of(&json!({"usage": {"input_tokens": 1,
+            "server_tool_use": {"web_search_requests": 2}}}));
+        assert_eq!(searched.web_searches, 2);
+        let looped = json!({"usage": {"input_tokens": 121, "cache_read_input_tokens": 15727,
+            "cache_creation_input_tokens": 8972, "iterations": [
+                {"input_tokens": 117, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 7566},
+                {"input_tokens": 2, "cache_read_input_tokens": 8161, "cache_creation_input_tokens": 811}]}});
+        assert_eq!(Usage::context_of(&looped), 8974);
+        assert_eq!(Usage::of(&looped).cache_read, 15727);
+        let plain = json!({"usage": {"input_tokens": 5, "cache_read_input_tokens": 10,
+            "cache_creation_input_tokens": 1}});
+        assert_eq!(Usage::context_of(&plain), 16);
         u.add(Usage {
             cache_read: 1_000_000,
             ..Usage::default()

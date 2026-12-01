@@ -74,7 +74,7 @@ impl Transcript {
         self.write(
             json!({"type": "system", "subtype": "noesis_session", "isMeta": true,
             "system": system, "model": settings.model, "effort": settings.effort,
-            "maxTokens": settings.max_tokens, "cwd": workspace.display().to_string()}),
+            "maxTokens": settings.max_tokens, "web": settings.web, "cwd": workspace.display().to_string()}),
         )
     }
 

@@ -1,5 +1,5 @@
 //! Noesis's own agent loop (D3 Phase 2, tracer bullet): a Messages API
-//! client, four tools behind a sandbox, a Claude Code-shaped transcript, and
+//! client, four local tools behind a sandbox and the API's web tools, a Claude Code-shaped transcript, and
 //! the loop, wired to noesisd with the same RPCs the hooks send.
 
 pub mod agent;

@@ -14,8 +14,9 @@ use serde_json::{json, Map, Value};
 pub enum Shown {
     /// A piece of a text block.
     Text(String),
-    /// A text block ended.
-    TextEnd,
+    /// A call the API ran itself (a web search or fetch), once its input
+    /// is complete: the tool's name and what it searched or fetched.
+    ServerCall(String, String),
     /// The model started thinking (the thinking itself is not displayed).
     Thinking,
     /// The model started a tool call.
@@ -75,7 +76,7 @@ impl Accumulator {
                 }
                 let shown = match block["type"].as_str() {
                     Some("thinking") | Some("redacted_thinking") => Some(Shown::Thinking),
-                    Some("tool_use") => Some(Shown::Tool(
+                    Some("tool_use") | Some("server_tool_use") => Some(Shown::Tool(
                         block["name"].as_str().unwrap_or("?").to_string(),
                     )),
                     _ => None,
@@ -116,8 +117,29 @@ impl Accumulator {
             }
             "content_block_stop" => {
                 let i = index(ev)?;
-                let is_text = self.content()?.get(i).map(|b| b["type"] == "text");
-                Ok((is_text == Some(true)).then_some(Shown::TextEnd))
+                let raw = self.partial.get(i).cloned().unwrap_or_default();
+                let block = self
+                    .content()?
+                    .get(i)
+                    .ok_or_else(|| anyhow!("content block {i} stopped but never started"))?;
+                if block["type"] != "server_tool_use" {
+                    return Ok(None);
+                }
+                // Only for display; the input itself is parsed in `finish`.
+                // A call made from the API's own code arrives whole, with
+                // no deltas.
+                let input: Value = if raw.is_empty() {
+                    block["input"].clone()
+                } else {
+                    serde_json::from_str(&raw).unwrap_or(Value::Null)
+                };
+                let what = input["query"].as_str().or(input["url"].as_str());
+                Ok(what.map(|w| {
+                    Shown::ServerCall(
+                        block["name"].as_str().unwrap_or("?").to_string(),
+                        w.to_string(),
+                    )
+                }))
             }
             "message_delta" => {
                 let m = self.message_mut()?;
@@ -282,7 +304,7 @@ pub fn encode(message: &Value) -> String {
                     json!({"type": "signature_delta", "signature": b["signature"]}),
                 ));
             }
-            Some("tool_use") => {
+            Some("tool_use") | Some("server_tool_use") => {
                 let mut empty = b.clone();
                 empty["input"] = json!({});
                 events.push(
@@ -358,9 +380,60 @@ mod tests {
                 Shown::Thinking,
                 Shown::Text("Café: t".into()),
                 Shown::Text("he file.".into()),
-                Shown::TextEnd,
                 Shown::Tool("read_file".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn a_server_side_web_search_assembles_and_shows_as_a_tool() {
+        let m = json!({
+            "id": "msg_2", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+            "content": [
+                {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+                 "input": {"query": "rust 1.80 release notes"}},
+                {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1",
+                 "content": [{"type": "web_search_result", "url": "https://example.com",
+                     "title": "Rust 1.80", "encrypted_content": "enc", "page_age": null}]},
+                {"type": "text", "text": "It stabilized LazyLock."}
+            ],
+            "stop_reason": "end_turn", "stop_sequence": null,
+            "usage": {"input_tokens": 10, "output_tokens": 42, "cache_read_input_tokens": 0,
+                      "cache_creation_input_tokens": 0,
+                      "server_tool_use": {"web_search_requests": 1}}
+        });
+        let mut shown = Vec::new();
+        let got = decode(&encode(&m), &mut |s| shown.push(s)).unwrap();
+        assert_eq!(got["content"], m["content"]);
+        assert_eq!(
+            shown[..2],
+            [
+                Shown::Tool("web_search".into()),
+                Shown::ServerCall("web_search".into(), "rust 1.80 release notes".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_search_called_from_the_apis_code_arrives_whole_and_still_shows() {
+        let mut acc = Accumulator::default();
+        acc.feed(&json!({"type": "message_start", "message": {"content": []}}))
+            .unwrap();
+        acc.feed(
+            &json!({"type": "content_block_start", "index": 0, "content_block":
+            {"type": "server_tool_use", "id": "s", "name": "web_search",
+             "input": {"query": "crossterm latest"}}}),
+        )
+        .unwrap();
+        let shown = acc
+            .feed(&json!({"type": "content_block_stop", "index": 0}))
+            .unwrap();
+        assert_eq!(
+            shown,
+            Some(Shown::ServerCall(
+                "web_search".into(),
+                "crossterm latest".into()
+            ))
         );
     }
 

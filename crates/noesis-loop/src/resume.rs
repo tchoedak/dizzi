@@ -63,6 +63,9 @@ pub fn replay(transcript: &str) -> Result<Resumed> {
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| anyhow!("the session entry has no maxTokens"))?,
+        // Sessions recorded before the web tools existed were sent without
+        // them.
+        web: start["web"].as_bool().unwrap_or(false),
     };
     let mut r = Resumed {
         session_id: text("sessionId")?,
@@ -113,7 +116,7 @@ pub fn replay(transcript: &str) -> Result<Resumed> {
             (Some("assistant"), _) => {
                 r.history.assistant(message["content"].clone());
                 let u = Usage::of(message);
-                r.ledger.context(u.input + u.cache_read + u.cache_write);
+                r.ledger.context(Usage::context_of(message));
                 r.total.add(u);
             }
             (Some("system"), Some("noesis_nap")) => {

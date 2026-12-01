@@ -13,7 +13,7 @@ use anyhow::Result;
 use noesis_contracts::{ReviewRequested, SessionStarted, StopRequested, ToolEnded};
 use serde_json::{json, Value};
 
-use crate::api::{request, supports_turn_scoped_system, Model, Settings, Usage};
+use crate::api::{request, supports_turn_scoped_system, web_tools, Model, Settings, Usage};
 use crate::gating::OutputGate;
 use crate::harness::Harness;
 use crate::header::{self, Body, Ledger};
@@ -32,7 +32,7 @@ const ECHO_CHARS: usize = 200;
 /// What the model is told after the human interrupts a turn.
 pub const INTERRUPTED: &str = "[The human interrupted this turn. Whatever you were writing or running was stopped; anything not shown above never happened. Wait for their next message.]";
 
-pub const BASE_SYSTEM: &str = "You are noesis, a coding agent working in a repository on the user's machine. You act through four tools: read_file, write_file, edit_file and bash (sandboxed: it can write only inside the workspace and temporary directories).
+pub const BASE_SYSTEM: &str = "You are noesis, a coding agent working in a repository on the user's machine. You act on the workspace through four tools: read_file, write_file, edit_file and bash (sandboxed: it can write only inside the workspace and temporary directories). When web_search and web_fetch are offered, use them for what the workspace cannot tell you: current documentation, release notes, error messages from outside the code.
 
 Work like a careful senior engineer:
 - Read the relevant code before changing it, and keep changes to what the task needs.
@@ -137,12 +137,16 @@ fn show(out: &mut Box<dyn Write + Send>, open_line: &mut bool, s: Shown) {
             let _ = write!(out, "{t}");
             *open_line = !t.is_empty() || *open_line;
         }
-        Shown::TextEnd => {
-            if *open_line {
-                let _ = writeln!(out);
-                *open_line = false;
-            }
-        }
+        // Text blocks in a row (an answer with citations is several) run
+        // on as one; whatever comes next starts its own line.
+        Shown::ServerCall(name, what) => line(
+            out,
+            open_line,
+            &format!(
+                "  · {name} {}",
+                what.chars().take(ECHO_CHARS).collect::<String>()
+            ),
+        ),
         Shown::Thinking => line(out, open_line, "[thinking]"),
         Shown::Tool(name) => line(out, open_line, &format!("[tool: {name}]")),
         Shown::Retry(why) => line(
@@ -291,13 +295,26 @@ impl Agent {
         }
         let mut usage = Usage::default();
         let mut gate_blocks = 0;
-        let tools = definitions();
+        let mut tools = definitions();
+        if self.settings.web {
+            tools
+                .as_array_mut()
+                .expect("the tool list")
+                .extend(web_tools());
+        }
+        // The last response paused in the API's own tool loop (web search):
+        // it is sent back as it is, with no message after it, and the API
+        // resumes it.
+        let mut paused = false;
         for _ in 0..MAX_STEPS {
-            if nap::due(&self.ledger, self.nap_at) && !self.nap(&prompt_id, &tools, &mut usage)? {
+            if !paused
+                && nap::due(&self.ledger, self.nap_at)
+                && !self.nap(&prompt_id, &tools, &mut usage)?
+            {
                 return self.interrupted(&prompt_id, vec![], usage, gate_blocks);
             }
             self.ledger.request();
-            if self.header {
+            if self.header && !paused {
                 self.push_header(&prompt_id)?;
             }
             if self.workspace.interrupt.raised() {
@@ -313,7 +330,7 @@ impl Agent {
                 return self.interrupted(&prompt_id, vec![], usage, gate_blocks);
             };
             let u = Usage::of(&resp);
-            self.ledger.context(u.input + u.cache_read + u.cache_write);
+            self.ledger.context(Usage::context_of(&resp));
             usage.add(u);
             self.total.add(u);
             let content = resp["content"].clone();
@@ -322,6 +339,7 @@ impl Agent {
             self.history.assistant(content);
             let calls: Vec<&Value> = blocks.iter().filter(|b| b["type"] == "tool_use").collect();
             let stop = resp["stop_reason"].as_str().unwrap_or("").to_string();
+            paused = stop == "pause_turn";
             let text: String = blocks
                 .iter()
                 .filter(|b| b["type"] == "text")
@@ -329,6 +347,7 @@ impl Agent {
                 .collect::<Vec<_>>()
                 .join("\n");
             match stop.as_str() {
+                "pause_turn" => {}
                 "tool_use" => {
                     let mut results = Vec::new();
                     let mut notes = Vec::new();
@@ -1210,6 +1229,82 @@ mod tests {
         a.turn("one", Origin::Human).unwrap();
         assert_eq!(a.turn("two", Origin::Human).unwrap().text, "two");
         assert_eq!(model.seen.lock().unwrap().len(), 2);
+    }
+
+    /// A response that paused in the API's own tool loop (web search) is
+    /// sent back as it is, with nothing after it, so the API resumes it; on
+    /// a model whose header ends the user message too.
+    fn a_paused_web_search_resumes(settings: Settings) {
+        let model = Scripted::new(vec![
+            reply(
+                "pause_turn",
+                json!([{"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+                    "input": {"query": "ureq 3 timeouts"}}]),
+            ),
+            reply("end_turn", json!([{"type": "text", "text": "Found it."}])),
+        ]);
+        let (_d, mut a) = agent_with(model.clone(), Arc::new(Recorder::default()), settings);
+        let end = a.turn("look up ureq timeouts", Origin::Human).unwrap();
+        assert_eq!(
+            (end.text.as_str(), end.stop_reason.as_str()),
+            ("Found it.", "end_turn")
+        );
+        let seen = model.seen.lock().unwrap();
+        let names: Vec<&str> = seen[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(&names[names.len() - 2..], ["web_search", "web_fetch"]);
+        let (first, second) = (
+            seen[0]["messages"].as_array().unwrap(),
+            seen[1]["messages"].as_array().unwrap(),
+        );
+        assert_eq!(second[..first.len()], first[..]);
+        assert_eq!(second.len(), first.len() + 1);
+        assert_eq!(
+            second.last().unwrap()["content"][0]["type"],
+            "server_tool_use"
+        );
+        drop(seen);
+        let text = std::fs::read_to_string(a.transcript_path()).unwrap();
+        assert_eq!(crate::resume::replay(&text).unwrap().history, a.history);
+    }
+
+    #[test]
+    fn a_paused_web_search_is_sent_back_as_it_is() {
+        a_paused_web_search_resumes(Settings::default());
+        a_paused_web_search_resumes(Settings {
+            model: "claude-sonnet-5".into(),
+            ..Settings::default()
+        });
+    }
+
+    #[test]
+    fn without_web_the_request_has_only_the_local_tools() {
+        let model = Scripted::new(vec![reply(
+            "end_turn",
+            json!([{"type": "text", "text": "ok"}]),
+        )]);
+        let (_d, mut a) = agent_with(
+            model.clone(),
+            Arc::new(Recorder::default()),
+            Settings {
+                web: false,
+                ..Settings::default()
+            },
+        );
+        a.turn("hi", Origin::Human).unwrap();
+        let tools = model.seen.lock().unwrap()[0]["tools"].clone();
+        assert!(
+            tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t["type"].is_null()),
+            "{tools}"
+        );
     }
 
     #[test]
