@@ -87,6 +87,15 @@ impl Transcript {
         )
     }
 
+    /// A nap (inspiration 13.3): the conversation before this entry is
+    /// cleared, and the next message starts a new one.
+    pub fn nap(&mut self, prompt_id: &str, context_tokens: u64) -> Result<()> {
+        self.write(
+            json!({"type": "system", "subtype": "noesis_nap", "isMeta": true,
+            "promptId": prompt_id, "contextTokens": context_tokens}),
+        )
+    }
+
     /// A tool output the gate changed: which rule, and how much it held back.
     pub fn gated(
         &mut self,

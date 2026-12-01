@@ -18,6 +18,7 @@ use crate::gating::OutputGate;
 use crate::harness::Harness;
 use crate::header::{self, Body, Ledger};
 use crate::history::History;
+use crate::nap;
 use crate::resume::Resumed;
 use crate::sse::Shown;
 use crate::tools::{definitions, Workspace};
@@ -115,6 +116,9 @@ pub struct Agent {
     pub gate: OutputGate,
     /// The ablation flag: `noesis run --no-gating`.
     pub gating: bool,
+    /// Context, in tokens, at which the session naps (13.3); `None` never
+    /// does (`noesis run --no-nap`).
+    pub nap_at: Option<u64>,
 }
 
 /// Shows a streaming response as it arrives: text as it is written,
@@ -195,6 +199,7 @@ impl Agent {
             header: true,
             gate: OutputGate::default(),
             gating: true,
+            nap_at: Some(nap::DEFAULT_NAP_AT),
         })
     }
 
@@ -234,6 +239,7 @@ impl Agent {
             header: true,
             gate: OutputGate::default(),
             gating: true,
+            nap_at: Some(nap::DEFAULT_NAP_AT),
         })
     }
 
@@ -287,6 +293,9 @@ impl Agent {
         let mut gate_blocks = 0;
         let tools = definitions();
         for _ in 0..MAX_STEPS {
+            if nap::due(&self.ledger, self.nap_at) && !self.nap(&prompt_id, &tools, &mut usage)? {
+                return self.interrupted(&prompt_id, vec![], usage, gate_blocks);
+            }
             self.ledger.request();
             if self.header {
                 self.push_header(&prompt_id)?;
@@ -406,6 +415,60 @@ impl Agent {
             usage,
             gate_blocks,
         })
+    }
+
+    /// A nap (inspiration 13.3): the model writes a checkpoint, with the
+    /// header in view, and the conversation starts over from it. The
+    /// checkpoint request extends the history as it is, so it reads all of
+    /// it from the cache; any calls it makes are not run. The output gate
+    /// starts empty, since nothing it would point back to is in view.
+    /// Returns false if the human interrupted it.
+    fn nap(&mut self, prompt_id: &str, tools: &Value, usage: &mut Usage) -> Result<bool> {
+        let context = self.ledger.context_tokens;
+        self.say(&format!(
+            "noesis: the context reached {context} tokens; napping (a checkpoint, then a fresh conversation)"
+        ));
+        self.ledger.request();
+        let mut text = nap::checkpoint_request(context);
+        if self.header {
+            let body = Body::gather(&self.workspace.root, self.workspace.sandbox);
+            text = format!("{}\n\n{text}", header::render(&self.ledger, &body));
+        }
+        self.history.header(&text)?;
+        self.transcript.header(prompt_id, &text, &self.ledger)?;
+        if self.workspace.interrupt.raised() {
+            return Ok(false);
+        }
+        let body = request(&self.settings, &self.system, tools, self.history.messages());
+        let Some(resp) = self.ask(body)? else {
+            return Ok(false);
+        };
+        let u = Usage::of(&resp);
+        usage.add(u);
+        self.total.add(u);
+        self.transcript.assistant(prompt_id, &resp)?;
+        let checkpoint: String = resp["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|b| b["type"] == "text")
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if checkpoint.trim().is_empty() {
+            self.say(&format!(
+                "noesis: the model wrote no checkpoint (stop reason {}); napping without one",
+                resp["stop_reason"]
+            ));
+        }
+        self.history = History::new(supports_turn_scoped_system(&self.settings.model));
+        self.gate = OutputGate::default();
+        self.transcript.nap(prompt_id, context)?;
+        self.ledger.context(0);
+        let wake = nap::wake(&self.ledger, context, &checkpoint);
+        self.push_meta(prompt_id, vec![json!({"type": "text", "text": wake})])?;
+        self.say("noesis: napped; continuing from the checkpoint");
+        Ok(true)
     }
 
     /// One model request, shown as it streams. It runs on its own thread so
@@ -1063,6 +1126,90 @@ mod tests {
         assert_eq!(resumed, original);
         // The refused call was answered before the review's findings.
         assert!(original.contains(crate::history::NOT_RUN));
+    }
+
+    /// A session past its nap limit asks for a checkpoint on the history as
+    /// it is (so the cache still matches), runs none of the calls in it,
+    /// then goes on in a fresh conversation that starts from the checkpoint
+    /// and the human's request; a resume replays the nap.
+    #[test]
+    fn past_the_limit_the_session_naps_into_a_fresh_conversation_from_its_checkpoint() {
+        let mut big = reply(
+            "tool_use",
+            json!([{"type": "tool_use", "id": "t1", "name": "bash",
+                "input": {"command": "echo one", "timeout_secs": null}}]),
+        );
+        big["usage"]["cache_read_input_tokens"] = json!(5000);
+        let model = Scripted::new(vec![
+            big,
+            reply(
+                "tool_use",
+                json!([{"type": "text", "text": "CHECKPOINT: echo one ran; next say done"},
+                    {"type": "tool_use", "id": "t2", "name": "bash",
+                    "input": {"command": "touch never", "timeout_secs": null}}]),
+            ),
+            reply("end_turn", json!([{"type": "text", "text": "done"}])),
+        ]);
+        let (_d, mut a) = agent(model.clone(), Arc::new(Recorder::default()));
+        a.nap_at = Some(1000);
+        let end = a.turn("run echo, then say done", Origin::Human).unwrap();
+        assert_eq!(
+            (end.text.as_str(), end.stop_reason.as_str()),
+            ("done", "end_turn")
+        );
+        assert!(!a.workspace.root.join("never").exists());
+
+        let seen = model.seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        // The checkpoint request extends the first one's history unchanged.
+        let first = seen[0]["messages"].as_array().unwrap();
+        let checkpoint = seen[1]["messages"].as_array().unwrap();
+        // (The first request's own header was turn-scoped and stays.)
+        assert_eq!(checkpoint[..first.len()], first[..]);
+        let ask = checkpoint.last().unwrap();
+        assert_eq!(ask["role"], "system");
+        let ask = ask["content"].as_str().unwrap();
+        assert!(ask.starts_with("noesis workspace header"), "{ask}");
+        assert!(
+            ask.contains("noesis nap: this conversation has reached 5010 tokens"),
+            "{ask}"
+        );
+        // The next request is a fresh conversation: the wake and a header.
+        let fresh = seen[2]["messages"].as_array().unwrap();
+        assert_eq!(fresh.len(), 2, "{fresh:?}");
+        let wake = fresh[0]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            wake.contains("CHECKPOINT: echo one ran; next say done"),
+            "{wake}"
+        );
+        assert!(wake.contains("run echo, then say done"), "{wake}");
+        assert!(fresh[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("context 0 tokens"));
+        assert_eq!(seen[2]["system"], seen[0]["system"]);
+        drop(seen);
+
+        let text = std::fs::read_to_string(a.transcript_path()).unwrap();
+        let r = crate::resume::replay(&text).unwrap();
+        assert_eq!(r.history, a.history);
+        assert_eq!(r.ledger, a.ledger);
+        assert_eq!(r.total, a.total);
+    }
+
+    #[test]
+    fn without_a_limit_the_session_never_naps() {
+        let mut big = reply("end_turn", json!([{"type": "text", "text": "one"}]));
+        big["usage"]["input_tokens"] = json!(5000);
+        let model = Scripted::new(vec![
+            big,
+            reply("end_turn", json!([{"type": "text", "text": "two"}])),
+        ]);
+        let (_d, mut a) = agent(model.clone(), Arc::new(Recorder::default()));
+        a.nap_at = None;
+        a.turn("one", Origin::Human).unwrap();
+        assert_eq!(a.turn("two", Origin::Human).unwrap().text, "two");
+        assert_eq!(model.seen.lock().unwrap().len(), 2);
     }
 
     #[test]
