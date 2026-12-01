@@ -23,12 +23,14 @@ A tracer bullet tests the Phase 2 bet directly: is noesis's own loop good enough
 | ModelAdapter | `crates/noesis-loop/src/api.rs` | The Messages API over raw HTTP, since Rust has no official SDK. API version `2026-10-21`. Retries 408, 409, 429 and 5xx, and connection errors, honoring `retry-after`. Accounts tokens and cost. |
 | Tools | `crates/noesis-loop/src/tools.rs` | `read_file`, `write_file`, `edit_file` (one exact match) and `bash`. Each has a strict schema. File tools stay inside the workspace, symlinks included. |
 | Sandbox | same | `bash` runs under Seatbelt (`sandbox-exec`): writes are allowed only in the workspace, temporary directories and tool caches. Off macOS it refuses to run without `--no-sandbox`. Its commands never see `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`: the loop reads the key at startup, and a command that could print it would put it in the conversation. A task whose tests call the API needs the key passed some other way. Reads are allowed anywhere except noesis's own key file, `~/.noesis/anthropic-key`. |
-| TranscriptSink | `crates/noesis-loop/src/transcript.rs` | `~/.noesis/sessions/<session>.jsonl`, mode 0600, in Claude Code's shape, so noesisd's readers (predictions, prompts, sleep, the reports) work unchanged. Injected text is `isMeta`. Each response is recorded with the model that answered, its stop reason and its usage, so a report can price a session. |
+| TranscriptSink | `crates/noesis-loop/src/transcript.rs` | `~/.noesis/sessions/<session>.jsonl`, mode 0600, in Claude Code's shape, so noesisd's readers (predictions, prompts, sleep, the reports) work unchanged. Injected text is `isMeta`. Each response is recorded with the model that answered, its stop reason and its usage, so a report can price a session. The first entry (`noesis_session`) holds the system prompt as sent, the settings and the workspace, and each header entry the ledger it was rendered from, so a session can resume. |
 | Harness | `crates/noesis-loop/src/harness.rs` | noesisd over the same RPCs the hooks send. |
 | AgentLoop | `crates/noesis-loop/src/agent.rs` | The turn loop. |
 | OutputGate | `crates/noesis-loop/src/gating.rs` | What of each tool output enters the conversation (section 6). Pure. |
 | WorkspaceHeader | `crates/noesis-loop/src/header.rs` | The header's ledger and renderer (pure), and the git read for its body state (section 5). |
-| REPL | `crates/noesis-cli/src/run.rs` | Input, background review, cost lines. |
+| History | `crates/noesis-loop/src/history.rs` | The messages as the API receives them (pure). The loop and resume both build them through it. |
+| Resume | `crates/noesis-loop/src/resume.rs` | A session rebuilt from its transcript (pure). |
+| REPL | `crates/noesis-cli/src/run.rs` | Input, background review, cost lines, `--resume`. |
 
 ### The loop
 
@@ -37,6 +39,11 @@ A tracer bullet tests the Phase 2 bet directly: is noesis's own loop good enough
 - **No eager tool input yet.** Tool inputs arrive whole, validated by `strict: true`. `eager_input_streaming` would show a large `write_file` as it is written, but turns that validation off; it waits until it is checked against the real API. Prompt caching is automatic (`cache_control` on the request). `fallbacks: "default"` is set for the models that support it, so a policy decline is retried on a fallback model chosen by category.
 - **The repository's instructions.** The system prompt carries the workspace's `AGENTS.md` (else `CLAUDE.md`), with lines that are only `@<path>` replaced by that file, cut at 20,000 characters, as Claude Code and Codex read them.
 - **History is append-only.** The model's content goes back exactly as it came, thinking blocks included. That's what preserved thinking requires.
+- **Resume.** `noesis run --resume [SESSION]` continues a session (without an id, the newest one in this workspace), under the same id and appending to the same transcript. The history is replayed from the transcript through the same code that built it, so the next request extends the last one byte for byte: checked against the real API, the resumed request read the whole earlier prefix from the cache, and the earlier thinking was accepted.
+  - The recorded system prompt is reused, not rebuilt, so a changed `AGENTS.md` or new noesisd context does not apply until a new session. noesisd is not sent a second session start.
+  - Effort and max tokens carry over unless given. A different model is refused: the thinking blocks and the headers' shape belong to the model that wrote them.
+  - A session resumes only from the workspace it ran in. A transcript written before resume existed, or one that does not replay exactly as it was sent, is refused rather than patched.
+  - The header's ledger comes back from the last header entry; tool calls run after it (a session that crashed mid-turn) are not in it. The output gate starts empty, so a file read before the resume is shown whole once more.
 - **`tool_use`.** The loop runs each call, then sends back all results in one user message. Context noesisd adds after a call (a surprise, a memory, an intention) follows them as text.
 - **`max_tokens` with a call in it.** The calls are not run; each gets an error result asking the model to retry in smaller steps.
 - **`refusal`.** The turn ends with nothing run. The unanswered calls get "not run" results before the next prompt.
@@ -51,7 +58,6 @@ A tracer bullet tests the Phase 2 bet directly: is noesis's own loop good enough
 
 - **A TUI, interrupts or permission prompts.** The sandbox is the only boundary. There is no threat gate yet (item 4).
 - **MCP, subagents, web tools, images.**
-- **Resume.** Each `noesis run` is a new session.
 - **Codex or other providers** (D5).
 
 ## Cost
