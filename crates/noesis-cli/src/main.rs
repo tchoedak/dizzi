@@ -597,16 +597,25 @@ fn jsonl_files(dir: &Path, flat: bool) -> Result<Vec<PathBuf>> {
 
 fn run_eval_harness(days: u32) -> Result<ExitCode> {
     let since = now_secs()? - i64::from(days) * 86_400;
-    let cutoff = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(since as u64);
+    let cutoff = std::time::SystemTime::UNIX_EPOCH
+        + std::time::Duration::from_secs(u64::try_from(since).unwrap_or(0));
     let mut files = jsonl_files(
         &noesis_contracts::paths::noesis_home()?.join("sessions"),
         true,
     )?;
     // Every Claude Code profile in the home directory (~/.claude,
     // ~/.claude-<name>), as noesisd reads them.
+    // A home that does not exist has no profiles; one that cannot be read
+    // is an error, not an empty Claude Code column.
     let home = noesis_contracts::paths::user_home()?;
-    for e in std::fs::read_dir(&home).with_context(|| format!("list {}", home.display()))? {
-        let p = e?.path();
+    let entries = match std::fs::read_dir(&home) {
+        Ok(e) => e.collect::<std::io::Result<Vec<_>>>(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+    .with_context(|| format!("list {}", home.display()))?;
+    for e in entries {
+        let p = e.path();
         if p.is_dir()
             && p.file_name()
                 .is_some_and(|n| n.to_string_lossy().starts_with(".claude"))
