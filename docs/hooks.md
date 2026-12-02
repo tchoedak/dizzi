@@ -1,0 +1,50 @@
+# Dizzi inside Claude Code and Codex
+
+Dizzi's mechanisms also run inside existing harnesses, through their hooks, with `dizzid` doing the work. `dizzi run`, dizzi's own agent, gets all of this without any wiring.
+
+Install both binaries and start the daemon:
+
+```sh
+cargo install --git https://github.com/tchoedak/dizzi --locked dizzi-cli   # the `dizzi` binary
+cargo install --git https://github.com/tchoedak/dizzi --locked dizzid      # the daemon
+dizzid &                                          # or run it under launchd
+dizzi status
+```
+
+## The feedback loop
+
+Wire the hook into Claude Code (`settings.json`):
+
+```json
+{"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "dizzi hook prompt-submit"}]}]}}
+```
+
+Then, in any session, type `fb: <what was wrong>` (or `fb:^3 ...` to point three turns back). The note is recorded without reaching the model. A fixer agent works on it in `~/.dizzi/worktrees/<id>` on a `feedback/<id>-<slug>` branch, pushes it, and opens a draft PR. Track it with `dizzi fb list` and `dizzi fb show <id>`.
+
+Configuration lives in `~/.dizzi/config.toml`; see [feedback-loop.md](feedback-loop.md#configuration).
+
+## The prediction loop, review, intentions and memory
+
+Add these hooks next to the one above:
+
+```json
+{"hooks": {
+  "SessionStart": [{"hooks": [{"type": "command", "command": "dizzi hook session-start"}]}],
+  "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "dizzi hook post-tool"}]}],
+  "PostToolUseFailure": [{"matcher": "*", "hooks": [{"type": "command", "command": "dizzi hook post-tool"}]}],
+  "Stop": [{"hooks": [
+    {"type": "command", "command": "dizzi hook stop"},
+    {"type": "command", "command": "dizzi hook review", "asyncRewake": true, "timeout": 600}
+  ]}]
+}}
+```
+
+For Codex, put the `SessionStart`, `PostToolUse` and `Stop` entries in `$CODEX_HOME/hooks.json` (no `PostToolUseFailure`, which Codex never fires, and no `dizzi hook review`, which needs Claude Code's `asyncRewake`), then start `codex` once and trust them when it asks.
+
+Every tool call becomes an episode (`dizzi episodes`). The model is asked to write `predict: ...` before consequential commands and is told when it was wrong. A turn that edited code cannot end until a check or run succeeds after the last edit, or the model says the change is unverified. Measure the rate on your own past sessions with `dizzi eval false-done`. Design and baseline: [prediction-loop.md](prediction-loop.md).
+
+When a turn that edited code ends with its checks passing, a second model (a read-only Codex run by default) reviews what it changed, in the background, so you never wait. If it finds a likely bug, the session wakes with the findings, and the agent checks them, fixes the real ones and says which it rejected. Half of eligible turns are withheld, and reviewed only in shadow, so `dizzi eval review` can show whether review reduces the corrections you have to make. Design: [review.md](review.md).
+
+Work left for later is not left to chance. The agent is asked to write `later: <action>` (or `later on 2026-12-03: ...`, or `later at path:docs/*.md: ...`) when it defers something, and the next session in that repo, or the first one on that date, or the first tool call that touches that place, is shown the intention with its id. It closes it with `done: <id>` or `drop: <id> <why>`. `dizzi later add` / `list` / `done` / `drop` do the same by hand. A random 30% of agent-written intentions are withheld, and once a day, when idle, a read-only judge checks the repo to decide whether each fired intention was done, on both arms alike, so `dizzi eval intentions` can show whether reminders get work done. Design: [intentions.md](intentions.md).
+
+Memories attach to places in a repo, not to the session start: `dizzi memory add --place 'path:src/db/*.rs' "..."` surfaces the note when an agent reads, edits or runs something there, once per session, re-checked first if it has a verifier. A random 30% is withheld so the effect can be measured. When the machine has been idle for 30 minutes, at most once a day, dizzid "sleeps": it digests recent sessions (your corrections, wrong predictions, fail-then-fix loops, gate blocks, `fb:` notes), asks a read-only Codex run for memories, keeps only those that pass its checks, and sends the diff to agent-inbox. `dizzi sleep --dry-run` shows what it would do. Design: [memory.md](memory.md).

@@ -1,0 +1,6 @@
+# SWE-Atlas QnA images set ENTRYPOINT ["/bin/bash"], which turns Harbor's
+# keep-alive command (sh -c "sleep infinity") into `bash sh ...` and exits
+# 126. Clearing the entrypoint lets the container stay up.
+services:
+  main:
+    entrypoint: []

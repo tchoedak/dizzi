@@ -5,7 +5,7 @@ Guidance for coding agents (including Dizzi's own feedback fixers) working in th
 ## Map
 
 - `docs/inspiration.md`: the numbered ideas (`N.M`). Reference them in commits and PRs.
-- `docs/decisions.md`: system decisions D1-D13. `docs/feedback-loop.md`, `docs/prediction-loop.md`, `docs/memory.md`, `docs/review.md`, `docs/intentions.md`: designs for build items 0, 1, 2, 5 and 6. `docs/agent-loop.md`: the Phase 2 loop; `docs/bench.md`: the ablation runner. `docs/spikes/`: what host hook surfaces were verified to do.
+- `docs/decisions.md`: system decisions D1-D13. `docs/feedback-loop.md`, `docs/prediction-loop.md`, `docs/memory.md`, `docs/review.md`, `docs/intentions.md`: designs for build items 0, 1, 2, 5 and 6. `docs/agent-loop.md`: the Phase 2 loop; `docs/bench.md`: the ablation runner. `docs/hooks.md`: wiring dizzi into Claude Code and Codex. `benchmarks/`: Terminal-Bench 4.1 and SWE-Atlas QnA through Harbor (`benchmarks/README.md`), with its Python adapter in `benchmarks/harbor/`. `docs/spikes/`: what host hook surfaces were verified to do.
 - `.vizeng/internals.model.md`: one card per abstraction (role, contract, effects, failures). Cards marked `proposed` are the plan, not code. Read the card before changing a module; keep names and roles consistent with it. If a change alters roles or relationships, update `.vizeng/internals.json` (vizeng) in the same change.
 - Crates:
   - `dizzi-contracts`: shared data types and the JSON-RPC framing. Data only.

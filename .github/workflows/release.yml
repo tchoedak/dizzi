@@ -1,0 +1,68 @@
+name: release
+
+# Static Linux binaries of `dizzi`, built the way benchmarks/build-linux.sh
+# builds them locally. A `v*` tag publishes them on its GitHub release, where
+# the benchmark adapter downloads them; a pull request that touches the
+# build only builds them.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - benchmarks/build-linux.sh
+      - Cargo.lock
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: benchmarks/build-linux.sh ${{ matrix.arch }}
+      - name: Check the binary runs and is static
+        run: |
+          bin=target/linux/${{ matrix.arch }}/dizzi
+          file "$bin" | grep -q "statically linked\|static-pie linked"
+          "$bin" --version
+          mkdir -p dist
+          cp "$bin" dist/dizzi-linux-${{ matrix.arch }}
+          (cd dist && sha256sum dizzi-linux-${{ matrix.arch }} > dizzi-linux-${{ matrix.arch }}.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dizzi-linux-${{ matrix.arch }}
+          path: dist/*
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: The tag matches the binary's version
+        run: |
+          chmod +x dist/dizzi-linux-amd64
+          version=$(dist/dizzi-linux-amd64 --version | awk '{print $2}')
+          test "${GITHUB_REF_NAME}" = "v${version}" || { echo "tag ${GITHUB_REF_NAME} is not v${version}"; exit 1; }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --generate-notes --title "$GITHUB_REF_NAME"
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
