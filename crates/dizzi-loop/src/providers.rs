@@ -1,4 +1,4 @@
-//! Chat Completions hosts: `~/.dizzi/providers.toml`, one table per host,
+//! Model hosts: `~/.dizzi/providers.toml`, one table per host,
 //! and its key in `~/.dizzi/<name>-key` (never in the TOML, so the file can
 //! be shared; the sandbox keeps commands from reading any `*-key` there).
 //!
@@ -13,7 +13,10 @@
 //! ```
 //!
 //! `ollama` is built in (`http://localhost:11434/v1`, free, effort not
-//! sent); a table for it overrides those.
+//! sent), and so is `openai` (the Responses API at
+//! `https://api.openai.com/v1`, effort sent, a key required); a table for
+//! either overrides those. `[openai] base_url` points at another host that
+//! serves the Responses API, which then needs no key.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -26,6 +29,8 @@ use crate::api::{Price, Pricing, Provider};
 pub const FILE: &str = "providers.toml";
 pub const OLLAMA: &str = "ollama";
 const OLLAMA_URL: &str = "http://localhost:11434/v1";
+pub const OPENAI: &str = "openai";
+const OPENAI_URL: &str = "https://api.openai.com/v1";
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,7 +44,7 @@ pub struct Entry {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct ChatConfig {
+pub struct HostConfig {
     pub base_url: String,
     pub key: Option<String>,
     /// Send `--effort` as `reasoning_effort`. Off by default: hosts refuse
@@ -49,7 +54,7 @@ pub struct ChatConfig {
     pub prices: BTreeMap<String, Price>,
 }
 
-impl ChatConfig {
+impl HostConfig {
     pub fn pricing(&self, model: &str) -> Pricing {
         if self.free {
             return Pricing::Free;
@@ -64,35 +69,42 @@ pub fn parse(text: &str) -> Result<BTreeMap<String, Entry>> {
     let entries: BTreeMap<String, Entry> = toml::from_str(text)?;
     for name in entries.keys() {
         match name.parse::<Provider>()? {
-            Provider::Chat(_) => {}
-            Provider::Anthropic => bail!("[{name}] is not a Chat Completions host"),
+            Provider::Chat(_) | Provider::OpenAI => {}
+            Provider::Anthropic => {
+                bail!("[{name}] is not configured here: the Anthropic key is ANTHROPIC_API_KEY")
+            }
         }
     }
     Ok(entries)
 }
 
 /// The host `name`, from its entry (if any) over the built-in defaults.
-pub fn resolve(name: &str, entry: Option<&Entry>, key: Option<String>) -> Result<ChatConfig> {
-    let builtin = name == OLLAMA;
+pub fn resolve(name: &str, entry: Option<&Entry>, key: Option<String>) -> Result<HostConfig> {
     let entry = entry.cloned().unwrap_or_default();
-    let base_url = match (entry.base_url, builtin) {
+    let base_url = match (entry.base_url, name) {
         (Some(u), _) => u,
-        (None, true) => OLLAMA_URL.into(),
-        (None, false) => bail!(
+        (None, OLLAMA) => OLLAMA_URL.into(),
+        (None, OPENAI) => {
+            if key.is_none() {
+                bail!("openai needs an API key in ~/.dizzi/{OPENAI}-key");
+            }
+            OPENAI_URL.into()
+        }
+        (None, _) => bail!(
             "no base_url for {name}: add [{name}] with base_url = \"https://.../v1\" to ~/.dizzi/{FILE}"
         ),
     };
-    Ok(ChatConfig {
+    Ok(HostConfig {
         base_url,
         key,
-        reasoning_effort: entry.reasoning_effort.unwrap_or(false),
-        free: entry.free.unwrap_or(builtin),
+        reasoning_effort: entry.reasoning_effort.unwrap_or(name == OPENAI),
+        free: entry.free.unwrap_or(name == OLLAMA),
         prices: entry.prices,
     })
 }
 
 /// Reads the host's entry and key from `home`.
-pub fn load(home: &Path, name: &str) -> Result<ChatConfig> {
+pub fn load(home: &Path, name: &str) -> Result<HostConfig> {
     let path = home.join(FILE);
     let entries = match std::fs::read_to_string(&path) {
         Ok(text) => parse(&text).with_context(|| format!("parse {}", path.display()))?,
@@ -155,6 +167,17 @@ mod tests {
         );
         assert_eq!(r.pricing("other"), Pricing::Unknown);
         assert!(parse("[anthropic]\nbase_url = \"x\"").is_err());
+        // OpenAI is built in, needs a key at its own URL, and sends effort.
+        let e = resolve(OPENAI, None, None).unwrap_err().to_string();
+        assert!(e.contains("openai-key"), "{e}");
+        let o = resolve(OPENAI, None, Some("k".into())).unwrap();
+        assert!(o.base_url == OPENAI_URL && o.reasoning_effort && !o.free);
+        let local = parse("[openai]\nbase_url = \"http://localhost:11434/v1\"").unwrap();
+        let l = resolve(OPENAI, local.get(OPENAI), None).unwrap();
+        assert_eq!(
+            (l.base_url.as_str(), l.key.as_deref()),
+            ("http://localhost:11434/v1", None)
+        );
         assert!(parse("[x]\nbase_ur = \"typo\"").is_err());
     }
 

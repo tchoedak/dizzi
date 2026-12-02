@@ -19,6 +19,7 @@ use dizzi_loop::api::{parse_model, Effort, Model, Pricing, Provider, Settings, U
 use dizzi_loop::chat::Chat;
 use dizzi_loop::gating::GateStats;
 use dizzi_loop::harness::{Daemon, Detached, Harness};
+use dizzi_loop::responses::Responses;
 use dizzi_loop::tools::Workspace;
 use dizzi_loop::view::{Plain, View};
 use signal_hook::consts::SIGINT;
@@ -396,6 +397,10 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     )?;
     let model: Arc<dyn Model> = match &settings.provider {
         Provider::Anthropic => Arc::new(Anthropic::from_env()?),
+        Provider::OpenAI => Arc::new(Responses::new(dizzi_loop::providers::load(
+            home,
+            dizzi_loop::providers::OPENAI,
+        )?)),
         Provider::Chat(name) => Arc::new(Chat::new(name, dizzi_loop::providers::load(home, name)?)),
     };
     // Refused here, before the session starts, rather than at the first
