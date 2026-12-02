@@ -33,6 +33,47 @@ pub enum Style {
     /// A URL in an answer: underlined, and a hyperlink (OSC 8) to its own
     /// text, so it stays visible where a terminal cannot open hyperlinks.
     Link,
+    /// Italic or struck text in an answer, maybe bold too (`Style::text`).
+    Em(Em),
+    /// A level 1 or 2 heading in an answer.
+    Heading,
+}
+
+/// Emphasis in an answer's text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Em {
+    pub bold: bool,
+    pub italic: bool,
+    pub strike: bool,
+}
+
+impl Style {
+    /// Text with emphasis `e`: `Plain` or `Bold` when it is only that.
+    pub fn text(e: Em) -> Style {
+        match e {
+            Em {
+                italic: false,
+                strike: false,
+                bold,
+            } => {
+                if bold {
+                    Style::Bold
+                } else {
+                    Style::Plain
+                }
+            }
+            e => Style::Em(e),
+        }
+    }
+
+    /// The style made bold, where text can be (a table's header).
+    pub fn bold(self) -> Style {
+        match self {
+            Style::Plain => Style::Bold,
+            Style::Em(e) => Style::text(Em { bold: true, ..e }),
+            s => s,
+        }
+    }
 }
 
 impl Style {
@@ -48,6 +89,17 @@ impl Style {
             Style::Yellow => "\x1b[33m",
             Style::Code => "\x1b[38;5;223;48;5;236m",
             Style::Link => "\x1b[4m",
+            Style::Heading => "\x1b[1;38;5;117m",
+            Style::Em(e) => match (e.bold, e.italic, e.strike) {
+                (false, false, false) => "",
+                (true, false, false) => "\x1b[1m",
+                (false, true, false) => "\x1b[3m",
+                (false, false, true) => "\x1b[9m",
+                (true, true, false) => "\x1b[1;3m",
+                (true, false, true) => "\x1b[1;9m",
+                (false, true, true) => "\x1b[3;9m",
+                (true, true, true) => "\x1b[1;3;9m",
+            },
         }
     }
 }
@@ -520,12 +572,10 @@ pub fn frame(turn: &Turn, live: &str, now: Instant, width: usize, rows: usize) -
 pub fn wrap(text: &str, width: usize) -> String {
     let width = width.max(20);
     let mut out = Vec::new();
-    let mut code = false;
-    for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            code = !code;
-        }
-        if code || line.width() <= width {
+    let lines: Vec<&str> = text.lines().collect();
+    let fenced = crate::markdown::fences(&lines);
+    for (line, f) in lines.into_iter().zip(fenced) {
+        if f != crate::markdown::Fenced::No || line.width() <= width {
             out.push(line.to_string());
             continue;
         }
@@ -565,45 +615,195 @@ fn marker_len(rest: &str) -> usize {
 /// The bullet a list item at each depth shows, cycling past the last.
 const BULLETS: [&str; 3] = ["•", "◦", "▪"];
 
-/// An answer as a color terminal shows it: inline markdown rendered
-/// (`markdown::spans`), then wrapped at spaces to `width` by what is
-/// visible, as `wrap` does. A bold phrase or a link that wraps keeps its
-/// style; code blocks are left as they are, their fences dimmed. List items
-/// show like a preview: a dimmed bullet per depth, or their number dimmed
-/// and right-aligned within their list, wrapped lines under their text.
+/// An answer as a color terminal shows it, each block (`markdown::blocks`)
+/// laid out like a preview and wrapped at spaces to `width` by what is
+/// visible, as `wrap` does; a styled phrase that wraps keeps its style.
+/// Headings lose their `#`s (levels 1 and 2 colored, deeper ones bold),
+/// rules span the width, quotes keep a bar per depth on every line, list
+/// items show a dimmed bullet per depth or their number right-aligned
+/// within their list (a task its box instead of a bullet), footnotes show
+/// as `[n]`, and tables are drawn as aligned columns. Code blocks are left
+/// as written, their fences dimmed.
 pub fn answer(text: &str, width: usize) -> Vec<Line> {
+    use crate::markdown::{self, Block};
     let width = width.max(20);
     let lines: Vec<&str> = text.lines().collect();
-    let placed = crate::markdown::lists(&lines);
+    let (blocks, notes) = markdown::blocks(&lines);
+    let spans = |s: &str| markdown::spans_in(s, &notes);
+    let pad = |n: usize| vec![(Style::Plain, " ".repeat(n))];
     let mut out = Vec::new();
-    let mut code = false;
-    for (line, at) in lines.iter().zip(placed) {
-        if line.trim_start().starts_with("```") {
-            code = !code;
-            out.push(Line::new().push(Style::Faint, *line));
-        } else if code {
-            out.push(Line::new().push(Style::Plain, *line));
-        } else if let (Some(at), Some(it)) = (at, crate::markdown::item(line)) {
-            let marker = if it.ordered() {
-                it.marker
-            } else {
-                BULLETS[at.depth % BULLETS.len()]
-            };
-            let pre = " ".repeat(it.lead + at.pad);
-            let hang = pre.len() + marker.width() + 1;
-            let mut spans = vec![
-                (Style::Plain, pre),
-                (Style::Dim, marker.to_string()),
-                (Style::Plain, " ".to_string()),
-            ];
-            spans.extend(crate::markdown::spans(it.text));
-            out.extend(wrap_spans(&spans, width, hang));
-        } else {
-            let lead = line.len() - line.trim_start().len();
-            out.extend(wrap_spans(&crate::markdown::spans(line), width, lead));
+    for block in blocks {
+        match block {
+            Block::Fence(l) => out.push(Line::new().push(Style::Faint, l)),
+            Block::Code(l) => out.push(Line::new().push(Style::Plain, l)),
+            Block::Heading { level, text } => {
+                let style = |s: Style| match s {
+                    Style::Code | Style::Link | Style::Dim => s,
+                    _ if level <= 2 => Style::Heading,
+                    s => s.bold(),
+                };
+                let body: Vec<_> = spans(text)
+                    .into_iter()
+                    .map(|(s, t)| (style(s), t))
+                    .collect();
+                out.extend(wrap_spans(&[], &body, width, &[]));
+            }
+            Block::Rule => out.push(Line::new().push(Style::Faint, "─".repeat(width))),
+            Block::Quote { depth, text } => {
+                let bar = vec![(Style::Faint, "│ ".repeat(depth))];
+                let body: Vec<_> = spans(text)
+                    .into_iter()
+                    .map(|(s, t)| (if s == Style::Plain { Style::Dim } else { s }, t))
+                    .collect();
+                out.extend(wrap_spans(&bar, &body, width, &bar));
+            }
+            Block::Item { item, at, task } => {
+                let mut head = pad(item.lead + at.pad);
+                let marker = match task {
+                    _ if item.ordered() => Some(item.marker),
+                    None => Some(BULLETS[at.depth % BULLETS.len()]),
+                    Some(_) => None,
+                };
+                let boxed = task.map(|done| {
+                    if done {
+                        (Style::Green, "☑")
+                    } else {
+                        (Style::Dim, "☐")
+                    }
+                });
+                for (style, m) in marker.map(|m| (Style::Dim, m)).into_iter().chain(boxed) {
+                    head.push((style, m.to_string()));
+                    head.push((Style::Plain, " ".into()));
+                }
+                let hang = pad(head.iter().map(|(_, s)| s.width()).sum());
+                out.extend(wrap_spans(&head, &spans(item.text), width, &hang));
+            }
+            Block::Note { n, text } => {
+                let head = vec![(Style::Dim, format!("[{n}]")), (Style::Plain, " ".into())];
+                let hang = pad(format!("[{n}] ").len());
+                out.extend(wrap_spans(&head, &spans(text), width, &hang));
+            }
+            Block::Table(t) => out.extend(table(&t, &notes, width)),
+            Block::Text(l) => {
+                let lead = l.len() - l.trim_start().len();
+                let head = vec![(Style::Plain, l[..lead].to_string())];
+                out.extend(wrap_spans(&head, &spans(&l[lead..]), width, &head));
+            }
         }
     }
     out
+}
+
+/// A table in `width` columns: columns as wide as their widest cell, the
+/// header bold over a rule, cells aligned as the delimiter row says. Too
+/// wide, the widest columns narrow and wrap their cells at spaces, down to
+/// their longest word; if even that does not fit, the table shows as typed.
+fn table(t: &crate::markdown::Table, notes: &crate::markdown::Notes, width: usize) -> Vec<Line> {
+    use crate::markdown::Align;
+    let ncol = t.rows.iter().map(Vec::len).fold(t.align.len(), usize::max);
+    let cells: Vec<Vec<Vec<(Style, String)>>> = t
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(r, row)| {
+            (0..ncol)
+                .map(|c| {
+                    let s = row
+                        .get(c)
+                        .map_or_else(Vec::new, |s| crate::markdown::spans_in(s, notes));
+                    match r {
+                        0 => s.into_iter().map(|(st, x)| (st.bold(), x)).collect(),
+                        _ => s,
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let text = |s: &[(Style, String)]| s.iter().map(|(_, x)| x.as_str()).collect::<String>();
+    let widest = |f: &dyn Fn(&str) -> usize| -> Vec<usize> {
+        (0..ncol)
+            .map(|c| cells.iter().map(|row| f(&text(&row[c]))).max().unwrap_or(0))
+            .collect()
+    };
+    let natural = widest(&|s| s.width());
+    let least = widest(&|s| s.split(' ').map(|w| w.width()).max().unwrap_or(0));
+    let gaps = 3 * ncol.saturating_sub(1);
+    if least.iter().sum::<usize>() + gaps > width {
+        return t
+            .lines
+            .iter()
+            .flat_map(|l| wrap_spans(&[], &[(Style::Plain, l.to_string())], width, &[]))
+            .collect();
+    }
+    let mut cw = natural;
+    while cw.iter().sum::<usize>() + gaps > width {
+        let Some(c) = (0..ncol)
+            .filter(|&c| cw[c] > least[c])
+            .max_by_key(|&c| (cw[c], std::cmp::Reverse(c)))
+        else {
+            break;
+        };
+        cw[c] -= 1;
+    }
+    let wrapped: Vec<Vec<Vec<Line>>> = cells
+        .iter()
+        .map(|row| {
+            row.iter()
+                .zip(&cw)
+                .map(|(s, &w)| wrap_spans(&[], s, w, &[]))
+                .collect()
+        })
+        .collect();
+    // A wrapped column is as wide as its widest line, not its share.
+    for (c, w) in cw.iter_mut().enumerate() {
+        *w = wrapped
+            .iter()
+            .flat_map(|row| &row[c])
+            .map(Line::width)
+            .max()
+            .unwrap_or(0);
+    }
+    let mut out = Vec::new();
+    for (r, wrapped) in wrapped.iter().enumerate() {
+        let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+        for k in 0..height {
+            let mut l = Line::new();
+            for (c, cell) in wrapped.iter().enumerate() {
+                if c > 0 {
+                    l = l.push(Style::Faint, " │ ");
+                }
+                let part = cell.get(k).cloned().unwrap_or_default();
+                let room = cw[c].saturating_sub(part.width());
+                let before = match t.align.get(c) {
+                    Some(Align::Right) => room,
+                    Some(Align::Center) => room / 2,
+                    _ => 0,
+                };
+                l = l.push(Style::Plain, " ".repeat(before));
+                l.0.extend(part.0);
+                l = l.push(Style::Plain, " ".repeat(room - before));
+            }
+            out.push(trim_end(l));
+        }
+        if r == 0 {
+            let rule: Vec<String> = cw.iter().map(|&w| "─".repeat(w)).collect();
+            out.push(Line::new().push(Style::Faint, rule.join("─┼─")));
+        }
+    }
+    out
+}
+
+/// The line without trailing blank space.
+fn trim_end(mut l: Line) -> Line {
+    while let Some((Style::Plain, s)) = l.0.last_mut() {
+        let kept = s.trim_end().len();
+        s.truncate(kept);
+        if !s.is_empty() {
+            break;
+        }
+        l.0.pop();
+    }
+    l
 }
 
 /// Consecutive characters of one style as one span.
@@ -618,44 +818,50 @@ fn to_line(chars: &[(char, Style)]) -> Line {
     l
 }
 
-/// `wrap` for one styled line: breaks only at spaces, each kept space in
-/// the style it had (a highlighted span stays one piece). Wrapped lines
-/// start `indent` columns in.
-fn wrap_spans(spans: &[(Style, String)], width: usize, indent: usize) -> Vec<Line> {
-    let chars: Vec<(char, Style)> = spans
-        .iter()
-        .flat_map(|(st, s)| s.chars().map(move |c| (c, *st)))
-        .collect();
+/// `wrap` for one styled line: `body` breaks only at spaces, each kept
+/// space in the style it had (a highlighted span stays one piece). `head`
+/// starts the first row and `hang` each row after it; neither is ever
+/// split from the text after it.
+fn wrap_spans(
+    head: &[(Style, String)],
+    body: &[(Style, String)],
+    width: usize,
+    hang: &[(Style, String)],
+) -> Vec<Line> {
+    let chars = |spans: &[(Style, String)]| -> Vec<(char, Style)> {
+        spans
+            .iter()
+            .flat_map(|(st, s)| s.chars().map(move |c| (c, *st)))
+            .collect()
+    };
     let cw = |c: &(char, Style)| c.0.width().unwrap_or(0);
-    if chars.iter().map(cw).sum::<usize>() <= width {
-        return vec![to_line(&chars)];
+    let (head, body, hang) = (chars(head), chars(body), chars(hang));
+    let head_w: usize = head.iter().map(cw).sum();
+    if head_w + body.iter().map(cw).sum::<usize>() <= width {
+        return vec![to_line(&[head, body].concat())];
     }
-    let lead = chars.iter().take_while(|(c, _)| c.is_whitespace()).count();
-    let rest = &chars[lead..];
+    let hang_w: usize = hang.iter().map(cw).sum();
     // Words, and the style of the space before each word after the first.
     let mut words: Vec<&[(char, Style)]> = Vec::new();
     let mut seps: Vec<Style> = Vec::new();
     let mut start = 0;
-    for (i, &(c, st)) in rest.iter().enumerate() {
+    for (i, &(c, st)) in body.iter().enumerate() {
         if c == ' ' {
-            words.push(&rest[start..i]);
+            words.push(&body[start..i]);
             seps.push(st);
             start = i + 1;
         }
     }
-    words.push(&rest[start..]);
+    words.push(&body[start..]);
     let mut rows = Vec::new();
-    let mut row: Vec<(char, Style)> = chars[..lead].to_vec();
-    let mut row_w = lead;
+    let mut row = head;
+    let mut row_w = head_w;
     let mut empty = true;
     for (k, word) in words.iter().enumerate() {
         let w: usize = word.iter().map(cw).sum();
         if !empty && row_w + 1 + w > width {
-            rows.push(std::mem::replace(
-                &mut row,
-                vec![(' ', Style::Plain); indent],
-            ));
-            row_w = indent;
+            rows.push(std::mem::replace(&mut row, hang.clone()));
+            row_w = hang_w;
             empty = true;
         }
         if !empty {
@@ -1037,6 +1243,8 @@ mod tests {
         );
         let code = "```\nlet a_very_long_line_of_code = call(argument_one, argument_two);\n```";
         assert_eq!(wrap(code, 20), code);
+        let tilde = "~~~\nlet a_very_long_line_of_code = call(argument_one, argument_two);\n~~~";
+        assert_eq!(wrap(tilde, 20), tilde);
         assert_eq!(
             wrap("averyveryverylongwordthatcannotbreak ok", 20),
             "averyveryverylongwordthatcannotbreak\nok"
@@ -1046,6 +1254,7 @@ mod tests {
     #[test]
     fn a_color_answer_renders_markdown_and_wraps_by_what_shows() {
         let text = |l: &Line| l.0.iter().map(|(_, s)| s.as_str()).collect::<String>();
+        let texts = |ls: &[Line]| ls.iter().map(text).collect::<Vec<_>>();
         // The markers take no room: 20 columns of visible text fit in 20.
         let one = answer("**bold** and `code` x", 20);
         assert_eq!(one.len(), 1);
@@ -1077,6 +1286,13 @@ mod tests {
         let fenced = answer("```\nlet x = **y**; // `z`\n```", 20);
         assert_eq!(text(&fenced[1]), "let x = **y**; // `z`");
         assert_eq!(fenced[0].0[0].0, Style::Faint);
+        let tilde = answer("~~~ rust\nlet x = ~~y~~;\n~~~", 20);
+        assert_eq!(texts(&tilde), ["~~~ rust", "let x = ~~y~~;", "~~~"]);
+        assert_eq!(tilde[2].0[0].0, Style::Faint);
+        // A setext title renders as a heading, its underline gone.
+        let title = answer("Title\n=====\nbody", 20);
+        assert_eq!(texts(&title), ["Title", "body"]);
+        assert_eq!(title[0].0[0].0, Style::Heading);
     }
 
     #[test]
@@ -1124,12 +1340,115 @@ mod tests {
         assert_eq!(texts(&wb), ["• a bullet item that", "  wraps here"]);
         // Not lists: emphasis, rules, numbers without a space, fenced code.
         assert_eq!(
-            texts(&answer("**bold** start\n---\n3.14 is pi\n1.5x faster", 40)),
-            ["bold start", "---", "3.14 is pi", "1.5x faster"]
+            texts(&answer(
+                "**bold** start\n* * *\n3.14 is pi\n1.5x faster",
+                20
+            )),
+            ["bold start", &"─".repeat(20), "3.14 is pi", "1.5x faster"]
         );
         let code = answer("```\n- raw\n1. raw\n```", 40);
         assert_eq!(text(&code[1]), "- raw");
         assert_eq!(text(&code[2]), "1. raw");
+    }
+
+    #[test]
+    fn a_color_answer_renders_blocks_like_a_preview() {
+        let text = |l: &Line| l.0.iter().map(|(_, s)| s.as_str()).collect::<String>();
+        let texts = |ls: &[Line]| ls.iter().map(text).collect::<Vec<_>>();
+        // Headings lose their markers: levels 1 and 2 colored, deeper bold,
+        // code in them still highlighted.
+        let h = answer("# Top\n## Run `x`\n### Deeper", 40);
+        assert_eq!(texts(&h), ["Top", "Run x", "Deeper"]);
+        assert_eq!(h[0].0, [(Style::Heading, "Top".into())]);
+        assert_eq!(h[1].0[1], (Style::Code, "x".into()));
+        assert_eq!(h[2].0, [(Style::Bold, "Deeper".into())]);
+        // A quote keeps its bars on every wrapped line, its text dimmed.
+        let q = answer("> > a quoted line that wraps", 20);
+        assert_eq!(texts(&q), ["│ │ a quoted line", "│ │ that wraps"]);
+        assert_eq!(q[1].0[1], (Style::Dim, "that wraps".into()));
+        // A task shows its box instead of a bullet; a numbered one keeps
+        // its number.
+        let t = answer("- [x] done\n- [ ] open item that wraps\n1. [ ] first", 20);
+        assert_eq!(
+            texts(&t),
+            ["☑ done", "☐ open item that", "  wraps", "1. ☐ first"]
+        );
+        assert_eq!(t[0].0[0], (Style::Green, "☑".into()));
+        // Footnotes are numbered by where they first show, defined or not
+        // referenced yet; an undefined one stays as typed.
+        let f = answer("b[^z] then a[^a] and [^none]\n\n[^a]: first\n[^z]: zed", 40);
+        assert_eq!(
+            texts(&f),
+            ["b[1] then a[2] and [^none]", "", "[2] first", "[1] zed"]
+        );
+        assert_eq!(f[0].0[1], (Style::Dim, "[1]".into()));
+    }
+
+    #[test]
+    fn a_color_answer_draws_tables_as_aligned_columns() {
+        let text = |l: &Line| l.0.iter().map(|(_, s)| s.as_str()).collect::<String>();
+        let texts = |ls: &[Line]| ls.iter().map(text).collect::<Vec<_>>();
+        let src = "| Name | Mid | N |\n|:--|:-:|--:|\n| **a** | x | 1 |\n| bb | yyy | 100 |";
+        let t = answer(src, 40);
+        assert_eq!(
+            texts(&t),
+            [
+                "Name │ Mid │   N",
+                "─────┼─────┼────",
+                "a    │  x  │   1",
+                "bb   │ yyy │ 100"
+            ]
+        );
+        assert_eq!(t[0].0[0], (Style::Bold, "Name".into()));
+        assert_eq!(t[2].0[0], (Style::Bold, "a".into()));
+        // Too wide: the widest column wraps at spaces, the others hold.
+        let wide = "| k | v |\n|---|---|\n| key | a long value that will not fit |";
+        assert_eq!(
+            texts(&answer(wide, 20)),
+            [
+                "k   │ v",
+                "────┼──────────────",
+                "key │ a long value",
+                "    │ that will not",
+                "    │ fit"
+            ]
+        );
+        // Narrower than its longest words: shown as typed, wrapped like text.
+        let words = "| a | b |\n|---|---|\n| averyveryverylongword | anotherverylongword |";
+        let raw = answer(words, 20);
+        assert_eq!(
+            texts(&raw).join(" ").split_whitespace().collect::<Vec<_>>(),
+            words.split_whitespace().collect::<Vec<_>>()
+        );
+        assert!(raw
+            .iter()
+            .flat_map(|l| &l.0)
+            .all(|(st, _)| *st == Style::Plain));
+        assert!(answer(src, 40).iter().all(|l| l.width() <= 40));
+    }
+
+    #[test]
+    fn emphasis_renders_with_its_own_escapes() {
+        let e = |b, i, s| {
+            Style::text(Em {
+                bold: b,
+                italic: i,
+                strike: s,
+            })
+        };
+        assert_eq!(e(false, false, false), Style::Plain);
+        assert_eq!(e(true, false, false), Style::Bold);
+        assert_eq!(e(true, true, false).sgr(), "\x1b[1;3m");
+        assert_eq!(e(false, false, true).sgr(), "\x1b[9m");
+        assert_eq!(
+            Style::Em(Em {
+                bold: false,
+                italic: true,
+                strike: false
+            })
+            .bold(),
+            e(true, true, false)
+        );
     }
 
     #[test]
