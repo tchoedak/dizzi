@@ -337,10 +337,10 @@ notes: Not built: designed before the code, kept as the plan.
 group: world
 purpose: Sole caller of LLM APIs behind one provider trait (D5).
 does: messages, tools, streaming; token and cost accounting
-effects: HTTPS to Anthropic and OpenAI
+effects: HTTPS to Anthropic and Chat Completions hosts; HTTP to a local Ollama
 fails: errors mapped to ModelError {rate_limit, auth, overload, invalid}; retries bounded and logged
-paths: crates/dizzi-loop/src/api.rs; crates/dizzi-loop/src/anthropic.rs; crates/dizzi-loop/src/sse.rs
-notes: Built 2026-11-24: the Anthropic Messages API over raw HTTP behind the Model trait; OpenAI not yet (D5). Streams since 2026-11-30: dizzi_loop::sse assembles the events into the non-streaming message (pure); a broken stream resends the request. Provider-neutral since 2026-12-01: Model::send takes a Request; Settings carries Provider, model, Effort; Provider::caps gives per-model Caps. History stays in the Messages API's block shape; each provider translates at its edge (anthropic.rs).
+paths: crates/dizzi-loop/src/api.rs; crates/dizzi-loop/src/anthropic.rs; crates/dizzi-loop/src/chat.rs; crates/dizzi-loop/src/providers.rs; crates/dizzi-loop/src/http.rs; crates/dizzi-loop/src/sse.rs
+notes: Built 2026-11-24: the Anthropic Messages API over raw HTTP behind the Model trait; OpenAI not yet (D5). Streams since 2026-11-30: dizzi_loop::sse assembles the events into the non-streaming message (pure); a broken stream resends the request. Provider-neutral since 2026-12-01: Model::send takes a Request; Settings carries Provider, model, Effort; Provider::caps gives per-model Caps. History stays in the Messages API's block shape; each provider translates at its edge (anthropic.rs). Chat Completions hosts since 2026-12-01 (chat.rs, providers.rs: Ollama built in, others in ~/.dizzi/providers.toml); http.rs holds the shared streaming POST and retries.
 
 ## HostEventContract [Contract] (proposed)
 group: contracts

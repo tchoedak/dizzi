@@ -147,6 +147,37 @@ pub struct Outcome {
 /// can print them into the conversation or spend them.
 pub const HIDDEN_ENV: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
 
+/// The text fields each tool cannot run without. Anthropic enforces the
+/// schemas (`strict`); other providers' models may send anything, and a
+/// missing field must not run as an empty one.
+fn check_input(name: &str, input: &Value) -> Result<(), String> {
+    let Some(obj) = input.as_object() else {
+        let raw = match input {
+            Value::String(s) => s.clone(),
+            v => v.to_string(),
+        };
+        let raw: String = raw.chars().take(200).collect();
+        return Err(format!("the call's arguments are not a JSON object: {raw}"));
+    };
+    let required: &[&str] = match name {
+        "read_file" => &["path"],
+        "write_file" => &["path", "content"],
+        "edit_file" => &["path", "old_string", "new_string"],
+        "bash" => &["command"],
+        _ => &[],
+    };
+    let missing: Vec<&str> = required
+        .iter()
+        .copied()
+        .filter(|k| !obj.get(*k).is_some_and(Value::is_string))
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{name} needs {} as text", missing.join(" and ")))
+    }
+}
+
 /// Kills a command started in its own process group, with everything it
 /// started. `child.kill()` alone would leave its children running, holding
 /// the output pipe open.
@@ -217,6 +248,15 @@ impl Workspace {
     }
 
     pub fn run(&self, name: &str, input: &Value) -> Outcome {
+        if let Err(why) = check_input(name, input) {
+            return Outcome {
+                content: format!("not run: {why}"),
+                is_error: true,
+                exit_code: None,
+                host_tool: name.to_string(),
+                host_input: input.clone(),
+            };
+        }
         let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("");
         let n = |k: &str| input.get(k).and_then(Value::as_u64);
         match name {
@@ -450,24 +490,37 @@ impl Workspace {
 
 /// Seatbelt profile: everything allowed except writing files outside the
 /// workspace, temporary directories and tool caches.
-/// Files that hold credentials for dizzi itself: commands may not read them,
-/// even though the sandbox otherwise allows reads anywhere.
-pub fn unreadable_files() -> Vec<PathBuf> {
+/// Where dizzi keeps its providers' credentials (`<provider>-key`):
+/// commands may not read any `*-key` there, even though the sandbox
+/// otherwise allows reads anywhere.
+pub fn key_dirs() -> Vec<PathBuf> {
     match std::env::var("HOME") {
-        Ok(h) if !h.is_empty() => vec![PathBuf::from(h).join(".dizzi/anthropic-key")],
+        Ok(h) if !h.is_empty() => vec![PathBuf::from(h).join(".dizzi")],
         _ => Vec::new(),
     }
 }
 
 pub fn seatbelt_profile(root: &Path) -> String {
-    profile(root, &unreadable_files())
+    profile(root, &key_dirs())
+}
+
+/// `s` as a literal inside a Seatbelt regex.
+fn regex_literal(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if "\\.^$|?*+()[]{}\"".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn quote(p: &str) -> String {
     p.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn profile(root: &Path, unreadable: &[PathBuf]) -> String {
+fn profile(root: &Path, key_dirs: &[PathBuf]) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
     let mut writable = vec![
         root.display().to_string(),
@@ -491,10 +544,15 @@ fn profile(root: &Path, unreadable: &[PathBuf]) -> String {
         .collect();
     let mut p =
         format!("(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*{paths})\n");
-    if !unreadable.is_empty() {
-        let files: String = unreadable
+    if !key_dirs.is_empty() {
+        let files: String = key_dirs
             .iter()
-            .map(|f| format!(" (literal \"{}\")", quote(&f.display().to_string())))
+            .map(|d| {
+                format!(
+                    " (regex #\"^{}/[^/]*-key$\")",
+                    regex_literal(&d.display().to_string())
+                )
+            })
             .collect();
         p.push_str(&format!("(deny file-read* file-write*{files})\n"));
     }
@@ -667,26 +725,60 @@ mod tests {
     fn the_sandbox_cannot_read_dizzi_credentials() {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
-        let secret = root.join("anthropic-key");
-        let other = root.join("other.txt");
-        fs::write(&secret, "s").unwrap();
+        // A dot in the path must not match any character.
+        let keys = root.join("d.zzi");
+        fs::create_dir(&keys).unwrap();
+        let lookalike = root.join("dxzzi");
+        fs::create_dir(&lookalike).unwrap();
+        let other = keys.join("key-notes.txt");
         fs::write(&other, "o").unwrap();
+        fs::write(lookalike.join("x-key"), "l").unwrap();
         let cat = |f: &Path| {
             Command::new("/usr/bin/sandbox-exec")
                 .arg("-p")
-                .arg(profile(&root, std::slice::from_ref(&secret)))
+                .arg(profile(&root, std::slice::from_ref(&keys)))
                 .args(["/bin/cat"])
                 .arg(f)
                 .output()
                 .unwrap()
         };
-        let denied = cat(&secret);
-        assert!(
-            !denied.status.success() && denied.stdout.is_empty(),
-            "{denied:?}"
-        );
+        for name in ["anthropic-key", "openrouter-key"] {
+            let secret = keys.join(name);
+            fs::write(&secret, "s").unwrap();
+            let denied = cat(&secret);
+            assert!(
+                !denied.status.success() && denied.stdout.is_empty(),
+                "{name}: {denied:?}"
+            );
+        }
         assert_eq!(cat(&other).stdout, b"o", "other reads still work");
-        assert!(seatbelt_profile(&root).contains(".dizzi/anthropic-key"));
+        assert_eq!(cat(&lookalike.join("x-key")).stdout, b"l");
+        assert!(seatbelt_profile(&root).contains(r"\.dizzi/[^/]*-key$"));
+    }
+
+    #[test]
+    fn calls_without_their_arguments_are_refused_not_run_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path(), false).unwrap();
+        let o = ws.run("bash", &json!("{oops"));
+        assert!(
+            o.is_error && o.content.contains("not a JSON object: {oops"),
+            "{}",
+            o.content
+        );
+        let o = ws.run("write_file", &json!({"path": "a.txt"}));
+        assert!(
+            o.is_error && o.content.contains("needs content as text"),
+            "{}",
+            o.content
+        );
+        assert!(!dir.path().join("a.txt").exists());
+        let o = ws.run("bash", &json!({"command": null}));
+        assert!(o.content.contains("needs command"), "{}", o.content);
+        assert!(
+            !ws.run("bash", &json!({"command": "true", "timeout_secs": null}))
+                .is_error
+        );
     }
 
     #[test]

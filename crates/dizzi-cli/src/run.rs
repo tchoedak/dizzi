@@ -15,7 +15,8 @@ use anyhow::{Context, Result};
 use dizzi_client::DaemonClient;
 use dizzi_loop::agent::{Agent, Origin, TurnEnd};
 use dizzi_loop::anthropic::Anthropic;
-use dizzi_loop::api::{parse_model, Effort, Model, Provider, Settings, Usage};
+use dizzi_loop::api::{parse_model, Effort, Model, Pricing, Provider, Settings, Usage};
+use dizzi_loop::chat::Chat;
 use dizzi_loop::gating::GateStats;
 use dizzi_loop::harness::{Daemon, Detached, Harness};
 use dizzi_loop::tools::Workspace;
@@ -60,6 +61,8 @@ struct Screen {
     focus: Option<Focus>,
     /// The terminal the human types at, quieted while a turn runs.
     tty: Option<Tty>,
+    /// How the cost lines price the session's tokens.
+    pricing: Pricing,
 }
 
 /// `path` with the home directory as `~`.
@@ -102,10 +105,7 @@ fn run_turn(
 ) -> Result<(TurnEnd, Face)> {
     let Some(focus) = &screen.focus else {
         let end = agent.turn(text, origin)?;
-        eprintln!(
-            "{}",
-            cost_line(&end.usage, &agent.total, &agent.settings.model)
-        );
+        eprintln!("{}", cost_line(&end.usage, &agent.total, &screen.pricing));
         if let Some(g) = gate_line(&agent.gate.stats) {
             eprintln!("{g}");
         }
@@ -124,7 +124,7 @@ fn run_turn(
     let end = r?;
     let face = Face::after(&end.stop_reason, agent.ledger());
     let color = focus.color();
-    let model = &agent.settings.model;
+    let model = &screen.pricing;
     let line = summary_line(&Summary {
         face,
         calls: fin.calls,
@@ -189,9 +189,12 @@ fn k(n: u64) -> String {
     }
 }
 
-fn dollars(u: &Usage, model: &str) -> String {
-    u.dollars(model)
-        .map_or("price unknown".into(), |d| format!("~${d:.2}"))
+fn dollars(u: &Usage, p: &Pricing) -> String {
+    match p.dollars(u) {
+        Some(d) => format!("~${d:.2}"),
+        None if u.unreported => "tokens unreported".into(),
+        None => "price unknown".into(),
+    }
 }
 
 /// Which instruction files the system prompt holds, so a missing or cut
@@ -229,7 +232,7 @@ fn searches(u: &Usage) -> String {
     }
 }
 
-pub fn cost_line(turn: &Usage, total: &Usage, model: &str) -> String {
+pub fn cost_line(turn: &Usage, total: &Usage, model: &Pricing) -> String {
     format!(
         "[turn: in {} (cache read {}, written {}) out {}{} · {} | session {}]",
         k(turn.input),
@@ -243,7 +246,7 @@ pub fn cost_line(turn: &Usage, total: &Usage, model: &str) -> String {
 }
 
 /// The session's tokens and cost, shown when the REPL ends.
-pub fn session_line(total: &Usage, model: &str) -> String {
+pub fn session_line(total: &Usage, model: &Pricing) -> String {
     format!(
         "[session: in {} (cache read {}, written {}) out {}{} · {}]",
         k(total.input),
@@ -283,12 +286,12 @@ pub fn settings_for(
     let base = recorded.cloned().unwrap_or_default();
     let model = model.as_deref().map(parse_model).transpose()?;
     if let (Some(r), Some((p, m))) = (recorded, &model) {
-        if (*p, m.as_str()) != (r.provider, r.model.as_str()) {
+        if (p, m) != (&r.provider, &r.model) {
             anyhow::bail!(
                 "the session ran on {}; resuming it on {} would drop its thinking",
                 r.model_label(),
                 Settings {
-                    provider: *p,
+                    provider: p.clone(),
                     model: m.clone(),
                     ..base.clone()
                 }
@@ -360,8 +363,9 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         focus: (std::io::stdout().is_terminal() && !args.plain)
             .then(|| Focus::new(workspace.live.clone(), color)),
         tty: None,
+        pricing: Pricing::Unknown,
     };
-    let screen = Screen {
+    let mut screen = Screen {
         tty: (screen.focus.is_some() && std::io::stdin().is_terminal()).then(Tty::default),
         ..screen
     };
@@ -390,9 +394,24 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         args.max_tokens,
         args.web,
     )?;
-    let model: Arc<dyn Model> = match settings.provider {
+    let model: Arc<dyn Model> = match &settings.provider {
         Provider::Anthropic => Arc::new(Anthropic::from_env()?),
+        Provider::Chat(name) => Arc::new(Chat::new(name, dizzi_loop::providers::load(home, name)?)),
     };
+    // Refused here, before the session starts, rather than at the first
+    // request.
+    let effort = match model.effort(settings.effort) {
+        Ok(Some(_)) => settings.effort.to_string(),
+        Ok(None) if args.effort.is_some() => anyhow::bail!(
+            "{} is not sent an effort; for models that think, set reasoning_effort = true under [{}] in ~/.dizzi/{}",
+            settings.provider.name(),
+            settings.provider.name(),
+            dizzi_loop::providers::FILE
+        ),
+        Ok(None) => "not sent".into(),
+        Err(e) => return Err(e.context(format!("--effort for {}", settings.model_label()))),
+    };
+    screen.pricing = model.pricing(&settings.model);
     let harness: Arc<dyn Harness> = if args.daemon {
         Arc::new(Daemon::new(DaemonClient::new(socket)))
     } else {
@@ -462,7 +481,7 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
             format!(
                 " · {} · effort {} · sandbox {}",
                 agent.settings.model_label(),
-                agent.settings.effort,
+                effort,
                 if args.sandbox { "on" } else { "OFF" },
             ),
         );
@@ -667,7 +686,7 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     }
     // Hand the terminal back before the last line.
     drop(term);
-    let last = session_line(&agent.total, &agent.settings.model);
+    let last = session_line(&agent.total, &screen.pricing);
     if screen.focus.is_some() {
         let l = Line::new()
             .push(Style::Accent, DOZING)
@@ -692,13 +711,14 @@ mod tests {
             cache_write: 0,
             cache_write_1h: 0,
             web_searches: 0,
+            unreported: false,
         };
-        let line = cost_line(&u, &u, "claude-opus-5-5");
+        let line = cost_line(&u, &u, &Pricing::Anthropic("claude-opus-5-5".into()));
         assert!(
             line.starts_with("[turn: in 1.5k (cache read 12.0k, written 0) out 200 · ~$0.01"),
             "{line}"
         );
-        assert!(cost_line(&u, &u, "other").contains("price unknown"));
+        assert!(cost_line(&u, &u, &Pricing::Unknown).contains("price unknown"));
         assert_eq!(gate_line(&GateStats::default()), None);
         let g = GateStats {
             raw: 40_000,
@@ -720,9 +740,10 @@ mod tests {
             cache_write: 0,
             cache_write_1h: 0,
             web_searches: 0,
+            unreported: false,
         };
         assert_eq!(
-            session_line(&total, "claude-opus-5-5"),
+            session_line(&total, &Pricing::Anthropic("claude-opus-5-5".into())),
             "[session: in 1.5k (cache read 12.0k, written 0) out 200 · ~$0.01]"
         );
     }
@@ -736,6 +757,7 @@ mod tests {
             cache_write: 0,
             cache_write_1h: 0,
             web_searches: 0,
+            unreported: false,
         };
         // 0.80 input + 0.60 output + 0.20 cache read + 0.20 cache write.
         let total = Usage {
@@ -745,8 +767,9 @@ mod tests {
             cache_write: 40_000,
             cache_write_1h: 0,
             web_searches: 0,
+            unreported: false,
         };
-        let line = cost_line(&turn, &total, "claude-opus-5-5");
+        let line = cost_line(&turn, &total, &Pricing::Anthropic("claude-opus-5-5".into()));
         assert!(line.contains("· ~$0.01 |"), "{line}");
         assert!(line.ends_with("| session ~$1.80]"), "{line}");
     }
@@ -770,10 +793,21 @@ mod tests {
         for same in ["claude-sonnet-5-5", "anthropic:claude-sonnet-5-5"] {
             assert!(settings_for(Some(&recorded), Some(same.into()), None, None, true).is_ok());
         }
-        let e = settings_for(None, Some("nope:m".into()), None, None, true)
+        let e = settings_for(None, Some("Bad Name:m".into()), None, None, true)
             .unwrap_err()
             .to_string();
-        assert!(e.contains("unknown provider"), "{e}");
+        assert!(e.contains("not a provider name"), "{e}");
+        // A Chat host: no web tools, and a session on it resumes only on it.
+        let local = settings_for(None, Some("ollama:qwen3:4b".into()), None, None, true).unwrap();
+        assert_eq!(local.provider, Provider::Chat("ollama".into()));
+        assert!(!local.web);
+        let e = settings_for(Some(&local), Some("qwen3:4b".into()), None, None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("ran on ollama:qwen3:4b; resuming it on qwen3:4b"),
+            "{e}"
+        );
         let e = settings_for(
             Some(&recorded),
             Some("claude-opus-5-5".into()),

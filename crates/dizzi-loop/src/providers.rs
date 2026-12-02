@@ -1,0 +1,175 @@
+//! Chat Completions hosts: `~/.dizzi/providers.toml`, one table per host,
+//! and its key in `~/.dizzi/<name>-key` (never in the TOML, so the file can
+//! be shared; the sandbox keeps commands from reading any `*-key` there).
+//!
+//! ```toml
+//! [openrouter]
+//! base_url = "https://openrouter.ai/api/v1"
+//! reasoning_effort = true          # send --effort as reasoning_effort
+//! [openrouter.prices."qwen/qwen3-coder"]
+//! input = 0.22                     # dollars per million tokens
+//! output = 0.95
+//! cache_read = 0.02                # optional; defaults to input
+//! ```
+//!
+//! `ollama` is built in (`http://localhost:11434/v1`, free, effort not
+//! sent); a table for it overrides those.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+
+use crate::api::{Price, Pricing, Provider};
+
+pub const FILE: &str = "providers.toml";
+pub const OLLAMA: &str = "ollama";
+const OLLAMA_URL: &str = "http://localhost:11434/v1";
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Entry {
+    pub base_url: Option<String>,
+    pub reasoning_effort: Option<bool>,
+    /// Every model is free (a host on this machine).
+    pub free: Option<bool>,
+    #[serde(default)]
+    pub prices: BTreeMap<String, Price>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatConfig {
+    pub base_url: String,
+    pub key: Option<String>,
+    /// Send `--effort` as `reasoning_effort`. Off by default: hosts refuse
+    /// it for models that do not think (Ollama returns 400).
+    pub reasoning_effort: bool,
+    pub free: bool,
+    pub prices: BTreeMap<String, Price>,
+}
+
+impl ChatConfig {
+    pub fn pricing(&self, model: &str) -> Pricing {
+        if self.free {
+            return Pricing::Free;
+        }
+        self.prices
+            .get(model)
+            .map_or(Pricing::Unknown, |p| Pricing::PerMillion(*p))
+    }
+}
+
+pub fn parse(text: &str) -> Result<BTreeMap<String, Entry>> {
+    let entries: BTreeMap<String, Entry> = toml::from_str(text)?;
+    for name in entries.keys() {
+        match name.parse::<Provider>()? {
+            Provider::Chat(_) => {}
+            Provider::Anthropic => bail!("[{name}] is not a Chat Completions host"),
+        }
+    }
+    Ok(entries)
+}
+
+/// The host `name`, from its entry (if any) over the built-in defaults.
+pub fn resolve(name: &str, entry: Option<&Entry>, key: Option<String>) -> Result<ChatConfig> {
+    let builtin = name == OLLAMA;
+    let entry = entry.cloned().unwrap_or_default();
+    let base_url = match (entry.base_url, builtin) {
+        (Some(u), _) => u,
+        (None, true) => OLLAMA_URL.into(),
+        (None, false) => bail!(
+            "no base_url for {name}: add [{name}] with base_url = \"https://.../v1\" to ~/.dizzi/{FILE}"
+        ),
+    };
+    Ok(ChatConfig {
+        base_url,
+        key,
+        reasoning_effort: entry.reasoning_effort.unwrap_or(false),
+        free: entry.free.unwrap_or(builtin),
+        prices: entry.prices,
+    })
+}
+
+/// Reads the host's entry and key from `home`.
+pub fn load(home: &Path, name: &str) -> Result<ChatConfig> {
+    let path = home.join(FILE);
+    let entries = match std::fs::read_to_string(&path) {
+        Ok(text) => parse(&text).with_context(|| format!("parse {}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    let key_path = home.join(format!("{name}-key"));
+    let key = match std::fs::read_to_string(&key_path) {
+        Ok(k) if k.trim().is_empty() => bail!("{} is empty", key_path.display()),
+        Ok(k) => Some(k.trim().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("read {}", key_path.display())),
+    };
+    resolve(name, entries.get(name), key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ollama_is_built_in_and_others_need_a_base_url() {
+        let o = resolve(OLLAMA, None, None).unwrap();
+        assert_eq!(o.base_url, OLLAMA_URL);
+        assert!(o.free && !o.reasoning_effort && o.key.is_none());
+        assert_eq!(o.pricing("qwen3:4b"), Pricing::Free);
+        let e = resolve("openrouter", None, None).unwrap_err().to_string();
+        assert!(
+            e.contains("[openrouter]") && e.contains("providers.toml"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn entries_override_and_price_their_models() {
+        let entries = parse(
+            r#"
+            [ollama]
+            reasoning_effort = true
+            [openrouter]
+            base_url = "https://openrouter.ai/api/v1"
+            [openrouter.prices."qwen/qwen3-coder"]
+            input = 0.2
+            output = 0.8
+            "#,
+        )
+        .unwrap();
+        let o = resolve(OLLAMA, entries.get(OLLAMA), None).unwrap();
+        assert!(o.reasoning_effort && o.free);
+        let r = resolve("openrouter", entries.get("openrouter"), Some("k".into())).unwrap();
+        assert!(!r.free);
+        assert_eq!(r.key.as_deref(), Some("k"));
+        assert_eq!(
+            r.pricing("qwen/qwen3-coder"),
+            Pricing::PerMillion(Price {
+                input: 0.2,
+                output: 0.8,
+                cache_read: None
+            })
+        );
+        assert_eq!(r.pricing("other"), Pricing::Unknown);
+        assert!(parse("[anthropic]\nbase_url = \"x\"").is_err());
+        assert!(parse("[x]\nbase_ur = \"typo\"").is_err());
+    }
+
+    #[test]
+    fn the_key_comes_from_its_own_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load(dir.path(), OLLAMA).unwrap().key, None);
+        std::fs::write(dir.path().join("ollama-key"), "secret\n").unwrap();
+        assert_eq!(
+            load(dir.path(), OLLAMA).unwrap().key.as_deref(),
+            Some("secret")
+        );
+        std::fs::write(dir.path().join("ollama-key"), " \n").unwrap();
+        assert!(load(dir.path(), OLLAMA).is_err());
+        std::fs::write(dir.path().join(FILE), "not toml [").unwrap();
+        assert!(load(dir.path(), OLLAMA).is_err());
+    }
+}

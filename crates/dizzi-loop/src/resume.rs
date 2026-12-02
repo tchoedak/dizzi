@@ -164,9 +164,12 @@ mod tests {
         assert_eq!(new.settings, old.settings);
         let e = format!(
             "{:#}",
-            replay(&start(r#","provider":"elsewhere""#)).unwrap_err()
+            replay(&start(r#","provider":"Not Valid""#)).unwrap_err()
         );
-        assert!(e.contains("unknown provider"), "{e}");
+        assert!(e.contains("not a provider name"), "{e}");
+        let chat = replay(&start(r#","provider":"ollama""#)).unwrap();
+        assert_eq!(chat.settings.provider, Provider::Chat("ollama".into()));
+        assert!(!chat.settings.caps().turn_scoped_system);
         let bad = start("").replace(r#""high""#, r#""turbo""#);
         assert!(replay(&bad).is_err());
     }

@@ -5,13 +5,16 @@
 pub mod agent;
 pub mod anthropic;
 pub mod api;
+pub mod chat;
 pub mod gating;
 pub mod harness;
 pub mod header;
 pub mod history;
+pub mod http;
 pub mod instructions;
 pub mod interrupt;
 pub mod nap;
+pub mod providers;
 pub mod resume;
 pub mod sse;
 pub mod tools;
