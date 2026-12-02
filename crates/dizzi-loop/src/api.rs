@@ -97,18 +97,18 @@ pub struct Request<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Provider {
     Anthropic,
+    /// OpenAI's Responses API.
+    OpenAI,
     /// A host with an OpenAI-compatible Chat Completions API, by its name in
     /// `~/.dizzi/providers.toml` (`ollama` is built in).
     Chat(String),
 }
 
-/// Names that will mean another API, so a Chat host may not take them.
-const RESERVED: [&str; 1] = ["openai"];
-
 impl Provider {
     pub fn name(&self) -> &str {
         match self {
             Provider::Anthropic => "anthropic",
+            Provider::OpenAI => "openai",
             Provider::Chat(n) => n,
         }
     }
@@ -117,6 +117,7 @@ impl Provider {
     pub fn caps(&self, model: &str) -> Caps {
         match self {
             Provider::Anthropic => crate::anthropic::caps(model),
+            Provider::OpenAI => crate::responses::CAPS,
             Provider::Chat(_) => crate::chat::CAPS,
         }
     }
@@ -128,8 +129,8 @@ impl FromStr for Provider {
         if s == "anthropic" {
             return Ok(Provider::Anthropic);
         }
-        if RESERVED.contains(&s) {
-            bail!("the {s} provider is not built yet; a Chat Completions host needs another name in ~/.dizzi/providers.toml");
+        if s == "openai" {
+            return Ok(Provider::OpenAI);
         }
         let valid = !s.is_empty()
             && s.chars()
@@ -233,7 +234,7 @@ impl Settings {
     pub fn model_label(&self) -> String {
         match &self.provider {
             Provider::Anthropic => self.model.clone(),
-            Provider::Chat(n) => format!("{n}:{}", self.model),
+            p => format!("{}:{}", p.name(), self.model),
         }
     }
 }
@@ -359,8 +360,10 @@ mod tests {
             parse_model("ollama:qwen3:4b").unwrap(),
             (Provider::Chat("ollama".into()), "qwen3:4b".into())
         );
-        let e = parse_model("openai:gpt-5").unwrap_err().to_string();
-        assert!(e.contains("not built yet"), "{e}");
+        assert_eq!(
+            parse_model("openai:gpt-x").unwrap(),
+            (Provider::OpenAI, "gpt-x".into())
+        );
         assert!(parse_model("Bad Name:m").is_err());
         assert!(parse_model("anthropic:").is_err());
         let s = Settings {

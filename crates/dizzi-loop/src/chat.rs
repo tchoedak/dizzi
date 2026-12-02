@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 
 use crate::api::{Caps, Effort, Model, Pricing, Request};
 use crate::http;
-use crate::providers::ChatConfig;
+use crate::providers::HostConfig;
 use crate::sse::{Shown, StreamError};
 
 /// No provider-run tools, and the workspace header goes at the end of the
@@ -29,7 +29,7 @@ pub const CAPS: Caps = Caps {
 pub const REASONING: &str = "reasoning";
 
 /// The text of a tool result's content: a string, or text blocks.
-fn result_text(content: &Value) -> Result<String> {
+pub(crate) fn result_text(content: &Value) -> Result<String> {
     match content {
         Value::String(s) => Ok(s.clone()),
         Value::Array(blocks) => blocks
@@ -106,7 +106,7 @@ pub fn messages(system: &str, history: &[Value]) -> Result<Vec<Value>> {
 /// A call's input as the `arguments` string. Arguments that were not JSON
 /// are kept as the string the model wrote (see `Events::finish`), so they go
 /// back exactly as they came.
-fn arguments(input: &Value) -> String {
+pub(crate) fn arguments(input: &Value) -> String {
     match input {
         Value::String(raw) => raw.clone(),
         v => v.to_string(),
@@ -331,11 +331,11 @@ pub struct Chat {
     agent: ureq::Agent,
     url: String,
     headers: Vec<(&'static str, String)>,
-    config: ChatConfig,
+    config: HostConfig,
 }
 
 impl Chat {
-    pub fn new(name: &str, config: ChatConfig) -> Self {
+    pub fn new(name: &str, config: HostConfig) -> Self {
         let mut headers = Vec::new();
         if let Some(k) = &config.key {
             headers.push(("authorization", format!("Bearer {k}")));
