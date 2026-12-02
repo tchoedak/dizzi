@@ -487,6 +487,86 @@ fn a_stream_that_breaks_is_sent_again_and_only_the_whole_answer_is_kept() {
     assert_eq!(assistants, 1);
 }
 
+/// A refusal the server's own fallback did not serve is sent again, as it
+/// was, to the fallback model with the fallback credit, and the turn ends
+/// with the fallback model's answer instead of the refusal.
+#[test]
+fn a_refusal_without_a_server_fallback_is_recovered_on_the_fallback_model() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("h");
+    fs::create_dir_all(&home).unwrap();
+    let token = format!("credit-{}", 7);
+    let mut refused = reply(
+        "refusal",
+        json!([{"type": "thinking", "thinking": "", "signature": "sig-1"}]),
+    );
+    refused["stop_details"] = json!({"type": "refusal", "category": "cyber",
+        "fallback_credit_token": token, "fallback_has_prefill_claim": false,
+        "recommended_model": null});
+    let mut answer = reply("end_turn", json!([{"type": "text", "text": "Answered."}]));
+    answer["model"] = json!("claude-opus-4-8");
+    let (url, seen) = stub(vec![refused, answer]);
+    let out = Command::new(dizzi_bin())
+        .args([
+            "run",
+            "--no-sandbox",
+            "--no-daemon",
+            "--no-review",
+            "-p",
+            "explain the scanner",
+        ])
+        .current_dir(tmp.path())
+        .env("DIZZI_HOME", &home)
+        .env("CLAUDE_CONFIG_DIR", &home)
+        .env("ANTHROPIC_BASE_URL", &url)
+        .env("ANTHROPIC_API_KEY", format!("test-{}", "key"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    // Retry notices are shown with the turn, on stdout.
+    let shown = format!("{}{stderr}", String::from_utf8_lossy(&out.stdout));
+    assert!(
+        shown.contains("declined (cyber); sending it to claude-opus-4-8"),
+        "{shown}"
+    );
+    assert!(shown.contains("Answered."), "{shown}");
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let (first, retry) = (&seen[0].1, &seen[1].1);
+    assert_eq!(
+        (&first["model"], &first["fallbacks"]),
+        (&json!("claude-opus-5-5"), &json!("default"))
+    );
+    assert_eq!(retry["model"], "claude-opus-4-8");
+    assert_eq!(retry["fallback_credit_token"], json!(token));
+    assert!(retry.get("fallbacks").is_none());
+    for k in ["system", "messages", "tools", "thinking", "output_config"] {
+        assert_eq!(retry[k], first[k], "{k} must match the refused request");
+    }
+    assert!(seen[0]
+        .0
+        .get("anthropic-beta")
+        .is_some_and(|b| b.contains("fallback-credit-2026-07-01")));
+
+    // Both attempts are in the transcript's usage; the answer is recorded.
+    let t = fs::read_dir(home.join("sessions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let entry: Value = fs::read_to_string(t)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|e| e["type"] == "assistant")
+        .unwrap();
+    assert_eq!(entry["message"]["model"], "claude-opus-4-8");
+    assert_eq!(entry["message"]["usage"]["input_tokens"], 200);
+}
+
 #[test]
 fn a_resumed_session_extends_the_last_request_byte_for_byte() {
     let tmp = tempfile::tempdir().unwrap();
