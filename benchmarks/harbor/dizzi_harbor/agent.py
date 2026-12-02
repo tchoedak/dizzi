@@ -10,7 +10,8 @@ build from `benchmarks/build-linux.sh <arch>` instead.
 Each trial runs one `dizzi run -p <instruction>`. The container is the
 sandbox, so dizzi runs with `--no-sandbox` (its own sandbox is macOS
 Seatbelt), `--no-daemon` (no dizzid in the container) and `--no-review`.
-dizzi's transcript is copied to `/logs/agent/sessions/`, which Harbor keeps,
+dizzi's transcripts are written to `/logs/agent/sessions/`, which Harbor
+keeps even when it kills a run at its timeout,
 and its token counts and cost estimate are reported to Harbor.
 
 Model names are Harbor's `provider/model` (`anthropic/claude-opus-5-5`,
@@ -47,6 +48,8 @@ RELEASES = "https://github.com/tchoedak/dizzi/releases"
 INSTALL_DIR = "/installed-agent"
 # Outside /logs, so a key written here never reaches the results.
 DIZZI_HOME = "/installed-agent/dizzi-home"
+# dizzi's transcripts, in the logs Harbor keeps (DIZZI_HOME/sessions links here).
+SESSIONS = "/logs/agent/sessions"
 ARCHES = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
 
 
@@ -187,7 +190,12 @@ class DizziAgent(BaseInstalledAgent):
             environment,
             command=(
                 f"chmod 755 {INSTALL_DIR}/dizzi && mkdir -p {DIZZI_HOME} && "
-                f"chmod 777 {DIZZI_HOME} && {INSTALL_DIR}/dizzi --version"
+                f"chmod 777 {DIZZI_HOME} && "
+                # Transcripts are written straight into Harbor's logs, so a
+                # run killed by its timeout still leaves one.
+                f"mkdir -p {SESSIONS} && chmod 777 {SESSIONS} && "
+                f"ln -sfn {SESSIONS} {DIZZI_HOME}/sessions && "
+                f"{INSTALL_DIR}/dizzi --version"
             ),
         )
 
@@ -233,14 +241,11 @@ class DizziAgent(BaseInstalledAgent):
         if self.options.reasoning_effort:
             args[2:2] = ["--effort", self.options.reasoning_effort]
         cmd = " ".join(shlex.quote(a) for a in args)
-        # The transcript is copied out whether or not the run succeeded, and
-        # the run's exit status is kept.
         await self.exec_as_agent(
             environment,
             command=(
                 'export HOME="${HOME:-/root}"; mkdir -p /logs/agent; '
-                f"{cmd} 2>&1 | tee /logs/agent/dizzi.txt; status=$?; "
-                f"cp -r {DIZZI_HOME}/sessions /logs/agent/ 2>/dev/null; exit $status"
+                f"{cmd} 2>&1 | tee /logs/agent/dizzi.txt"
             ),
             env=self._env(),
         )
