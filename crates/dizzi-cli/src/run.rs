@@ -25,13 +25,17 @@ use dizzi_loop::tools::Workspace;
 use dizzi_loop::view::{Plain, View};
 use signal_hook::consts::SIGINT;
 
-use crate::focus::{summary_line, Focus, Line, Style, Summary};
+use crate::focus::{summary_lines, Focus, Line, Style, Summary};
 use crate::mascot::{Face, DOZING};
 use crate::prompt::Read;
 use crate::tty::Tty;
 
 /// Review wakes followed in one `-p` run.
 const MAX_WAKES: usize = 3;
+
+/// The line under the banner. It fits 80 columns, so it never wraps mid-word
+/// in a terminal of common width; `/model` or `/effort` alone says more.
+const HELP: &str = "Ctrl-C interrupts · /model, /effort, /clear, /exit · Ctrl-C twice quits";
 
 /// Two Ctrl-Cs at the prompt this close together quit.
 const QUIT_WINDOW: Duration = Duration::from_secs(2);
@@ -204,18 +208,24 @@ fn run_turn(
     let face = Face::after(&end.stop_reason, agent.ledger());
     let color = focus.color();
     let model = screen.price(&agent.settings.provider, &agent.settings.model);
-    let line = summary_line(&Summary {
-        face,
-        calls: fin.calls,
-        took: fin.took,
-        cost: &dollars(&end.usage, &model),
-        context: &k(agent.ledger().context_tokens),
-        session: &screen.session(&agent.spent),
-        verdict: verdict(&end.stop_reason, face),
-    });
+    let width = crossterm::terminal::size().map_or(80, |(w, _)| w as usize);
+    let lines = summary_lines(
+        &Summary {
+            face,
+            calls: fin.calls,
+            took: fin.took,
+            cost: &dollars(&end.usage, &model),
+            context: &k(agent.ledger().context_tokens),
+            session: &screen.session(&agent.spent),
+            verdict: verdict(&end.stop_reason, face),
+        },
+        width.saturating_sub(1),
+    );
     let mut out = String::new();
-    out.push_str(&line.render(color));
-    out.push('\n');
+    for l in lines {
+        out.push_str(&l.render(color));
+        out.push('\n');
+    }
     for n in fin.notes.iter().filter(|n| *n != "dizzi: interrupted") {
         let l = Line::new()
             .push(Style::Yellow, "! ")
@@ -229,7 +239,6 @@ fn run_turn(
     }
     let answer = end.text.trim();
     if !answer.is_empty() {
-        let width = crossterm::terminal::size().map_or(80, |(w, _)| w as usize);
         out.push('\n');
         if color {
             for l in crate::focus::answer(answer, width.saturating_sub(1)) {
@@ -791,10 +800,7 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     eprintln!(
         "{}",
         Line::new()
-            .push(
-                Style::Faint,
-                "Type a request; Ctrl-C interrupts a turn; /model and /effort switch; /clear starts a new session; /exit, end of input or Ctrl-C twice quits."
-            )
+            .push(Style::Faint, HELP)
             .render(color && std::io::stderr().is_terminal())
     );
     let (tx, rx) = mpsc::channel::<Input>();
@@ -1125,6 +1131,7 @@ mod tests {
         assert_eq!(command("/effort  low"), Some(("/effort", "low")));
         assert_eq!(command("/exit"), Some(("/exit", "")));
         assert_eq!(command(" /clear"), Some(("/clear", "")));
+        assert!(unicode_width::UnicodeWidthStr::width(HELP) <= 80, "{HELP}");
         assert_eq!(command("/clearly a prompt"), None);
         assert_eq!(command("/models"), None);
         assert_eq!(command("/Users/me/a.rs fails to build"), None);
