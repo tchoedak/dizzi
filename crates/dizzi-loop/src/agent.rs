@@ -18,6 +18,7 @@ use crate::harness::Harness;
 use crate::header::{self, Body, Ledger};
 use crate::history::History;
 use crate::instructions::{self, Loaded};
+use crate::mcp::Mcp;
 use crate::nap;
 use crate::resume::Resumed;
 use crate::sse::Shown;
@@ -85,6 +86,18 @@ pub struct Agent {
     /// The instruction files in the system prompt, the human's first. Empty
     /// for a resumed session, whose recorded prompt is reused.
     pub instructions: Vec<Loaded>,
+    /// dizzi's tools and the MCP tools, fixed for the session: changing
+    /// the list would drop the session's thinking.
+    tools: Value,
+}
+
+/// The tool list a session sends: dizzi's own, then the MCP tools.
+fn tool_list(mcp: &Mcp) -> Value {
+    let mut t = definitions();
+    if let Some(a) = t.as_array_mut() {
+        a.extend(mcp.definitions());
+    }
+    t
 }
 
 impl Agent {
@@ -107,6 +120,10 @@ impl Agent {
             "{BASE_SYSTEM}\n\nThe workspace root is {}.",
             workspace.root.display()
         );
+        if let Some(n) = workspace.mcp.prompt_note() {
+            system.push(' ');
+            system.push_str(&n);
+        }
         let home = dizzi_contracts::paths::user_home().unwrap_or_default();
         let repo = instructions::repo(&workspace.root, &home);
         if let Some(u) = &user {
@@ -126,12 +143,11 @@ impl Agent {
             system.push_str("\n\n");
             system.push_str(&c);
         }
-        transcript.session(&system, &settings, &workspace.root)?;
+        transcript.session(&system, &settings, &workspace.root, &workspace.mcp.tools)?;
         let history = History::new(settings.caps().turn_scoped_system);
         Ok(Self {
             model,
             harness,
-            workspace,
             settings,
             session_id,
             transcript,
@@ -146,6 +162,8 @@ impl Agent {
             gating: true,
             nap_at: Some(nap::DEFAULT_NAP_AT),
             instructions,
+            tools: tool_list(&workspace.mcp),
+            workspace,
         })
     }
 
@@ -173,7 +191,6 @@ impl Agent {
         Ok(Self {
             model,
             harness,
-            workspace,
             settings: r.settings,
             session_id: r.session_id,
             transcript,
@@ -188,6 +205,8 @@ impl Agent {
             gating: true,
             nap_at: Some(nap::DEFAULT_NAP_AT),
             instructions: Vec::new(),
+            tools: tool_list(&workspace.mcp),
+            workspace,
         })
     }
 
@@ -266,7 +285,7 @@ impl Agent {
         }
         let mut usage = Usage::default();
         let mut gate_blocks = 0;
-        let tools = definitions();
+        let tools = self.tools.clone();
         // The last response paused in the API's own tool loop (web search):
         // it is sent back as it is, with no message after it, and the API
         // resumes it.
@@ -529,8 +548,10 @@ impl Agent {
         let id = call["id"].as_str().unwrap_or_default().to_string();
         let name = call["name"].as_str().unwrap_or_default();
         let input = &call["input"];
+        let mcp = self.workspace.mcp.owns(name);
         let label = match name {
             "bash" => input["command"].as_str().unwrap_or_default().to_string(),
+            _ if mcp => input.to_string().chars().take(120).collect(),
             _ => input["path"].as_str().unwrap_or_default().to_string(),
         };
         // Shown before it runs, so the human sees what an interrupt would stop.

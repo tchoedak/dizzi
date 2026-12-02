@@ -31,12 +31,12 @@ paths: crates/dizzi-cli/src/hook.rs; crates/dizzi-cli/src/episode_hooks.rs
 
 ## McpToolEntry [Entry] (proposed)
 group: clients
-purpose: `dizzi mcp`: stdio MCP server exposing predict, recall, intend, premortem, done-check tools to the host model.
+purpose: `dizzi mcp serve`: stdio MCP server exposing predict, recall, intend, premortem, done-check tools to the host model.
 does: validate tool args; forward as RPC requests
 never: implement tool logic locally
 fails: daemon unreachable -> MCP tool error with reason
-paths: crates/dizzi-cli/src/mcp.rs
-notes: Not built: designed before the code, kept as the plan.
+paths: crates/dizzi-cli/src/mcp_serve.rs
+notes: Not built: designed before the code, kept as the plan. `dizzi mcp` itself onboards the MCP servers dizzi run uses (McpConfigStore); this server would be `dizzi mcp serve`.
 -> calls DaemonRpcClientAdapter (tool request)
 
 ## CliEntry [Entry]
@@ -48,6 +48,8 @@ fails: non-zero exit with one-line reason
 paths: crates/dizzi-cli/src/main.rs
 -> calls DaemonRpcClientAdapter (commands)
 -> calls MemoryReportAssembler (memory.report)
+-> calls McpImportRules (dizzi mcp import)
+-> writes McpConfigStore (mcp.toml)
 
 ## DaemonRpcClientAdapter [Adapter]
 group: clients
@@ -383,6 +385,7 @@ notes: Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns
 -> calls LoopTools (tool call)
 -> writes TranscriptSink (entries)
 -> calls DaemonRpcClientAdapter (hook RPCs)
+-> reads McpConfigStore (servers)
 
 ## WorkspaceHeaderTransform [Transform]
 group: phase2
@@ -623,6 +626,8 @@ effects: filesystem inside the workspace; process spawn (sandbox-exec /bin/sh)
 fails: any failure -> an error result the model sees
 paths: crates/dizzi-loop/src/tools.rs
 tests: crates/dizzi-loop/src/tools.rs
+notes: MCP tools (mcp__<server>__<tool>) dispatch through Workspace::run to McpClientAdapter since 2026-12-02; the sandbox also denies reading ~/.dizzi/mcp.toml, which can hold tokens.
+-> calls McpClientAdapter (mcp__ tool call)
 
 ## TranscriptSink [Sink]
 group: loop
@@ -650,3 +655,31 @@ purpose: Pure rules for the runner: which commits make tasks, the prompt every a
 effects: none
 paths: crates/dizzi-bench/src
 tests: crates/dizzi-bench/src
+
+## McpClientAdapter [Adapter]
+group: world
+purpose: Sole wrapper of the MCP servers dizzi run connects to: their tools offered next to dizzi's own, fixed for a session.
+does: start stdio servers or reach Streamable HTTP ones, all at once at session start; probe server/discover (2026-07-28), else the initialize handshake (2025-11-25 and earlier); list tools, call them, render results as text (protocol.rs pure); OAuth sign-in: protected resource and issuer discovery, registration, PKCE, resource and iss checks, refresh
+never: run a server's tools inside the bash sandbox; send dizzi's API keys to a stdio server; take a 401 for an older server
+effects: child processes (own process group; stderr to ~/.dizzi/mcp-logs/); HTTPS to MCP and authorization servers; a loopback listener during login; tokens in ~/.dizzi/mcp-<server>-key (0600)
+fails: server fails to start -> left out and named on the startup line; required -> dizzi run refuses to start; 401 -> 'needs a login: dizzi mcp login <server>'; call fails, times out or is interrupted -> error result with the reason
+paths: crates/dizzi-loop/src/mcp/mod.rs; crates/dizzi-loop/src/mcp/client.rs; crates/dizzi-loop/src/mcp/transport.rs; crates/dizzi-loop/src/mcp/protocol.rs; crates/dizzi-loop/src/mcp/oauth.rs
+notes: Built 2026-12-02 (docs/agent-loop.md, MCP). Tools are named as Claude Code names them, so dizzid records them as the same episodes. --no-mcp is the ablation.
+
+## McpConfigStore [Store]
+group: loop
+purpose: Sole owner of ~/.dizzi/mcp.toml: the MCP servers, their scopes and tool filters.
+does: load, check and save the config (0600, replaced in one step); expand ${VAR} and ${VAR:-default}; say which servers apply in a workspace
+never: print header or env values
+fails: unparseable file or unknown field -> error, never an empty config; unset ${VAR} without a default -> that server fails
+paths: crates/dizzi-loop/src/mcp/config.rs
+notes: Built 2026-12-02. The bash sandbox may not read it.
+
+## McpImportRules [Transform]
+group: loop
+purpose: Claude Code and Codex MCP entries as dizzi servers, and the plan an import makes.
+does: translate .claude.json (user and local scopes), settings.json, approved .mcp.json and Codex config.toml; join the same server found in several workspaces; name every setting not carried over
+never: overwrite a server already in mcp.toml
+fails: unsupported transport or header helper -> skipped with the reason
+paths: crates/dizzi-loop/src/mcp/import.rs; crates/dizzi-cli/src/mcp.rs
+notes: Built 2026-12-02 for `dizzi mcp import`; the CLI reads the files.

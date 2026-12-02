@@ -70,13 +70,22 @@ impl Transcript {
 
     /// What a resume needs that no message carries: the system prompt as
     /// sent, the settings and the workspace. The first entry of a session.
-    pub fn session(&mut self, system: &str, settings: &Settings, workspace: &Path) -> Result<()> {
-        self.write(
-            json!({"type": "system", "subtype": "dizzi_session", "isMeta": true,
+    /// The MCP tools are recorded too, since they are fixed for the session.
+    pub fn session(
+        &mut self,
+        system: &str,
+        settings: &Settings,
+        workspace: &Path,
+        mcp: &[crate::mcp::McpTool],
+    ) -> Result<()> {
+        let mut e = json!({"type": "system", "subtype": "dizzi_session", "isMeta": true,
             "system": system, "provider": settings.provider.name(),
             "model": settings.model, "effort": settings.effort.as_str(),
-            "maxTokens": settings.max_tokens, "web": settings.web, "cwd": workspace.display().to_string()}),
-        )
+            "maxTokens": settings.max_tokens, "web": settings.web, "cwd": workspace.display().to_string()});
+        if !mcp.is_empty() {
+            e["mcp"] = serde_json::to_value(mcp)?;
+        }
+        self.write(e)
     }
 
     /// A switch of model or effort (or both), from the next request on.

@@ -19,6 +19,7 @@ use dizzi_loop::api::{parse_model, Effort, Model, Pricing, Provider, Settings, S
 use dizzi_loop::chat::Chat;
 use dizzi_loop::gating::GateStats;
 use dizzi_loop::harness::{Daemon, Detached, Harness};
+use dizzi_loop::mcp::{Mcp, McpTool, Started};
 use dizzi_loop::responses::Responses;
 use dizzi_loop::tools::Workspace;
 use dizzi_loop::view::{Plain, View};
@@ -52,6 +53,8 @@ pub struct RunArgs {
     pub nap_at: Option<u64>,
     /// Offer the server-side web tools (false: `--no-web`).
     pub web: bool,
+    /// Connect to the MCP servers in `mcp.toml` (false: `--no-mcp`).
+    pub mcp: bool,
     /// Print turns as plain lines even at a terminal (`--plain`).
     pub plain: bool,
 }
@@ -77,6 +80,64 @@ impl Screen {
     fn session(&self, spent: &[Spent]) -> String {
         session_dollars(spent, &|p, m| self.price(p, m))
     }
+}
+
+/// The session's MCP servers: those in `mcp.toml` for a new session, the
+/// recorded tools for a resumed one (the list is fixed for a session, so
+/// `--no-mcp` cannot drop it). A required server that did not start stops
+/// the run here.
+fn start_mcp(
+    home: &Path,
+    root: &Path,
+    recorded: Option<&Vec<McpTool>>,
+    on: bool,
+) -> Result<(Mcp, Vec<Started>)> {
+    let (mcp, started) = match recorded {
+        Some(r) if !r.is_empty() && !on => anyhow::bail!(
+            "this session started with MCP tools, which are fixed for a session; resume it without --no-mcp"
+        ),
+        Some(r) if !r.is_empty() => {
+            let cfg = dizzi_loop::mcp::config::load(home)?;
+            Mcp::resume(r.clone(), &cfg, home, &dizzi_loop::mcp::env_var)
+        }
+        Some(_) => (Mcp::none(), Vec::new()),
+        None if !on => (Mcp::none(), Vec::new()),
+        None => {
+            let cfg = dizzi_loop::mcp::config::load(home)?;
+            Mcp::start(&cfg, home, root, &dizzi_loop::mcp::env_var)
+        }
+    };
+    if let Some(s) = started.iter().find(|s| s.required && s.result.is_err()) {
+        anyhow::bail!(
+            "the MCP server {} is required and did not start: {}",
+            s.server,
+            s.result.as_ref().err().map_or("", String::as_str)
+        );
+    }
+    Ok((mcp, started))
+}
+
+/// The startup line for MCP: each server's tools, or why it is not there.
+fn mcp_line(started: &[Started], on: bool) -> Option<String> {
+    if !on {
+        return Some("mcp: off".into());
+    }
+    if started.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = started
+        .iter()
+        .map(|s| match &s.result {
+            Ok((_, n, held)) if *held > 0 => format!("{} ({n} tools, {held} held back)", s.server),
+            Ok((_, n, _)) => format!("{} ({n} tools)", s.server),
+            Err(e) => format!(
+                "{} FAILED: {}",
+                s.server,
+                e.lines().next().unwrap_or_default()
+            ),
+        })
+        .collect();
+    Some(format!("mcp: {}", parts.join(" · ")))
 }
 
 /// `path` with the home directory as `~`.
@@ -489,7 +550,7 @@ fn switch(agent: &mut Agent, home: &Path, word: &str, arg: &str) -> Result<Strin
 
 pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     let cwd = std::env::current_dir().context("current directory")?;
-    let workspace = Workspace::new(&workspace_root(&cwd), args.sandbox)?;
+    let mut workspace = Workspace::new(&workspace_root(&cwd), args.sandbox)?;
     let color = color();
     let screen = Screen {
         focus: (std::io::stdout().is_terminal() && !args.plain)
@@ -539,6 +600,13 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         Some(f) => f.view(),
         None => Box::new(Plain::new(Box::new(std::io::stdout()))),
     };
+    let (mcp, started) = start_mcp(
+        home,
+        &workspace.root,
+        resumed.as_ref().map(|r| &r.mcp),
+        args.mcp,
+    )?;
+    workspace.mcp = mcp;
     let mut agent = match resumed {
         None => {
             let user = dizzi_loop::instructions::user(
@@ -632,6 +700,9 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     let styled = color && std::io::stderr().is_terminal();
     for l in [banner, place, details, instructions] {
         eprintln!("{}", l.render(styled));
+    }
+    if let Some(m) = mcp_line(&started, args.mcp) {
+        eprintln!("{}", Line::new().push(Style::Faint, m).render(styled));
     }
 
     // Ctrl-C interrupts the turn; a second one before the turn has stopped
