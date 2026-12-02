@@ -56,7 +56,7 @@ Scores appear here only from full runs, with model, effort, attempts and cost. H
 ## Quick start
 
 ```sh
-cargo install --path crates/dizzi-cli --locked
+cargo install --git https://github.com/tchoedak/dizzi --locked dizzi-cli
 export ANTHROPIC_API_KEY=...        # billed per token
 cd your-repo && dizzi run           # a REPL; `dizzi run -p "..."` for one prompt
 ```

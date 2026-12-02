@@ -10,9 +10,10 @@
 # benchmarks/results/ (ignored by git). Flags after the benchmark name go to
 # `harbor run`, e.g. `-k 3 -i terminal-bench/cad-model -l 5`.
 #
-# Needs: Docker, Harbor (`uv tool install harbor`), ANTHROPIC_API_KEY (or
-# OPENAI_API_KEY for openai/ models), and a Linux dizzi for the containers'
-# architecture (`benchmarks/build-linux.sh amd64`; the task images are amd64).
+# Needs: Docker, Harbor (`uv tool install harbor`), and ANTHROPIC_API_KEY (or
+# OPENAI_API_KEY for openai/ models). The containers download dizzi from the
+# latest GitHub release; `--ak version=0.0.1` pins one, and
+# `--ak binary_dir=target/linux` uses a local `benchmarks/build-linux.sh` build.
 #
 # The QnA verifier is an LLM judge reached through an OpenAI-compatible API.
 # Unless QNA_JUDGE_API_KEY is set, it uses Scale's published judge, Claude

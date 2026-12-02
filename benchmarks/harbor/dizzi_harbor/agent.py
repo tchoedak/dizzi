@@ -1,8 +1,10 @@
 """dizzi as a Harbor installed agent.
 
-The repository is private, so the task container cannot fetch dizzi. The
-adapter uploads a static Linux binary built on the host instead
-(`benchmarks/build-linux.sh <arch>`), picked by the container's `uname -m`.
+Install downloads the static Linux binary for the container's `uname -m`
+from a GitHub release (`--ak version=0.0.1`, or the latest release), and
+checks it against the release's sha256. To test changes not yet released,
+`--ak binary_dir=target/linux` uploads a local build from
+`benchmarks/build-linux.sh <arch>` instead.
 
 Each trial runs one `dizzi run -p <instruction>`. The container is the
 sandbox, so dizzi runs with `--no-sandbox` (its own sandbox is macOS
@@ -35,6 +37,7 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
 REPO = Path(__file__).resolve().parents[3]
+RELEASES = "https://github.com/tchoedak/dizzi/releases"
 INSTALL_DIR = "/installed-agent"
 # Outside /logs, so a key written here never reaches the results.
 DIZZI_HOME = "/installed-agent/dizzi-home"
@@ -44,8 +47,20 @@ ARCHES = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm
 class DizziOptions(InstalledAgentOptions):
     binary_dir: str | None = Field(
         default=None,
-        description="Directory holding <arch>/dizzi (default: target/linux in the repo).",
+        description="Upload <binary_dir>/<arch>/dizzi, a local build, instead of a release.",
     )
+    releases: str = Field(
+        default=RELEASES,
+        description="Where release binaries are downloaded from.",
+    )
+
+
+def release_url(releases: str, version: str | None, arch: str) -> str:
+    """The release asset for `arch`: `version`'s, or the latest release's."""
+    asset = f"dizzi-linux-{arch}"
+    if version is None:
+        return f"{releases}/latest/download/{asset}"
+    return f"{releases}/download/v{version.removeprefix('v')}/{asset}"
 
 
 def dizzi_model(harbor_model: str) -> str:
@@ -101,14 +116,36 @@ class DizziAgent(BaseInstalledAgent):
     def parse_version(self, stdout: str) -> str:
         return stdout.strip().removeprefix("dizzi").strip()
 
-    def _binary(self, arch: str) -> Path:
-        base = Path(self.options.binary_dir) if self.options.binary_dir else REPO / "target/linux"
+    def _local_binary(self, arch: str) -> Path:
+        base = Path(self.options.binary_dir)
+        if not base.is_absolute():
+            base = REPO / base
         path = base / arch / "dizzi"
         if not path.is_file():
             raise FileNotFoundError(
                 f"no Linux dizzi at {path}: run benchmarks/build-linux.sh {arch}"
             )
         return path
+
+    async def _download(self, environment: BaseEnvironment, arch: str) -> None:
+        url = release_url(self.options.releases, self._version, arch)
+        # curl's own message is kept out, since Harbor reads "curl: (22)" as
+        # a network error and retries, but a missing release is not one; its
+        # exit code is kept (22: not found, 6 or 7: no connection).
+        await self.ensure_system_dependencies(environment, ("curl", "coreutils"))
+        await self.exec_as_root(
+            environment,
+            command=(
+                f"set -euo pipefail; cd {INSTALL_DIR}; "
+                f"curl -fsSL -o dizzi.download {shlex.quote(url)} 2>/dev/null "
+                f"|| {{ rc=$?; echo 'no dizzi release binary at {url} (curl exit '$rc')' >&2; exit 1; }}; "
+                f"curl -fsSL -o dizzi.sha256 {shlex.quote(url + '.sha256')} 2>/dev/null "
+                f"|| {{ rc=$?; echo 'no checksum at {url}.sha256 (curl exit '$rc')' >&2; exit 1; }}; "
+                '[ "$(cut -d" " -f1 dizzi.sha256)" = "$(sha256sum dizzi.download | cut -d" " -f1)" ] '
+                f"|| {{ echo 'checksum mismatch for {url}' >&2; exit 1; }}; "
+                "mv dizzi.download dizzi; rm dizzi.sha256"
+            ),
+        )
 
     @override
     async def install(self, environment: BaseEnvironment) -> None:
@@ -117,7 +154,10 @@ class DizziAgent(BaseInstalledAgent):
         arch = ARCHES.get(machine)
         if arch is None:
             raise RuntimeError(f"no dizzi build for a {machine!r} container")
-        await environment.upload_file(self._binary(arch), f"{INSTALL_DIR}/dizzi")
+        if self.options.binary_dir:
+            await environment.upload_file(self._local_binary(arch), f"{INSTALL_DIR}/dizzi")
+        else:
+            await self._download(environment, arch)
         await self.exec_as_root(
             environment,
             command=(

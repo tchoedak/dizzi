@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from dizzi_harbor.agent import cost_of, dizzi_model, usage_of
+from dizzi_harbor.agent import RELEASES, cost_of, dizzi_model, release_url, usage_of
 
 
 class ModelNames(unittest.TestCase):
@@ -20,6 +20,19 @@ class ModelNames(unittest.TestCase):
         for bad in ("claude-opus-5-5", "/m", "anthropic/"):
             with self.assertRaises(ValueError):
                 dizzi_model(bad)
+
+
+class Releases(unittest.TestCase):
+    def test_a_version_or_the_latest_release(self):
+        self.assertEqual(
+            release_url(RELEASES, None, "amd64"),
+            f"{RELEASES}/latest/download/dizzi-linux-amd64",
+        )
+        for v in ("0.0.1", "v0.0.1"):
+            self.assertEqual(
+                release_url(RELEASES, v, "arm64"),
+                f"{RELEASES}/download/v0.0.1/dizzi-linux-arm64",
+            )
 
 
 class Usage(unittest.TestCase):

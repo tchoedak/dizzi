@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Builds a static Linux `dizzi` (musl) for the benchmark containers, which
-# cannot fetch the private repo. Usage: benchmarks/build-linux.sh [arm64|amd64]
+# Builds a static Linux `dizzi` (musl): what a release ships (see
+# .github/workflows/release.yml), and what the benchmark adapter uploads with
+# `--ak binary_dir=target/linux` to test changes not yet released.
+# Usage: benchmarks/build-linux.sh [arm64|amd64]
 # Output: target/linux/<arch>/dizzi
 set -euo pipefail
 arch="${1:-$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')}"

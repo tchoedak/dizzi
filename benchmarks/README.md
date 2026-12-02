@@ -13,7 +13,7 @@ No scores are published here yet. A score goes in this table only from a full ru
 ## Setup
 
 1. Docker, and Harbor: `uv tool install harbor`.
-2. A static Linux `dizzi` for the task containers, which cannot fetch this private repository: `benchmarks/build-linux.sh amd64` (the task images are amd64; on Apple silicon they run under emulation). `arm64` builds too.
+2. Nothing to build: each container downloads the static Linux `dizzi` from the latest [GitHub release](https://github.com/tchoedak/dizzi/releases) (`--ak version=0.0.1` pins one) and checks its sha256. To test changes not yet released, build one with `benchmarks/build-linux.sh amd64` (the task images are amd64; `arm64` builds too) and pass `--ak binary_dir=target/linux`.
 3. `ANTHROPIC_API_KEY` in the environment (or `OPENAI_API_KEY` for `openai/` models).
 
 ## Run
@@ -30,7 +30,7 @@ Defaults are `anthropic/claude-opus-5-5` at `high` effort, 1 attempt, 4 at a tim
 
 `benchmarks/harbor/dizzi_harbor` is a Harbor installed agent (`--agent-import-path dizzi_harbor:DizziAgent`):
 
-- **Install** uploads the Linux binary that matches the container's `uname -m`.
+- **Install** downloads the release binary for the container's `uname -m` and checks it against the release's sha256, or uploads a local build with `--ak binary_dir`. Releases are built by `.github/workflows/release.yml`, on a `v*` tag, with the same `build-linux.sh`.
 - **Run** is one `dizzi run -p "<instruction>" --no-daemon --no-sandbox --no-review --model <provider:model> --effort <effort>`. The container is the sandbox (dizzi's own is macOS Seatbelt), and there is no dizzid in it. Harbor's `provider/model` becomes dizzi's `provider:model`.
 - **Logs**: dizzi's output is `agent/dizzi.txt` and its transcript `agent/sessions/`. Harbor gets the token counts from the transcript and the cost from dizzi's own estimate (none when part of the session is unpriced).
 - **Keys** come from the host. An OpenAI key is written to the container's dizzi home with mode 600, outside the logs, and never to the results.

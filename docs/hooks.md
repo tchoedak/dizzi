@@ -5,8 +5,8 @@ Dizzi's mechanisms also run inside existing harnesses, through their hooks, with
 Install both binaries and start the daemon:
 
 ```sh
-cargo install --path crates/dizzi-cli --locked   # the `dizzi` binary
-cargo install --path crates/dizzid --locked      # the daemon
+cargo install --git https://github.com/tchoedak/dizzi --locked dizzi-cli   # the `dizzi` binary
+cargo install --git https://github.com/tchoedak/dizzi --locked dizzid      # the daemon
 dizzid &                                          # or run it under launchd
 dizzi status
 ```
