@@ -6,6 +6,10 @@
 //! on the same line stays as it was typed, so nothing is ever hidden that
 //! the model meant literally. Code fences are the wrapper's business and
 //! never reach here.
+//!
+//! Lists are the one block-level shape read (`item`, `lists`): which lines
+//! are items, how deep each is nested, and how wide the numbers of its
+//! list are, so the wrapper can draw markers like a preview does.
 
 use crate::focus::Style;
 
@@ -212,6 +216,109 @@ fn md_link(c: &[char], i: usize) -> Option<(String, String, usize)> {
     (is_url_start(&url) && whole && !label.trim().is_empty()).then_some((label, url, end + 1))
 }
 
+/// A list item: `lead` spaces, a marker (`-`, `*`, `+`, `12.` or `12)`),
+/// a space, then the item's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Item<'a> {
+    pub lead: usize,
+    /// The marker as typed.
+    pub marker: &'a str,
+    pub text: &'a str,
+}
+
+impl Item<'_> {
+    pub fn ordered(&self) -> bool {
+        !matches!(self.marker, "-" | "*" | "+")
+    }
+}
+
+/// `line` as a list item, if it is one. An ordered marker is 1 to 9 digits
+/// then `.` or `)`, as in CommonMark, so `3.14` and `1.5x` are not items.
+pub fn item(line: &str) -> Option<Item<'_>> {
+    let rest = line.trim_start_matches(' ');
+    let lead = line.len() - rest.len();
+    let (marker, text) = rest.split_once(' ').unwrap_or((rest, ""));
+    let bullet = matches!(marker, "-" | "*" | "+");
+    let ordered = (2..=10).contains(&marker.len())
+        && marker.ends_with(['.', ')'])
+        && marker[..marker.len() - 1]
+            .bytes()
+            .all(|b| b.is_ascii_digit());
+    (bullet || ordered).then_some(Item { lead, marker, text })
+}
+
+/// Where a list item sits among the lines around it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placed {
+    /// 0 for a top-level item, 1 for one nested under it, and so on.
+    pub depth: usize,
+    /// Columns before an ordered marker that right-align it with the
+    /// widest number in its list (` 9.` over `10.`); 0 for bullets.
+    pub pad: usize,
+}
+
+/// For each of `lines`, where it sits if it is a list item outside a code
+/// fence. A list runs across blank lines and text indented under its
+/// items; text at or left of an item's indent ends that item's list.
+pub fn lists(lines: &[&str]) -> Vec<Option<Placed>> {
+    let mut out = vec![None; lines.len()];
+    // The indents of the items still open, outermost first.
+    let mut open: Vec<usize> = Vec::new();
+    // Ordered lists still open, by indent: their items' lines and widths.
+    let mut runs: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+    let mut ended: Vec<Vec<(usize, usize)>> = Vec::new();
+    let mut end = |runs: &mut Vec<(usize, Vec<(usize, usize)>)>, gone: &dyn Fn(usize) -> bool| {
+        let (g, keep): (Vec<_>, Vec<_>) = runs.drain(..).partition(|(l, _)| gone(*l));
+        *runs = keep;
+        ended.extend(g.into_iter().map(|(_, v)| v));
+    };
+    let mut code = false;
+    for (i, line) in lines.iter().enumerate() {
+        let fence = line.trim_start().starts_with("```");
+        if code {
+            code = !fence;
+            continue;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let lead = line.len() - line.trim_start_matches(' ').len();
+        let Some(it) = item(line).filter(|_| !fence) else {
+            code = fence;
+            open.retain(|&l| l < lead);
+            end(&mut runs, &|l| l >= lead);
+            continue;
+        };
+        open.retain(|&l| l <= lead);
+        if open.last() != Some(&lead) {
+            open.push(lead);
+        }
+        out[i] = Some(Placed {
+            depth: open.len() - 1,
+            pad: 0,
+        });
+        let ordered = it.ordered();
+        end(&mut runs, &|l| l > lead || (l == lead && !ordered));
+        if ordered {
+            let w = (i, it.marker.len());
+            match runs.iter_mut().find(|(l, _)| *l == lead) {
+                Some((_, run)) => run.push(w),
+                None => runs.push((lead, vec![w])),
+            }
+        }
+    }
+    ended.extend(runs.into_iter().map(|(_, v)| v));
+    for run in ended {
+        let widest = run.iter().map(|&(_, w)| w).max().unwrap_or(0);
+        for (i, w) in run {
+            if let Some(p) = &mut out[i] {
+                p.pad = widest - w;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,5 +403,36 @@ mod tests {
         assert_eq!(plain("xhttps://ex.com"), "xhttps://ex.com");
         assert!(spans("xhttps://ex.com").iter().all(|(st, _)| *st == Plain));
         assert!(spans("https:// alone").iter().all(|(st, _)| *st == Plain));
+    }
+
+    #[test]
+    fn lists_place_items_by_depth_and_align_numbers_per_list() {
+        let at = |depth, pad| Some(Placed { depth, pad });
+        let lines = [
+            "1. a",
+            "   ```",
+            "   10. not an item",
+            "   ```",
+            "10. b",
+            "- bullet ends it",
+            "2. new list",
+        ];
+        assert_eq!(
+            lists(&lines),
+            [at(0, 1), None, None, None, at(0, 0), at(0, 0), at(0, 0)]
+        );
+        assert_eq!(item("12) x").map(|i| i.marker), Some("12)"));
+        assert_eq!(item("  - x").map(|i| (i.lead, i.text)), Some((2, "x")));
+        for not in [
+            "**a** b",
+            "--- ",
+            "3.14",
+            "1234567890. x",
+            "-x",
+            ".",
+            "a. b",
+        ] {
+            assert_eq!(item(not), None, "{not}");
+        }
     }
 }
