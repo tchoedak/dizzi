@@ -556,34 +556,51 @@ pub fn wrap(text: &str, width: usize) -> String {
     out.join("\n")
 }
 
-/// The width of a list marker (`- `, `* `, `+ `, `12. `) at the start of
-/// `rest`, which wrapped lines are indented past; 0 if there is none.
+/// The width of a list marker (`- `, `* `, `+ `, `12. `, `12) `) at the
+/// start of `rest`, which wrapped lines are indented past; 0 if there is none.
 fn marker_len(rest: &str) -> usize {
-    rest.split_once(' ')
-        .map(|(m, _)| m)
-        .filter(|m| {
-            matches!(*m, "-" | "*" | "+")
-                || (m.ends_with('.') && m[..m.len() - 1].chars().all(|c| c.is_ascii_digit()))
-        })
-        .map_or(0, |m| m.len() + 1)
+    crate::markdown::item(rest).map_or(0, |it| it.marker.len() + 1)
 }
+
+/// The bullet a list item at each depth shows, cycling past the last.
+const BULLETS: [&str; 3] = ["•", "◦", "▪"];
 
 /// An answer as a color terminal shows it: inline markdown rendered
 /// (`markdown::spans`), then wrapped at spaces to `width` by what is
 /// visible, as `wrap` does. A bold phrase or a link that wraps keeps its
-/// style; code blocks are left as they are, their fences dimmed.
+/// style; code blocks are left as they are, their fences dimmed. List items
+/// show like a preview: a dimmed bullet per depth, or their number dimmed
+/// and right-aligned within their list, wrapped lines under their text.
 pub fn answer(text: &str, width: usize) -> Vec<Line> {
     let width = width.max(20);
+    let lines: Vec<&str> = text.lines().collect();
+    let placed = crate::markdown::lists(&lines);
     let mut out = Vec::new();
     let mut code = false;
-    for line in text.lines() {
+    for (line, at) in lines.iter().zip(placed) {
         if line.trim_start().starts_with("```") {
             code = !code;
-            out.push(Line::new().push(Style::Faint, line));
+            out.push(Line::new().push(Style::Faint, *line));
         } else if code {
-            out.push(Line::new().push(Style::Plain, line));
+            out.push(Line::new().push(Style::Plain, *line));
+        } else if let (Some(at), Some(it)) = (at, crate::markdown::item(line)) {
+            let marker = if it.ordered() {
+                it.marker
+            } else {
+                BULLETS[at.depth % BULLETS.len()]
+            };
+            let pre = " ".repeat(it.lead + at.pad);
+            let hang = pre.len() + marker.width() + 1;
+            let mut spans = vec![
+                (Style::Plain, pre),
+                (Style::Dim, marker.to_string()),
+                (Style::Plain, " ".to_string()),
+            ];
+            spans.extend(crate::markdown::spans(it.text));
+            out.extend(wrap_spans(&spans, width, hang));
         } else {
-            out.extend(wrap_spans(&crate::markdown::spans(line), width));
+            let lead = line.len() - line.trim_start().len();
+            out.extend(wrap_spans(&crate::markdown::spans(line), width, lead));
         }
     }
     out
@@ -602,8 +619,9 @@ fn to_line(chars: &[(char, Style)]) -> Line {
 }
 
 /// `wrap` for one styled line: breaks only at spaces, each kept space in
-/// the style it had (a highlighted span stays one piece).
-fn wrap_spans(spans: &[(Style, String)], width: usize) -> Vec<Line> {
+/// the style it had (a highlighted span stays one piece). Wrapped lines
+/// start `indent` columns in.
+fn wrap_spans(spans: &[(Style, String)], width: usize, indent: usize) -> Vec<Line> {
     let chars: Vec<(char, Style)> = spans
         .iter()
         .flat_map(|(st, s)| s.chars().map(move |c| (c, *st)))
@@ -614,8 +632,6 @@ fn wrap_spans(spans: &[(Style, String)], width: usize) -> Vec<Line> {
     }
     let lead = chars.iter().take_while(|(c, _)| c.is_whitespace()).count();
     let rest = &chars[lead..];
-    let rest_text: String = rest.iter().map(|(c, _)| *c).collect();
-    let indent = lead + marker_len(&rest_text);
     // Words, and the style of the space before each word after the first.
     let mut words: Vec<&[(char, Style)]> = Vec::new();
     let mut seps: Vec<Style> = Vec::new();
@@ -1061,6 +1077,59 @@ mod tests {
         let fenced = answer("```\nlet x = **y**; // `z`\n```", 20);
         assert_eq!(text(&fenced[1]), "let x = **y**; // `z`");
         assert_eq!(fenced[0].0[0].0, Style::Faint);
+    }
+
+    #[test]
+    fn a_color_answer_renders_lists_like_a_preview() {
+        let text = |l: &Line| l.0.iter().map(|(_, s)| s.as_str()).collect::<String>();
+        let texts = |ls: &[Line]| ls.iter().map(text).collect::<Vec<_>>();
+        // Bullets become a glyph per depth, dimmed; the text keeps its markdown.
+        let b = answer(
+            "- one **two**\n* three\n  + nested\n    - deeper\n+ back",
+            40,
+        );
+        assert_eq!(
+            texts(&b),
+            [
+                "• one two",
+                "• three",
+                "  ◦ nested",
+                "    ▪ deeper",
+                "• back"
+            ]
+        );
+        assert_eq!(b[0].0[0], (Style::Dim, "•".into()));
+        assert_eq!(b[0].0[2], (Style::Bold, "two".into()));
+        // Numbers keep their value, dimmed, right-aligned within their list,
+        // across blank lines and indented continuation text.
+        let n = answer("9. nine\n\n   more of nine\n10. ten\n11) eleven", 40);
+        assert_eq!(
+            texts(&n),
+            [" 9. nine", "", "   more of nine", "10. ten", "11) eleven"]
+        );
+        assert_eq!(n[0].0[1], (Style::Dim, "9.".into()));
+        // Unindented text ends a list: the next one aligns on its own.
+        let two = answer("1. a\n10. b\ntext\n1. c", 40);
+        assert_eq!(texts(&two), [" 1. a", "10. b", "text", "1. c"]);
+        // A nested list sits under its parent's text, its own depth.
+        let mixed = answer("1. step\n   - detail\n2. next", 40);
+        assert_eq!(texts(&mixed), ["1. step", "   ◦ detail", "2. next"]);
+        // A wrapped item continues under its text, past the padding too.
+        let w = answer("9. x\n10. a long item that wraps around", 20);
+        assert_eq!(
+            texts(&w),
+            [" 9. x", "10. a long item that", "    wraps around"]
+        );
+        let wb = answer("- a bullet item that wraps here", 20);
+        assert_eq!(texts(&wb), ["• a bullet item that", "  wraps here"]);
+        // Not lists: emphasis, rules, numbers without a space, fenced code.
+        assert_eq!(
+            texts(&answer("**bold** start\n---\n3.14 is pi\n1.5x faster", 40)),
+            ["bold start", "---", "3.14 is pi", "1.5x faster"]
+        );
+        let code = answer("```\n- raw\n1. raw\n```", 40);
+        assert_eq!(text(&code[1]), "- raw");
+        assert_eq!(text(&code[2]), "1. raw");
     }
 
     #[test]
