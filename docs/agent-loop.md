@@ -28,6 +28,7 @@ A tracer bullet tests the Phase 2 bet directly: is dizzi's own loop good enough 
 | Tools | `crates/dizzi-loop/src/tools.rs` | `read_file`, `write_file`, `edit_file` (one exact match) and `bash`. Each has a strict schema. File tools stay inside the workspace, symlinks included. |
 | Sandbox | same | `bash` runs under Seatbelt (`sandbox-exec`): writes are allowed only in the workspace, temporary directories and tool caches. Off macOS it refuses to run without `--no-sandbox`. Its commands never see `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`: the loop reads the key at startup, and a command that could print it would put it in the conversation. A task whose tests call the API needs the key passed some other way. Reads are allowed anywhere except dizzi's own key files, `~/.dizzi/*-key`. Tool calls missing a required text field, or whose arguments are not a JSON object (a Chat model can send either), are refused with the reason rather than run with empty values. |
 | TranscriptSink | `crates/dizzi-loop/src/transcript.rs` | `~/.dizzi/sessions/<session>.jsonl`, mode 0600, in Claude Code's shape, so dizzid's readers (predictions, prompts, sleep, the reports) work unchanged. Injected text is `isMeta`. Each response is recorded with the model that answered, its stop reason and its usage, so a report can price a session. The first entry (`dizzi_session`) holds the system prompt as sent, the settings and the workspace, and each header entry the ledger it was rendered from, so a session can resume. |
+| MCP | `crates/dizzi-loop/src/mcp/`, `crates/dizzi-cli/src/mcp.rs` | The MCP servers in `~/.dizzi/mcp.toml`, their tools offered next to dizzi's own (section "MCP"). `dizzi mcp import` absorbs them from Claude Code and Codex. |
 | Harness | `crates/dizzi-loop/src/harness.rs` | dizzid over the same RPCs the hooks send. |
 | AgentLoop | `crates/dizzi-loop/src/agent.rs` | The turn loop. |
 | OutputGate | `crates/dizzi-loop/src/gating.rs` | What of each tool output enters the conversation (section 6). Pure. |
@@ -93,8 +94,48 @@ A tracer bullet tests the Phase 2 bet directly: is dizzi's own loop good enough 
 ### Not in the tracer bullet
 
 - **A TUI or permission prompts.** The sandbox is the only boundary. There is no threat gate yet (item 4).
-- **MCP, subagents, images.**
+- **Subagents, images.**
 - **Codex or other providers** (D5).
+
+## MCP
+
+`dizzi run` connects to the MCP servers in `~/.dizzi/mcp.toml` and offers their tools to the model next to its own, named as Claude Code names them, `mcp__<server>__<tool>`, so dizzid records their calls as the same kind of episode. `--no-mcp` is the ablation.
+
+### Onboarding
+
+- `dizzi mcp import` reads every Claude Code and Codex profile in the home directory (`~/.claude*`, `~/.codex*`, `~/.claude.json`, `$CLAUDE_CONFIG_DIR`, `$CODEX_HOME`), or only `--from <dir>`, and adds what it finds to `mcp.toml`. `--dry-run` shows the plan; names limit it to those servers.
+  - Claude Code: user-scoped servers (`.claude.json` and `settings.json`), each project's local servers and the project `.mcp.json` servers it approved, both kept to that project (`workspaces`). A local server the project disabled comes in disabled.
+  - Codex: `[mcp_servers.*]` in `config.toml`, with its `enabled`, `required`, tool filters, timeouts, bearer token variable and header variables.
+  - The same server found in several projects becomes one entry for all of them; one that applies everywhere wins. A different server under a taken name is skipped with both origins named, and a server already in `mcp.toml` is never overwritten.
+  - Nothing is dropped silently: a server dizzi cannot run (the old HTTP+SSE transport, a header helper command) is listed with the reason, and every setting not carried over is named.
+- `dizzi mcp list` shows the servers; header and env values are never printed. `dizzi mcp check [names]` connects and lists each server's tools with what their definitions cost per request, and exits 1 if one failed. `dizzi mcp login <name>` signs in through the browser; `logout` forgets it.
+- `mcp.toml` takes, per server: `command`, `args`, `env`, `cwd` (stdio) or `url`, `headers`, `env_headers`, `bearer_token_env_var`, `oauth` (`client_id`, `callback_port`, `scopes`) (HTTP); and `enabled`, `required`, `workspaces`, `enabled_tools`, `disabled_tools`, `startup_timeout_secs` (30), `tool_timeout_secs` (120). Text fields take `${VAR}` and `${VAR:-default}`; an unset variable without a default fails that server, never sends an empty value.
+
+### The protocol
+
+- **Two eras.** MCP 2026-07-28 dropped the `initialize` handshake: every request carries its version and capabilities in `_meta`, and servers answer `server/discover`. dizzi probes `server/discover` first and falls back to `initialize` (offering 2025-11-25) when the probe fails the way an older server fails: a JSON-RPC error, an HTTP 400, 404 or 405 without a current-era error code, or a stdio server that exits on it (started again for the handshake). A 401 is never taken for an older server.
+- **Transports.** Stdio: dizzi's environment minus its API keys, plus `env`, in the server's own process group, stderr appended to `~/.dizzi/mcp-logs/<server>.log`. A server's `ping` is answered; anything else it asks is refused, since dizzi offers no sampling, roots or elicitation. Streamable HTTP: JSON or event-stream responses, `Mcp-Method`, `Mcp-Name` and `x-mcp-header` parameters in the current era, `Mcp-Session-Id` and the negotiated `MCP-Protocol-Version` in the older one.
+- **Results** become text. Images, audio and binary resources are named, not shown; a result asking for more input (`input_required`) is an error, since dizzi cannot answer it yet. A result is cut to 30,000 characters from the start.
+- **Interrupts.** Ctrl-C ends a running call at once (on stdio, the server is sent `notifications/cancelled`).
+
+### OAuth
+
+`dizzi mcp login` follows MCP's authorization spec: the authorization server comes from the 401's `resource_metadata` or the well-known URLs, in the spec's order; protected resource metadata for another resource is refused; an authorization server without PKCE S256 is refused. dizzi registers itself as a public native client (or uses a configured `client_id`), listens on a loopback port, and sends `resource` with both requests; the callback's `state` and `iss` are checked before the code is used. Tokens are kept in `~/.dizzi/mcp-<server>-key` (0600), with the issuer and URL they are for, and refreshed a minute before they expire or once after a 401.
+
+### Safety
+
+- MCP tools run outside the bash sandbox and act on the servers' own systems; the system prompt says so. Which servers to trust is the human's call, made in `mcp.toml`.
+- `mcp.toml` can hold tokens copied from other configs, so it is written 0600 and the sandbox denies reading it, as it does `~/.dizzi/*-key`.
+
+### Fixed for a session
+
+The tool list is part of every request, and changing it would drop the session's thinking, so a session's MCP tools are fixed when it starts and recorded in its `dizzi_session` entry. A resume offers exactly those, connecting their servers again; a server that is gone or fails makes its calls fail with the reason. `--resume --no-mcp` on a session that had MCP tools is refused. A server that fails to start is left out and named on the startup line (`mcp: deepwiki (3 tools) · atlassian FAILED: needs a login: dizzi mcp login atlassian`); one marked `required` stops `dizzi run` instead.
+
+### What was checked live (2026-12-02)
+
+- `dizzi mcp import` over the human's Claude Code and Codex profiles: 12 servers, user and local scopes joined, one name clash reported. `dizzi mcp check`: current-era and handshake-era servers over HTTP and stdio connected; OAuth servers said they need a login; a server with a rejected API key did too.
+- `dizzi run --model ollama:qwen3:4b` called a public server's tool (`mcp__deepwiki__read_wiki_structure`) and answered from it; the session resumed with the same tools, and `--resume --no-mcp` was refused.
+- Not yet checked live: a browser sign-in against a real authorization server (the flow is tested end to end against a local one).
 
 ## Cost
 

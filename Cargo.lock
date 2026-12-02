@@ -274,15 +274,18 @@ name = "dizzi-loop"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "base64",
  "dizzi-client",
  "dizzi-contracts",
  "dizzi-episodes",
  "regex",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",
  "toml",
  "ureq",
+ "url",
  "uuid",
 ]
 

@@ -11,6 +11,7 @@ mod focus;
 mod hook;
 mod later;
 mod mascot;
+mod mcp;
 mod prompt;
 mod review_hook;
 mod run;
@@ -121,6 +122,10 @@ enum Cmd {
         /// session resumes with the tools it started with.
         #[arg(long)]
         no_web: bool,
+        /// Do not connect to the MCP servers in ~/.dizzi/mcp.toml (MCP's
+        /// ablation). A session resumes with the MCP tools it started with.
+        #[arg(long)]
+        no_mcp: bool,
         /// Print each turn as plain lines even at a terminal, instead of
         /// the live box that collapses to one line when the turn ends.
         #[arg(long)]
@@ -131,6 +136,12 @@ enum Cmd {
     Bench {
         #[command(subcommand)]
         action: BenchCmd,
+    },
+    /// MCP servers for `dizzi run`: absorb them from Claude Code and Codex,
+    /// list, check, and sign in.
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
     },
     /// Intentions: things to do later in this repo, on a cue.
     Later {
@@ -218,6 +229,38 @@ enum EvalWhat {
         #[arg(long, default_value_t = 30)]
         days: u32,
     },
+}
+
+#[derive(Subcommand)]
+enum McpAction {
+    /// Absorb MCP servers from Claude Code and Codex into ~/.dizzi/mcp.toml.
+    /// Reads every ~/.claude* and ~/.codex* profile (and ~/.claude.json)
+    /// unless --from is given. Never overwrites a server already there.
+    Import {
+        /// A profile directory (or a .claude.json) to read instead; repeat
+        /// for more.
+        #[arg(long)]
+        from: Vec<PathBuf>,
+        /// Show what would change; write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Only these servers.
+        names: Vec<String>,
+    },
+    /// The configured servers. Header and env values are never shown.
+    List,
+    /// Connect to servers (all enabled ones, or these) and list their tools
+    /// and what their definitions cost per request.
+    Check { names: Vec<String> },
+    /// Sign in to an HTTP server's authorization server in the browser.
+    Login {
+        name: String,
+        /// Print the sign-in link instead of opening a browser.
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Forget a server's login.
+    Logout { name: String },
 }
 
 #[derive(Subcommand)]
@@ -372,6 +415,7 @@ fn main() -> ExitCode {
         Cmd::Episodes { session, limit } => run_episodes(session, limit),
         Cmd::Memory { action } => run_memory(action),
         Cmd::Later { action } => run_later(action),
+        Cmd::Mcp { action } => run_mcp(action),
         Cmd::Run {
             prompt,
             resume,
@@ -386,6 +430,7 @@ fn main() -> ExitCode {
             nap_at,
             no_nap,
             no_web,
+            no_mcp,
             plain,
         } => run_agent(run::RunArgs {
             prompt,
@@ -400,6 +445,7 @@ fn main() -> ExitCode {
             gating: !no_gating,
             nap_at: (!no_nap).then_some(nap_at),
             web: !no_web,
+            mcp: !no_mcp,
             plain,
         }),
         Cmd::Bench { action } => run_bench(action),
@@ -809,6 +855,26 @@ fn run_eval_intentions(days: u32) -> Result<ExitCode> {
         },
     )?;
     print!("{}", later::render_report(&r, days));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_mcp(action: McpAction) -> Result<ExitCode> {
+    let home = paths::dizzi_home()?;
+    match action {
+        McpAction::Import {
+            from,
+            dry_run,
+            names,
+        } => mcp::import_cmd(&home, from, names, dry_run)?,
+        McpAction::List => mcp::list_cmd(&home)?,
+        McpAction::Check { names } => {
+            if !mcp::check_cmd(&home, names)? {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+        McpAction::Login { name, no_browser } => mcp::login_cmd(&home, &name, !no_browser)?,
+        McpAction::Logout { name } => mcp::logout_cmd(&home, &name)?,
+    }
     Ok(ExitCode::SUCCESS)
 }
 
