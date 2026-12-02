@@ -91,6 +91,14 @@ pub struct Agent {
     tools: Value,
 }
 
+/// A new session's own parts (`Agent::start`).
+struct Started {
+    session_id: String,
+    transcript: Transcript,
+    system: String,
+    instructions: Vec<Loaded>,
+}
+
 /// The tool list a session sends: dizzi's own, then the MCP tools.
 fn tool_list(mcp: &Mcp) -> Value {
     let mut t = definitions();
@@ -110,6 +118,65 @@ impl Agent {
         transcript_dir: &std::path::Path,
         view: Box<dyn View>,
     ) -> Result<Self> {
+        let s = Self::start(&*harness, &workspace, &settings, user, transcript_dir)?;
+        let history = History::new(settings.caps().turn_scoped_system);
+        Ok(Self {
+            model,
+            harness,
+            settings,
+            session_id: s.session_id,
+            transcript: s.transcript,
+            system: s.system,
+            history,
+            total: Usage::default(),
+            spent: Vec::new(),
+            view,
+            ledger: Ledger::default(),
+            header: true,
+            gate: OutputGate::default(),
+            gating: true,
+            nap_at: Some(nap::DEFAULT_NAP_AT),
+            instructions: s.instructions,
+            tools: tool_list(&workspace.mcp),
+            workspace,
+        })
+    }
+
+    /// Starts a brand new session in place (`/clear` in the REPL): a new
+    /// id, transcript, system prompt (the instruction files read again) and
+    /// dizzid session, with an empty history, ledger, output gate and cost.
+    /// The model, settings, flags and workspace carry over, its MCP
+    /// connections and interrupt included. Everything new is made before
+    /// anything is replaced, so an error leaves the session as it was.
+    pub fn restart(&mut self, user: Option<Loaded>) -> Result<()> {
+        let dir = self
+            .transcript
+            .path()
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("the transcript has no directory"))?
+            .to_path_buf();
+        let s = Self::start(&*self.harness, &self.workspace, &self.settings, user, &dir)?;
+        self.session_id = s.session_id;
+        self.transcript = s.transcript;
+        self.system = s.system;
+        self.instructions = s.instructions;
+        self.history = History::new(self.settings.caps().turn_scoped_system);
+        self.total = Usage::default();
+        self.spent.clear();
+        self.ledger = Ledger::default();
+        self.gate = OutputGate::default();
+        Ok(())
+    }
+
+    /// What a new session starts with: its id and transcript, dizzid told
+    /// it started, and the system prompt built and recorded.
+    fn start(
+        harness: &dyn Harness,
+        workspace: &Workspace,
+        settings: &Settings,
+        user: Option<Loaded>,
+        transcript_dir: &std::path::Path,
+    ) -> Result<Started> {
         let session_id = uuid::Uuid::new_v4().to_string();
         let mut transcript = Transcript::create(transcript_dir, &session_id)?;
         let context = harness.session_start(&SessionStarted {
@@ -143,27 +210,12 @@ impl Agent {
             system.push_str("\n\n");
             system.push_str(&c);
         }
-        transcript.session(&system, &settings, &workspace.root, &workspace.mcp.tools)?;
-        let history = History::new(settings.caps().turn_scoped_system);
-        Ok(Self {
-            model,
-            harness,
-            settings,
+        transcript.session(&system, settings, &workspace.root, &workspace.mcp.tools)?;
+        Ok(Started {
             session_id,
             transcript,
             system,
-            history,
-            total: Usage::default(),
-            spent: Vec::new(),
-            view,
-            ledger: Ledger::default(),
-            header: true,
-            gate: OutputGate::default(),
-            gating: true,
-            nap_at: Some(nap::DEFAULT_NAP_AT),
             instructions,
-            tools: tool_list(&workspace.mcp),
-            workspace,
         })
     }
 
@@ -1065,6 +1117,51 @@ mod tests {
 
     /// A switch changes what the next request carries, never the stored
     /// history, and a resume switches at the same point.
+    #[test]
+    fn a_restart_starts_a_new_session_and_keeps_the_model_settings_and_workspace() {
+        let model = Scripted::new(vec![
+            reply("end_turn", json!([{"type": "text", "text": "one"}])),
+            reply("end_turn", json!([{"type": "text", "text": "two"}])),
+        ]);
+        let (_d, mut a) = agent(model.clone(), Arc::new(Recorder::default()));
+        a.header = false;
+        a.turn("first", Origin::Human).unwrap();
+        let (old_id, old_path) = (a.session_id.clone(), a.transcript_path());
+        let old_lines = std::fs::read_to_string(&old_path).unwrap().lines().count();
+        let interrupt = a.workspace.interrupt.flag();
+        let settings = a.settings.clone();
+
+        a.restart(None).unwrap();
+        assert_ne!(a.session_id, old_id);
+        assert_eq!(a.transcript_path().parent(), old_path.parent());
+        assert_eq!((a.total, a.spent.len()), (Usage::default(), 0));
+        assert_eq!(a.ledger().step, 0);
+        assert_eq!(a.settings, settings);
+        assert!(!a.header, "the flags carry over");
+        assert!(
+            Arc::ptr_eq(&interrupt, &a.workspace.interrupt.flag()),
+            "Ctrl-C still reaches the session"
+        );
+        let new = std::fs::read_to_string(a.transcript_path()).unwrap();
+        assert_eq!(new.lines().count(), 1);
+        assert!(new.contains(r#""subtype":"dizzi_session""#) && new.contains(&a.session_id));
+        assert!(
+            new.contains("dizzi: write predict: lines"),
+            "dizzid was told it started"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&old_path).unwrap().lines().count(),
+            old_lines,
+            "the old transcript is left as it was"
+        );
+
+        a.turn("second", Origin::Human).unwrap();
+        let seen = model.seen.lock().unwrap();
+        let sent = seen[1]["messages"].to_string();
+        assert_eq!(seen[1]["messages"].as_array().unwrap().len(), 1);
+        assert!(sent.contains("second") && !sent.contains("first"), "{sent}");
+    }
+
     #[test]
     fn a_switch_is_recorded_and_resumes_at_the_same_point() {
         let model = Scripted::new(vec![

@@ -231,8 +231,15 @@ fn run_turn(
     if !answer.is_empty() {
         let width = crossterm::terminal::size().map_or(80, |(w, _)| w as usize);
         out.push('\n');
-        out.push_str(&crate::focus::wrap(answer, width.saturating_sub(1)));
-        out.push('\n');
+        if color {
+            for l in crate::focus::answer(answer, width.saturating_sub(1)) {
+                out.push_str(&l.render(true));
+                out.push('\n');
+            }
+        } else {
+            out.push_str(&crate::focus::wrap(answer, width.saturating_sub(1)));
+            out.push('\n');
+        }
     }
     print!("{out}");
     std::io::stdout().flush()?;
@@ -241,7 +248,11 @@ fn run_turn(
 
 enum Input {
     Line(String),
-    Wake(String),
+    /// A review's findings, for the session that turn was in.
+    Wake {
+        session: String,
+        text: String,
+    },
     /// Ctrl-C at the prompt.
     Interrupt,
     Eof,
@@ -484,12 +495,35 @@ fn prompt_label(agent: &Agent) -> String {
     }
 }
 
-/// A REPL command: `/model`, `/effort` or `/exit`, with what follows it.
-/// Anything else, a path that starts with `/` included, is a prompt.
+/// A REPL command: `/model`, `/effort`, `/clear` or `/exit`, with what
+/// follows it. Anything else, a path that starts with `/` included, is a
+/// prompt.
 fn command(line: &str) -> Option<(&str, &str)> {
     let line = line.trim();
     let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-    matches!(word, "/model" | "/effort" | "/exit").then(|| (word, rest.trim()))
+    matches!(word, "/model" | "/effort" | "/clear" | "/exit").then(|| (word, rest.trim()))
+}
+
+/// `/clear`: the session so far is closed (its cost line is printed) and a
+/// brand new one starts in its place, on the same model and settings, with
+/// the instruction files read again. On an error the session goes on.
+fn clear(agent: &mut Agent, screen: &Screen, home: &Path) -> Result<String> {
+    let closed = format!(
+        "closed session {} {}",
+        agent.session_id,
+        session_line(&agent.total, &screen.session(&agent.spent))
+    );
+    let user = dizzi_loop::instructions::user(
+        home,
+        &crate::transcript::claude_config_dir()?,
+        &dizzi_contracts::paths::user_home()?,
+    );
+    agent.restart(user)?;
+    Ok(format!(
+        "{closed}\ndizzi: new session {} · transcript {}",
+        agent.session_id,
+        tilde(&agent.transcript_path())
+    ))
 }
 
 /// `/model [provider:model]` and `/effort [level]`: shows the current
@@ -759,7 +793,7 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         Line::new()
             .push(
                 Style::Faint,
-                "Type a request; Ctrl-C interrupts a turn; /model and /effort switch; /exit, end of input or Ctrl-C twice quits."
+                "Type a request; Ctrl-C interrupts a turn; /model and /effort switch; /clear starts a new session; /exit, end of input or Ctrl-C twice quits."
             )
             .render(color && std::io::stderr().is_terminal())
     );
@@ -846,6 +880,18 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
             }
             Input::Eof => break,
             Input::Line(l) if command(&l).is_some_and(|(w, _)| w == "/exit") => break,
+            Input::Line(l) if command(&l).is_some_and(|(w, _)| w == "/clear") => {
+                match clear(&mut agent, &screen, home) {
+                    Ok(said) => eprintln!("dizzi: {said}"),
+                    Err(e) => eprintln!(
+                        "dizzi: could not start a new session, so this one goes on: {e:#}"
+                    ),
+                }
+                if let Some(t) = term.as_mut().filter(|t| !t.face.is_empty()) {
+                    t.face = Face::Idle.glyph();
+                }
+                continue;
+            }
             Input::Line(l) if command(&l).is_some() => {
                 let (word, arg) = command(&l).unwrap_or_default();
                 match switch(&mut agent, home, word, arg) {
@@ -859,9 +905,13 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
             }
             Input::Line(l) if l.trim().is_empty() => continue,
             Input::Line(l) => (l, Origin::Human),
-            Input::Wake(w) => {
+            Input::Wake { session, .. } if session != agent.session_id => {
+                eprintln!("\ndizzi review: findings for a cleared session were dropped");
+                continue;
+            }
+            Input::Wake { text, .. } => {
                 eprintln!("\ndizzi review: a second model found something; continuing");
-                (w, Origin::Review)
+                (text, Origin::Review)
             }
         };
         let end: TurnEnd = match run_turn(&screen, &mut agent, &text, origin.clone()) {
@@ -881,9 +931,10 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
             let harness = agent.harness();
             let req = agent.review_request(&end, &origin);
             let tx = tx.clone();
+            let session = agent.session_id.clone();
             thread::spawn(move || {
-                if let Some(w) = harness.review(&req) {
-                    let _ = tx.send(Input::Wake(w));
+                if let Some(text) = harness.review(&req) {
+                    let _ = tx.send(Input::Wake { session, text });
                 }
             });
         }
@@ -1073,6 +1124,8 @@ mod tests {
         );
         assert_eq!(command("/effort  low"), Some(("/effort", "low")));
         assert_eq!(command("/exit"), Some(("/exit", "")));
+        assert_eq!(command(" /clear"), Some(("/clear", "")));
+        assert_eq!(command("/clearly a prompt"), None);
         assert_eq!(command("/models"), None);
         assert_eq!(command("/Users/me/a.rs fails to build"), None);
         assert_eq!(command("use /model here"), None);

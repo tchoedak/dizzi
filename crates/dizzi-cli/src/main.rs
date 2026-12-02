@@ -10,6 +10,7 @@ mod eval_review;
 mod focus;
 mod hook;
 mod later;
+mod markdown;
 mod mascot;
 mod mcp;
 mod prompt;

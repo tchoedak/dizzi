@@ -28,6 +28,11 @@ pub enum Style {
     Green,
     Red,
     Yellow,
+    /// Inline code in an answer: a highlighted span.
+    Code,
+    /// A URL in an answer: underlined, and a hyperlink (OSC 8) to its own
+    /// text, so it stays visible where a terminal cannot open hyperlinks.
+    Link,
 }
 
 impl Style {
@@ -41,6 +46,8 @@ impl Style {
             Style::Green => "\x1b[32m",
             Style::Red => "\x1b[31m",
             Style::Yellow => "\x1b[33m",
+            Style::Code => "\x1b[38;5;223;48;5;236m",
+            Style::Link => "\x1b[4m",
         }
     }
 }
@@ -106,6 +113,12 @@ impl Line {
             for c in s.chars() {
                 let w = c.width().unwrap_or(0);
                 if used + w > budget {
+                    // Half a URL is not a link.
+                    let style = if style == Style::Link {
+                        Style::Plain
+                    } else {
+                        style
+                    };
                     out = out.push(style, kept);
                     break 'spans;
                 }
@@ -123,7 +136,12 @@ impl Line {
     pub fn render(&self, color: bool) -> String {
         let mut s = String::new();
         for (style, text) in &self.0 {
-            if color && *style != Style::Plain {
+            if color && *style == Style::Link {
+                s.push_str(&format!(
+                    "\x1b]8;;{text}\x1b\\{}{text}\x1b[0m\x1b]8;;\x1b\\",
+                    style.sgr()
+                ));
+            } else if color && *style != Style::Plain {
                 s.push_str(style.sgr());
                 s.push_str(text);
                 s.push_str("\x1b[0m");
@@ -418,7 +436,8 @@ pub fn frame(turn: &Turn, live: &str, now: Instant, width: usize, rows: usize) -
                 .take(2)
                 .collect();
             for l in lines.into_iter().rev() {
-                tail.push(Line::new().push(Style::Plain, tail_fit(&clean(l), inner)));
+                let text = crate::markdown::plain(&clean(l));
+                tail.push(Line::new().push(Style::Plain, tail_fit(&text, inner)));
             }
         }
         doing => {
@@ -512,14 +531,7 @@ pub fn wrap(text: &str, width: usize) -> String {
         }
         let lead = line.len() - line.trim_start().len();
         let rest = &line[lead..];
-        let marker = rest
-            .split_once(' ')
-            .map(|(m, _)| m)
-            .filter(|m| {
-                matches!(*m, "-" | "*" | "+")
-                    || (m.ends_with('.') && m[..m.len() - 1].chars().all(|c| c.is_ascii_digit()))
-            })
-            .map_or(0, |m| m.len() + 1);
+        let marker = marker_len(rest);
         let indent = " ".repeat(lead + marker);
         let mut row = line[..lead].to_string();
         let mut row_w = lead;
@@ -542,6 +554,104 @@ pub fn wrap(text: &str, width: usize) -> String {
         out.push(row);
     }
     out.join("\n")
+}
+
+/// The width of a list marker (`- `, `* `, `+ `, `12. `) at the start of
+/// `rest`, which wrapped lines are indented past; 0 if there is none.
+fn marker_len(rest: &str) -> usize {
+    rest.split_once(' ')
+        .map(|(m, _)| m)
+        .filter(|m| {
+            matches!(*m, "-" | "*" | "+")
+                || (m.ends_with('.') && m[..m.len() - 1].chars().all(|c| c.is_ascii_digit()))
+        })
+        .map_or(0, |m| m.len() + 1)
+}
+
+/// An answer as a color terminal shows it: inline markdown rendered
+/// (`markdown::spans`), then wrapped at spaces to `width` by what is
+/// visible, as `wrap` does. A bold phrase or a link that wraps keeps its
+/// style; code blocks are left as they are, their fences dimmed.
+pub fn answer(text: &str, width: usize) -> Vec<Line> {
+    let width = width.max(20);
+    let mut out = Vec::new();
+    let mut code = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            code = !code;
+            out.push(Line::new().push(Style::Faint, line));
+        } else if code {
+            out.push(Line::new().push(Style::Plain, line));
+        } else {
+            out.extend(wrap_spans(&crate::markdown::spans(line), width));
+        }
+    }
+    out
+}
+
+/// Consecutive characters of one style as one span.
+fn to_line(chars: &[(char, Style)]) -> Line {
+    let mut l = Line::new();
+    for &(c, st) in chars {
+        match l.0.last_mut() {
+            Some((s, t)) if *s == st => t.push(c),
+            _ => l.0.push((st, c.to_string())),
+        }
+    }
+    l
+}
+
+/// `wrap` for one styled line: breaks only at spaces, each kept space in
+/// the style it had (a highlighted span stays one piece).
+fn wrap_spans(spans: &[(Style, String)], width: usize) -> Vec<Line> {
+    let chars: Vec<(char, Style)> = spans
+        .iter()
+        .flat_map(|(st, s)| s.chars().map(move |c| (c, *st)))
+        .collect();
+    let cw = |c: &(char, Style)| c.0.width().unwrap_or(0);
+    if chars.iter().map(cw).sum::<usize>() <= width {
+        return vec![to_line(&chars)];
+    }
+    let lead = chars.iter().take_while(|(c, _)| c.is_whitespace()).count();
+    let rest = &chars[lead..];
+    let rest_text: String = rest.iter().map(|(c, _)| *c).collect();
+    let indent = lead + marker_len(&rest_text);
+    // Words, and the style of the space before each word after the first.
+    let mut words: Vec<&[(char, Style)]> = Vec::new();
+    let mut seps: Vec<Style> = Vec::new();
+    let mut start = 0;
+    for (i, &(c, st)) in rest.iter().enumerate() {
+        if c == ' ' {
+            words.push(&rest[start..i]);
+            seps.push(st);
+            start = i + 1;
+        }
+    }
+    words.push(&rest[start..]);
+    let mut rows = Vec::new();
+    let mut row: Vec<(char, Style)> = chars[..lead].to_vec();
+    let mut row_w = lead;
+    let mut empty = true;
+    for (k, word) in words.iter().enumerate() {
+        let w: usize = word.iter().map(cw).sum();
+        if !empty && row_w + 1 + w > width {
+            rows.push(std::mem::replace(
+                &mut row,
+                vec![(' ', Style::Plain); indent],
+            ));
+            row_w = indent;
+            empty = true;
+        }
+        if !empty {
+            row.push((' ', seps[k - 1]));
+            row_w += 1;
+        }
+        row.extend_from_slice(word);
+        row_w += w;
+        empty = false;
+    }
+    rows.push(row);
+    rows.iter().map(|r| to_line(r)).collect()
 }
 
 /// How a finished turn is remembered on screen.
@@ -895,6 +1005,57 @@ mod tests {
             wrap("averyveryverylongwordthatcannotbreak ok", 20),
             "averyveryverylongwordthatcannotbreak\nok"
         );
+    }
+
+    #[test]
+    fn a_color_answer_renders_markdown_and_wraps_by_what_shows() {
+        let text = |l: &Line| l.0.iter().map(|(_, s)| s.as_str()).collect::<String>();
+        // The markers take no room: 20 columns of visible text fit in 20.
+        let one = answer("**bold** and `code` x", 20);
+        assert_eq!(one.len(), 1);
+        assert_eq!(text(&one[0]), "bold and code x");
+        // A bold phrase across the wrap stays bold on both lines.
+        let w = answer("start **a bold phrase that wraps** end", 20);
+        assert_eq!(
+            w.iter().map(text).collect::<Vec<_>>(),
+            ["start a bold phrase", "that wraps end"]
+        );
+        assert_eq!(w[1].0[0], (Style::Bold, "that wraps".into()));
+        // A highlighted span keeps its spaces in its own style; one wider
+        // than the line breaks at a space like any text.
+        let c = answer("run `cargo test --workspace` now", 20);
+        assert_eq!(
+            c[0].0,
+            [
+                (Style::Plain, "run ".into()),
+                (Style::Code, "cargo test".into())
+            ]
+        );
+        assert_eq!(c[1].0[0], (Style::Code, "--workspace".into()));
+        // A list item keeps its indent; a long URL is never split.
+        let url = "https://example.com/a/very/long/path/that/does/not/fit";
+        let l = answer(&format!("- see {url} for it"), 20);
+        assert_eq!(text(&l[1]), format!("  {url}"));
+        assert_eq!(l[1].0[1], (Style::Link, url.to_string()));
+        // Code blocks are left as written, markers and all.
+        let fenced = answer("```\nlet x = **y**; // `z`\n```", 20);
+        assert_eq!(text(&fenced[1]), "let x = **y**; // `z`");
+        assert_eq!(fenced[0].0[0].0, Style::Faint);
+    }
+
+    #[test]
+    fn a_link_renders_as_a_hyperlink_to_its_own_text_and_a_cut_one_is_plain() {
+        let url = "https://example.com/x";
+        let l = Line::new()
+            .push(Style::Plain, "see ")
+            .push(Style::Link, url);
+        assert_eq!(
+            l.render(true),
+            format!("see \x1b]8;;{url}\x1b\\\x1b[4m{url}\x1b[0m\x1b]8;;\x1b\\")
+        );
+        assert_eq!(l.render(false), format!("see {url}"));
+        let cut = l.fit(10);
+        assert!(cut.0.iter().all(|(st, _)| *st != Style::Link), "{cut:?}");
     }
 
     #[test]
