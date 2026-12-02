@@ -12,12 +12,20 @@ use serde_json::{json, Value};
 
 use crate::api::{Caps, Model, Request};
 use crate::http;
+use crate::interrupt::Interrupted;
 use crate::sse::{Accumulator, Shown};
 
 pub const API_VERSION: &str = "2026-10-21";
 /// Refusal fallbacks: on a policy decline the API reruns the request on a
 /// fallback model it picks by category.
 pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
+/// Fallback credit: a refusal's `stop_details` carry a token that lets a
+/// retry on another model bill the cached history at cache-read rates.
+pub const FALLBACK_CREDIT_BETA: &str = "fallback-credit-2026-07-01";
+/// Where a refused request goes when the server's own fallback did not
+/// serve it and named no model: what `fallbacks: "default"` routes cyber
+/// refusals to.
+pub const FALLBACK_MODEL: &str = "claude-opus-4-8";
 /// Turn-scoped system messages (`clear_at: "next_user_message"`), which
 /// carry the workspace header.
 pub const CLEAR_AT_BETA: &str = "mid-conversation-system-clear-at-2026-08-21";
@@ -196,22 +204,119 @@ impl Anthropic {
             headers: vec![
                 ("x-api-key", key),
                 ("anthropic-version", API_VERSION.into()),
-                ("anthropic-beta", format!("{FALLBACK_BETA},{CLEAR_AT_BETA}")),
+                (
+                    "anthropic-beta",
+                    format!("{FALLBACK_BETA},{FALLBACK_CREDIT_BETA},{CLEAR_AT_BETA}"),
+                ),
             ],
         })
     }
 }
 
-impl Model for Anthropic {
-    fn send(&self, req: &Request, stop: &AtomicBool, on: &mut dyn FnMut(Shown)) -> Result<Value> {
+/// The request to send again after `refused`, client-side, when the
+/// server's fallback did not serve it: the same request on the recommended
+/// model (else `FALLBACK_MODEL`), with the fallback credit if one came.
+/// The server declines to fall back again in some conversations that
+/// already fell back once; Claude Code recovers those, so dizzi does too.
+/// `None` when the response was not a refusal, the request asked for no
+/// fallbacks, or the refusal already came from the fallback model.
+pub fn retry_body(sent: &Value, refused: &Value) -> Option<Value> {
+    if refused["stop_reason"] != "refusal" || sent.get("fallbacks").is_none() {
+        return None;
+    }
+    let details = &refused["stop_details"];
+    let to = details["recommended_model"]
+        .as_str()
+        .unwrap_or(FALLBACK_MODEL);
+    if refused["model"] == to || sent["model"] == to {
+        return None;
+    }
+    let mut retry = sent.clone();
+    let fields = retry.as_object_mut()?;
+    fields.remove("fallbacks");
+    fields.insert("model".into(), json!(to));
+    if let Some(token) = details["fallback_credit_token"].as_str() {
+        fields.insert("fallback_credit_token".into(), json!(token));
+    }
+    Some(retry)
+}
+
+/// `answer` with the usage of the `refused` attempt before it added, since
+/// that attempt was billed. Each attempt stays in `iterations`, the answer's
+/// last, so the context is still the answer's.
+pub fn with_refused_usage(mut answer: Value, refused: &Value) -> Value {
+    let attempts = |m: &Value| -> Vec<Value> {
+        match m["usage"]["iterations"].as_array() {
+            Some(i) if !i.is_empty() => i.clone(),
+            _ => vec![json!({
+                "type": "message",
+                "model": m["model"],
+                "input_tokens": m["usage"]["input_tokens"],
+                "output_tokens": m["usage"]["output_tokens"],
+                "cache_read_input_tokens": m["usage"]["cache_read_input_tokens"],
+                "cache_creation_input_tokens": m["usage"]["cache_creation_input_tokens"],
+            })],
+        }
+    };
+    let mut iterations = attempts(refused);
+    iterations.extend(attempts(&answer));
+    for k in [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    ] {
+        let sum =
+            answer["usage"][k].as_u64().unwrap_or(0) + refused["usage"][k].as_u64().unwrap_or(0);
+        answer["usage"][k] = json!(sum);
+    }
+    answer["usage"]["iterations"] = Value::Array(iterations);
+    answer
+}
+
+impl Anthropic {
+    fn post(&self, body: &Value, stop: &AtomicBool, on: &mut dyn FnMut(Shown)) -> Result<Value> {
         let post = http::Post {
             agent: &self.agent,
             url: &self.url,
             headers: &self.headers,
-            body: &body(req),
+            body,
             what: "the Messages API",
         };
         http::stream(&post, stop, on, &|| Box::new(Events::default()))
+    }
+}
+
+impl Model for Anthropic {
+    fn send(&self, req: &Request, stop: &AtomicBool, on: &mut dyn FnMut(Shown)) -> Result<Value> {
+        let sent = body(req);
+        let first = self.post(&sent, stop, on)?;
+        let Some(mut retry) = retry_body(&sent, &first) else {
+            return Ok(first);
+        };
+        on(Shown::Retry(format!(
+            "{} declined ({}); sending it to {}",
+            first["model"].as_str().unwrap_or("the model"),
+            first["stop_details"]["category"]
+                .as_str()
+                .unwrap_or("no category"),
+            retry["model"].as_str().unwrap_or("?")
+        )));
+        let answer = match self.post(&retry, stop, on) {
+            Ok(a) => a,
+            // A credit the server will not honor is dropped, not the retry.
+            Err(e) if !e.is::<Interrupted>() && retry.get("fallback_credit_token").is_some() => {
+                on(Shown::Retry(format!(
+                    "the fallback credit was refused ({e:#}); sending without it"
+                )));
+                retry
+                    .as_object_mut()
+                    .map(|f| f.remove("fallback_credit_token"));
+                self.post(&retry, stop, on)?
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(with_refused_usage(answer, &first))
     }
 }
 
@@ -302,5 +407,72 @@ mod tests {
         );
         assert_eq!(n[2], foreign[2]);
         assert_eq!(n[3]["content"][0]["type"], "text");
+    }
+
+    fn refusal(model: &str, details: Value) -> Value {
+        json!({"model": model, "stop_reason": "refusal", "stop_details": details,
+            "content": [], "usage": {"input_tokens": 10, "output_tokens": 5,
+            "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 20}})
+    }
+
+    #[test]
+    fn a_refusal_the_server_did_not_fall_back_from_is_sent_to_the_fallback_model() {
+        let sent = json!({"model": "claude-opus-5-5", "fallbacks": "default",
+            "messages": [{"role": "user", "content": "hi"}], "tools": [], "system": []});
+        let token = format!("tok-{}", 1);
+        let refused = refusal(
+            "claude-opus-5-5",
+            json!({"type": "refusal", "category": "cyber",
+            "fallback_credit_token": token, "recommended_model": null}),
+        );
+        let retry = retry_body(&sent, &refused).unwrap();
+        assert_eq!(retry["model"], FALLBACK_MODEL);
+        assert_eq!(retry["fallback_credit_token"], json!(token));
+        assert!(retry.get("fallbacks").is_none());
+        // Every prompt-shaping field is the request as sent.
+        for k in ["messages", "tools", "system"] {
+            assert_eq!(retry[k], sent[k]);
+        }
+        // A recommended model wins over the default one.
+        let named = refusal(
+            "claude-opus-5-5",
+            json!({"recommended_model": "claude-opus-5"}),
+        );
+        assert_eq!(retry_body(&sent, &named).unwrap()["model"], "claude-opus-5");
+        // No token: none is sent.
+        let bare = refusal("claude-opus-5-5", json!({"fallback_credit_token": null}));
+        assert!(retry_body(&sent, &bare)
+            .unwrap()
+            .get("fallback_credit_token")
+            .is_none());
+    }
+
+    #[test]
+    fn some_refusals_are_final() {
+        let sent = json!({"model": "claude-opus-5-5", "fallbacks": "default"});
+        // The fallback model itself declined: the whole chain refused.
+        assert!(retry_body(&sent, &refusal(FALLBACK_MODEL, json!({}))).is_none());
+        // No fallbacks were asked for.
+        let plain = json!({"model": "claude-opus-5-5"});
+        assert!(retry_body(&plain, &refusal("claude-opus-5-5", json!({}))).is_none());
+        // Not a refusal.
+        let ok = json!({"model": "claude-opus-5-5", "stop_reason": "end_turn"});
+        assert!(retry_body(&sent, &ok).is_none());
+    }
+
+    #[test]
+    fn the_refused_attempt_is_billed_and_the_answer_sets_the_context() {
+        let refused = refusal("claude-opus-5-5", json!({}));
+        let answer = json!({"model": FALLBACK_MODEL, "stop_reason": "end_turn",
+            "usage": {"input_tokens": 3, "output_tokens": 7,
+                "cache_read_input_tokens": 900, "cache_creation_input_tokens": 0}});
+        let merged = with_refused_usage(answer, &refused);
+        let u = crate::api::Usage::of(&merged);
+        assert_eq!(
+            (u.input, u.output, u.cache_read, u.cache_write),
+            (13, 12, 1900, 20)
+        );
+        assert_eq!(merged["usage"]["iterations"].as_array().unwrap().len(), 2);
+        assert_eq!(crate::api::Usage::context_of(&merged), 903);
     }
 }

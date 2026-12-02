@@ -8,7 +8,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from dizzi_harbor.agent import RELEASES, cost_of, dizzi_model, release_url, usage_of
+import hashlib
+import http.server
+import threading
+
+from dizzi_harbor import agent
+from dizzi_harbor.agent import RELEASES, cost_of, dizzi_model, fetch_release, release_url, usage_of
 
 
 class ModelNames(unittest.TestCase):
@@ -33,6 +38,54 @@ class Releases(unittest.TestCase):
                 release_url(RELEASES, v, "arm64"),
                 f"{RELEASES}/download/v0.0.1/dizzi-linux-arm64",
             )
+
+
+class Fetch(unittest.TestCase):
+    """A local server stands in for GitHub releases."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        root = Path(self.dir.name)
+        (root / "dizzi-linux-amd64").write_bytes(b"binary")
+        digest = hashlib.sha256(b"binary").hexdigest()
+        (root / "dizzi-linux-amd64.sha256").write_text(f"{digest}  dizzi-linux-amd64\n")
+        (root / "bad").write_bytes(b"binary")
+        (root / "bad.sha256").write_text("0" * 64 + "  bad\n")
+        class Handler(http.server.SimpleHTTPRequestHandler):
+            # Like GitHub: /redirect/<asset> answers 302 to a signed URL.
+            def do_GET(self):
+                if self.path.startswith("/redirect/"):
+                    self.send_response(302)
+                    self.send_header("Location", self.path.removeprefix("/redirect") + "?sig=abc")
+                    self.end_headers()
+                    return
+                super().do_GET()
+
+        handler = lambda *a, **k: Handler(*a, directory=self.dir.name, **k)
+        http.server.SimpleHTTPRequestHandler.log_message = lambda *a: None
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        agent._FETCHED.clear()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.dir.cleanup()
+
+    def test_a_checked_binary_is_downloaded_once(self):
+        path = fetch_release(f"{self.base}/dizzi-linux-amd64")
+        self.assertEqual(path.read_bytes(), b"binary")
+        self.assertIs(fetch_release(f"{self.base}/dizzi-linux-amd64"), path)
+
+    def test_a_redirect_to_a_signed_url_still_finds_the_checksum(self):
+        path = fetch_release(f"{self.base}/redirect/dizzi-linux-amd64")
+        self.assertEqual(path.read_bytes(), b"binary")
+
+    def test_a_missing_release_or_wrong_checksum_is_refused(self):
+        with self.assertRaisesRegex(RuntimeError, r"no dizzi release binary at .*\(HTTP 404\)"):
+            fetch_release(f"{self.base}/missing")
+        with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+            fetch_release(f"{self.base}/bad")
 
 
 class Usage(unittest.TestCase):
