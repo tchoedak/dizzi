@@ -1,100 +1,96 @@
 # Dizzi
 
-A coding agent harness modeled on how human minds plan, remember, react and anticipate.
+A coding agent for the terminal, built like a mind rather than a context window: it predicts before it acts, won't call a change done without evidence, remembers by place, and keeps its promises across sessions.
 
-Published as **dizzi**; the binaries are `dizzi` and `dizzid`.
+It runs Claude, OpenAI and local models, and switches between them mid-conversation. The binaries are `dizzi` (the agent) and `dizzid` (its daemon).
 
-> **Status: early.** Build items 0 (feedback loop) and 1 (prediction loop and evidence gate) work on top of Claude Code, and item 2 (place-indexed memory) works on Claude Code and Codex: memories added by hand or formed by sleep. Start with [docs/inspiration.md](docs/inspiration.md).
+> **Status: early.** The agent works; the mechanisms are hypotheses still being measured. Start with [docs/inspiration.md](docs/inspiration.md).
 
-## Why
+## See it work
 
-Today's coding agent harnesses are mostly one large context window plus a memory file loaded at session start.
-The brain works the other way around: a tiny conscious workspace surrounded by specialized systems that predict, filter, gate, interrupt, consolidate and delegate.
+One real session (2026-12-02): a local model reads the code, Claude edits and runs it, and an OpenAI-API model answers from what the other two did. Each turn ends with its tokens and cost (startup lines trimmed).
 
-Dizzi moves cognition out of the context window and into those systems:
+```text
+[-_-]ᶻ  dizzi 0.0.1 · ollama:qwen3:4b · effort not sent · sandbox on
 
-- **Predict, then observe.** Every consequential action carries a prediction; mismatch drives attention, learning and stopping. "Done" requires observed evidence.
-- **Sleep.** An offline job replays sessions, consolidates what matters, and prunes what doesn't.
-- **Memory with a place.** Memories attach to files, symbols and commands, surface only when relevant, and carry verifiers so they never go silently stale.
-- **Intentions with triggers.** "When X happens, do Y" is held by the harness, not by the model's recall.
-- **Calibrated fear.** Fast deterministic vetoes, premortems for risky plans, and caution learned from past incidents that fades with repeated safe outcomes.
-- **Habits.** Routine sequences compile into zero-token scripts.
-- **Two hands.** One model holds the frame (spec, tests, review) while another does the fine work.
+› Read m.py and tell me the function names, in one line.
+[thinking]
+[tool: read_file]
+  · read_file m.py
+The function names in m.py are: add
+[turn: in 6.0k (cache read 5.9k, written 0) out 1.2k · ~$0.00 | session ~$0.00]
 
-Every mechanism is a hypothesis behind an ablation flag. It stays only if it measurably helps.
+› /model claude-sonnet-5-5
+dizzi: now claude-sonnet-5-5 · effort high; the earlier turns go with it, without the other provider's reasoning
 
-## Try the feedback loop
+› /effort low
+dizzi: now claude-sonnet-5-5 · effort low
 
-Build item 0 works today on top of Claude Code.
+› Add a function mul(a, b) to m.py, run python3 -c 'import m; print(m.mul(6,7))' and report the output in one line.
+[tool: bash]
+  · bash echo 'def mul(a,b): return a*b' >> m.py && python3 -c 'import m; print(m.mul(6,7))'
+I added `mul(a, b)` to m.py. Running `m.mul(6,7)` printed 42.
+[turn: in 309 (cache read 10.0k, written 10.1k) out 175 · ~$0.03 | session ~$0.03]
+
+› /model openai:qwen3:4b
+dizzi: now openai:qwen3:4b · effort low; the earlier turns go with it, without the other provider's reasoning
+
+› What did the last command you ran print? One line.
+[thinking]
+42
+[turn: in 502 (cache read 5.8k, written 0) out 154 · price unknown | session ~$0.03+?]
+```
+
+## Benchmarks
+
+dizzi is set up to run the three benchmarks of the [Artificial Analysis Coding Agent Index v2.1](https://artificialanalysis.ai/methodology/coding-agents-benchmarking):
+
+| Benchmark | Measures | dizzi |
+| --- | --- | --- |
+| Terminal-Bench 4.1 | Hard, hours-long terminal tasks, 66, graded by tests | Runs through Harbor; full run pending |
+| SWE-Atlas Codebase QnA | Deep questions about real repositories, 124, graded by rubric | Runs through Harbor; full run pending |
+| FrontierCode-AA 2.0 | Mergeable changes to open-source repositories, 132 | Private tasks: run only by Artificial Analysis |
+
+Scores appear here only from full runs, with model, effort, attempts and cost. How to run them, and how close each is to Artificial Analysis's grading: [benchmarks/](benchmarks/README.md).
+
+## Quick start
 
 ```sh
-cargo install --path crates/dizzi-cli --locked   # the `dizzi` binary
-cargo install --path crates/dizzid --locked      # the daemon
-dizzid &                                          # or run it under launchd
-dizzi status
+cargo install --path crates/dizzi-cli --locked
+export ANTHROPIC_API_KEY=...        # billed per token
+cd your-repo && dizzi run           # a REPL; `dizzi run -p "..."` for one prompt
 ```
 
-Wire the hook into Claude Code (`settings.json`):
+- **Models**: `--model claude-sonnet-5-5`, `--model openai:<model>` (key in `~/.dizzi/openai-key`), `--model ollama:qwen3:4b`, or any Chat Completions host in `~/.dizzi/providers.toml`. In the REPL, `/model` and `/effort` switch mid-session.
+- **Tools**: read, write, edit, and `bash` in a macOS Seatbelt sandbox that writes only to the workspace and temporary directories.
+- **Sessions** are transcripts in `~/.dizzi/sessions/`; `dizzi run --resume` picks up the last one in the repo.
 
-```json
-{"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "dizzi hook prompt-submit"}]}]}}
-```
+Design and limits: [docs/agent-loop.md](docs/agent-loop.md).
 
-Then, in any session, type `fb: <what was wrong>` (or `fb:^3 ...` to point three turns back). The note is recorded without reaching the model. A fixer agent works on it in `~/.dizzi/worktrees/<id>` on a `feedback/<id>-<slug>` branch, pushes it, and opens a draft PR. Track it with `dizzi fb list` and `dizzi fb show <id>`.
+## What makes it different
 
-Configuration lives in `~/.dizzi/config.toml`; see [feedback-loop.md](docs/feedback-loop.md#configuration).
+Most harnesses are one large context window plus a memory file read at the start. Dizzi moves that work into small systems around the model, the way a brain surrounds a tiny conscious workspace with ones that predict, filter, gate and consolidate:
 
-## Try the prediction loop
+- **Predict, then observe.** The agent writes `predict:` before consequential commands and is told when it was wrong. A turn that edited code cannot end until a check passes after the last edit, or it says the change is unverified.
+- **A second opinion.** When a turn that changed code ends green, another model reviews the change in the background and wakes the session only if it finds a likely bug.
+- **Memory with a place.** Notes attach to files, globs and commands, surface when the agent touches that place, and are re-checked first when they carry a verifier. Idle-time "sleep" turns past sessions into new memories.
+- **Intentions.** `later: ...` is held by the harness and comes back in the next session, on a date, or when the agent reaches a place.
+- **Lean context.** A fresh workspace header on every request, tool output gated before it enters the conversation, and a nap into a fresh conversation from a checkpoint when the context gets long.
 
-Add these hooks next to the one above:
+Every mechanism sits behind an ablation flag and stays only if it measurably helps (`dizzi bench`, `dizzi eval`).
 
-```json
-{"hooks": {
-  "SessionStart": [{"hooks": [{"type": "command", "command": "dizzi hook session-start"}]}],
-  "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "dizzi hook post-tool"}]}],
-  "PostToolUseFailure": [{"matcher": "*", "hooks": [{"type": "command", "command": "dizzi hook post-tool"}]}],
-  "Stop": [{"hooks": [
-    {"type": "command", "command": "dizzi hook stop"},
-    {"type": "command", "command": "dizzi hook review", "asyncRewake": true, "timeout": 600}
-  ]}]
-}}
-```
-
-For Codex, put the `SessionStart`, `PostToolUse` and `Stop` entries in `$CODEX_HOME/hooks.json` (no `PostToolUseFailure`, which Codex never fires, and no `dizzi hook review`, which needs Claude Code's `asyncRewake`), then start `codex` once and trust them when it asks.
-
-Every tool call becomes an episode (`dizzi episodes`). The model is asked to write `predict: ...` before consequential commands and is told when it was wrong. A turn that edited code cannot end until a check or run succeeds after the last edit, or the model says the change is unverified. Measure the rate on your own past sessions with `dizzi eval false-done`. Design and baseline: [prediction-loop.md](docs/prediction-loop.md).
-
-When a turn that edited code ends with its checks passing, a second model (a read-only Codex run by default) reviews what it changed, in the background, so you never wait. If it finds a likely bug, the session wakes with the findings, and the agent checks them, fixes the real ones and says which it rejected. Half of eligible turns are withheld, and reviewed only in shadow, so `dizzi eval review` can show whether review reduces the corrections you have to make. Design: [review.md](docs/review.md).
-
-Work left for later is not left to chance. The agent is asked to write `later: <action>` (or `later on 2026-12-03: ...`, or `later at path:docs/*.md: ...`) when it defers something, and the next session in that repo, or the first one on that date, or the first tool call that touches that place, is shown the intention with its id. It closes it with `done: <id>` or `drop: <id> <why>`. `dizzi later add` / `list` / `done` / `drop` do the same by hand. A random 30% of agent-written intentions are withheld, and once a day, when idle, a read-only judge checks the repo to decide whether each fired intention was done, on both arms alike, so `dizzi eval intentions` can show whether reminders get work done. Design: [intentions.md](docs/intentions.md).
-
-Memories attach to places in a repo, not to the session start: `dizzi memory add --place 'path:src/db/*.rs' "..."` surfaces the note when an agent reads, edits or runs something there, once per session, re-checked first if it has a verifier. A random 30% is withheld so the effect can be measured. When the machine has been idle for 30 minutes, at most once a day, dizzid "sleeps": it digests recent sessions (your corrections, wrong predictions, fail-then-fix loops, gate blocks, `fb:` notes), asks a read-only Codex run for memories, keeps only those that pass its checks, and sends the diff to agent-inbox. `dizzi sleep --dry-run` shows what it would do. Design: [memory.md](docs/memory.md).
-
-## Dizzi's own loop (Phase 2 tracer bullet)
-
-`dizzi run` in a repo starts dizzi's own agent: a plain REPL (`dizzi run -p "..."` for one prompt). It's Claude Opus 5.5 over the Messages API, with read, write, edit and a sandboxed `bash`, and every mechanism above works the same way through dizzid. It is billed per token through `ANTHROPIC_API_KEY`, not a subscription, and prints the cost of each turn. Design and limits: [agent-loop.md](docs/agent-loop.md).
-
-`dizzi bench` measures it: `mine` turns a repository's history into tasks (a past commit's tests put back, the code reset), `run` gives each task to `dizzi run` with and without each mechanism and to Claude Code, and `report` compares solve rate, cost, requests and tool output. Design and what it can and cannot decide: [bench.md](docs/bench.md).
+The same mechanisms run inside Claude Code and Codex through their hooks: [docs/hooks.md](docs/hooks.md).
 
 ## Docs
 
-- [Inspiration](docs/inspiration.md) - the ideas, numbered, with the science behind each and the metric that decides it.
-- [System decisions](docs/decisions.md) - language, process shape, storage, phasing.
-- [Feedback loop](docs/feedback-loop.md), [prediction loop](docs/prediction-loop.md), [memory](docs/memory.md) and [review](docs/review.md) and [intentions](docs/intentions.md) - designs for build items 0, 1, 2, 5 and 6.
-- [Architecture diagram](.vizeng/system.json) - editable with vizeng; text view in [system.model.md](.vizeng/system.model.md).
-- [Internal design](.vizeng/internals.json) - one card per abstraction (role, contract, effects, failures); text view in [internals.model.md](.vizeng/internals.model.md).
+- [Inspiration](docs/inspiration.md): the ideas, numbered, with the science behind each and the metric that decides it.
+- [Decisions](docs/decisions.md): language, process shape, storage, providers, phasing.
+- Designs: [agent loop](docs/agent-loop.md), [feedback loop](docs/feedback-loop.md), [prediction loop](docs/prediction-loop.md), [memory](docs/memory.md), [review](docs/review.md), [intentions](docs/intentions.md), [bench](docs/bench.md).
+- Architecture: [system](.vizeng/system.model.md) and [internals](.vizeng/internals.model.md) (editable with vizeng).
 
 ## Roadmap
 
-0. Feedback loop: annotate harness behavior, and a fixer agent improves Dizzi on a branch ([design](docs/feedback-loop.md))
-1. Prediction-error loop and evidence-gated done
-2. Place-indexed memory with sleep consolidation
-3. Habit compilation
-4. Threat appraisal and learned caution
-5. Asymmetric model pair: a second model reviews each turn that edited code ([design](docs/review.md))
-6. Intentions: reminders bound to the next session, a date or a place ([design](docs/intentions.md))
-
-Phase 1 runs inside existing harnesses via hooks; Phase 2 is Dizzi's own agent loop. See [decisions D3](docs/decisions.md#d3-phasing-host-inside-existing-harnesses-first---proposed).
+Built: the feedback loop, the prediction loop and evidence gate, place-indexed memory with sleep, second-model review, intentions, and dizzi's own multi-provider agent. Next: habit compilation and learned caution. See [decisions D3](docs/decisions.md#d3-phasing-host-inside-existing-harnesses-first---proposed).
 
 ## Contributing
 

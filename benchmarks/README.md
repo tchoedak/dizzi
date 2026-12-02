@@ -1,0 +1,60 @@
+# Benchmarks
+
+dizzi is measured on the three benchmarks of the [Artificial Analysis Coding Agent Index v2.1](https://artificialanalysis.ai/methodology/coding-agents-benchmarking), whose score is their equal-weight average:
+
+| Benchmark | What it asks | Tasks | Graded by | Can we run it |
+| --- | --- | --- | --- | --- |
+| [Terminal-Bench 4.1](https://www.tbench.ai) | Hard, hours-long jobs in a terminal (build, debug, science, CAD) | 66 | Test suites, pass/fail | Yes: Harbor, `terminal-bench/terminal-bench@4.1.0` |
+| [SWE-Atlas Codebase QnA](https://huggingface.co/datasets/ScaleAI/SWE-Atlas-QnA) | Deep questions about real repositories, answered without changing them | 124 | LLM judge against a rubric; every item must pass | Yes: Harbor, `scale-ai/swe-atlas-qna` |
+| FrontierCode-AA 2.0 | Changes to real open-source repositories a maintainer would merge | 132 | Rubric and integrity checks | No: the tasks are private; only Artificial Analysis runs it |
+
+No scores are published here yet. A score goes in this table only from a full run, with its model, effort, attempts and cost.
+
+## Setup
+
+1. Docker, and Harbor: `uv tool install harbor`.
+2. A static Linux `dizzi` for the task containers, which cannot fetch this private repository: `benchmarks/build-linux.sh amd64` (the task images are amd64; on Apple silicon they run under emulation). `arm64` builds too.
+3. `ANTHROPIC_API_KEY` in the environment (or `OPENAI_API_KEY` for `openai/` models).
+
+## Run
+
+```sh
+benchmarks/run.sh tb  -l 1                                   # one Terminal-Bench 4.1 task
+benchmarks/run.sh qna -i scale-ai/task-6905333b74f22949d97ba9cc
+MODEL=anthropic/claude-sonnet-5-5 EFFORT=medium benchmarks/run.sh qna -k 3   # the full set, 3 attempts
+```
+
+Defaults are `anthropic/claude-opus-5-5` at `high` effort, 1 attempt, 4 at a time. Anything after the benchmark name goes to `harbor run` (`-i` a task, `-l` a count, `-k` attempts, `-n` concurrency, `--agent-timeout-multiplier`). Results land in `benchmarks/results/` (ignored by git); `harbor view benchmarks/results` browses them.
+
+## How dizzi runs in Harbor
+
+`benchmarks/harbor/dizzi_harbor` is a Harbor installed agent (`--agent-import-path dizzi_harbor:DizziAgent`):
+
+- **Install** uploads the Linux binary that matches the container's `uname -m`.
+- **Run** is one `dizzi run -p "<instruction>" --no-daemon --no-sandbox --no-review --model <provider:model> --effort <effort>`. The container is the sandbox (dizzi's own is macOS Seatbelt), and there is no dizzid in it. Harbor's `provider/model` becomes dizzi's `provider:model`.
+- **Logs**: dizzi's output is `agent/dizzi.txt` and its transcript `agent/sessions/`. Harbor gets the token counts from the transcript and the cost from dizzi's own estimate (none when part of the session is unpriced).
+- **Keys** come from the host. An OpenAI key is written to the container's dizzi home with mode 600, outside the logs, and never to the results.
+
+## Grading, and how close it is to Artificial Analysis
+
+- **Terminal-Bench 4.1**: the same 66 tasks and verifiers Artificial Analysis uses, with each task's own time limits. It reports pass@1 over 3 attempts (`-k 3`) and also runs a reward-hacking judge, which this setup does not.
+- **SWE-Atlas QnA**: Harbor's dataset is Scale's, graded the way Scale publishes it, by Claude Opus 4.5. `run.sh` reaches it through Anthropic's OpenAI-compatible endpoint with your Anthropic key. Artificial Analysis rewords 127 of the 1,306 rubric items and judges with GPT-6 Luna (xhigh) taking 5 votes per item ([its version of the dataset](https://huggingface.co/datasets/ArtificialAnalysis/SWE-Atlas-QnA-AA)), so a score from here is SWE-Atlas QnA, not SWE-Atlas-QnA-AA. To grade with another judge, set `QNA_JUDGE_API_KEY`, `QNA_JUDGE_BASE_URL` and `QNA_JUDGE_MODEL`. The QnA images set `ENTRYPOINT ["/bin/bash"]`, which breaks Harbor's keep-alive command; `harbor/compose/no-entrypoint.yaml` clears it.
+- **FrontierCode-AA 2.0** can only be run by Artificial Analysis. A request goes through [their contact page](https://artificialanalysis.ai/contact), best sent with the other two runs in hand.
+
+## Known limits
+
+- dizzi stops a turn after 200 model requests (`MAX_STEPS`). Long Terminal-Bench tasks may reach it; FrontierCode-AA allows 500 turns.
+- With Anthropic models, dizzi offers its web tools by default, so the agent can search the web. Artificial Analysis gives agents internet access but scores an attempt that looked up the upstream solution as 0.
+- Task images are amd64. On Apple silicon they run under emulation, which is slow for long Terminal-Bench tasks: a full run belongs on an x86 host or one of Harbor's cloud environments (`--env`).
+
+## Smoke runs (2026-12-02)
+
+These check that the setup works; they are not scores. Claude Sonnet 5.5, medium effort, on this machine. Cost is the agent's; the QnA judge's calls are extra:
+
+| Task | Result | Tokens in / out | Cost |
+| --- | --- | --- | --- |
+| Terminal-Bench 4.1 `html-js-filter` | 0: the filter missed an `iframe srcdoc` payload; the 12 clean files were kept intact | 26.4k / 2.5k | $0.05 |
+| QnA, scapy (Python) | 1: 5 of 5 rubric items | 79.0k / 4.0k | $0.09 |
+| QnA, wp-calypso (TypeScript) | 1: 9 of 9 rubric items | 94.2k / 2.8k | $0.09 |
+
+Harbor's `oracle` agent scored 1 on `html-js-filter`, so that task's environment and verifier work here.
