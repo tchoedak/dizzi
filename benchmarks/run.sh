@@ -11,8 +11,8 @@
 # `harbor run`, e.g. `-k 3 -i terminal-bench/cad-model -l 5`.
 #
 # Needs: Docker, Harbor (`uv tool install harbor`), and ANTHROPIC_API_KEY (or
-# OPENAI_API_KEY for openai/ models). The containers download dizzi from the
-# latest GitHub release; `--ak version=0.0.1` pins one, and
+# OPENAI_API_KEY for openai/ models). dizzi comes from the latest GitHub
+# release, uploaded to each container; `--ak version=0.0.1` pins one, and
 # `--ak binary_dir=target/linux` uses a local `benchmarks/build-linux.sh` build.
 #
 # The QnA verifier is an LLM judge reached through an OpenAI-compatible API.

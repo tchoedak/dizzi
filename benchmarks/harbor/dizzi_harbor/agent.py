@@ -1,10 +1,11 @@
 """dizzi as a Harbor installed agent.
 
-Install downloads the static Linux binary for the container's `uname -m`
-from a GitHub release (`--ak version=0.0.1`, or the latest release), and
-checks it against the release's sha256. To test changes not yet released,
-`--ak binary_dir=target/linux` uploads a local build from
-`benchmarks/build-linux.sh <arch>` instead.
+Install uploads the static Linux binary for the container's `uname -m`
+from a GitHub release (`--ak version=0.0.1`, or the latest release). The
+host downloads it once per job and checks it against the release's sha256,
+so a container needs no curl, package manager or internet access. To test
+changes not yet released, `--ak binary_dir=target/linux` uploads a local
+build from `benchmarks/build-linux.sh <arch>` instead.
 
 Each trial runs one `dizzi run -p <instruction>`. The container is the
 sandbox, so dizzi runs with `--no-sandbox` (its own sandbox is macOS
@@ -21,10 +22,15 @@ container's dizzi home with mode 600 and never to the logs.
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import os
 import re
 import shlex
+import tempfile
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import override
 
@@ -61,6 +67,43 @@ def release_url(releases: str, version: str | None, arch: str) -> str:
     if version is None:
         return f"{releases}/latest/download/{asset}"
     return f"{releases}/download/v{version.removeprefix('v')}/{asset}"
+
+
+# One download per release asset per job: trials run in one process.
+_FETCHED: dict[str, Path] = {}
+
+
+def _get(url: str) -> tuple[str, bytes]:
+    """The final URL (after redirects) and the body; an error names the URL."""
+    try:
+        with urllib.request.urlopen(url, timeout=120) as r:
+            return r.geturl(), r.read()
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"no dizzi release binary at {url} (HTTP {e.code})") from e
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"cannot reach {url}: {e.reason}") from e
+
+
+def fetch_release(url: str) -> Path:
+    """Downloads a release asset and its `.sha256` once, checks them, and
+    returns the local path. A mismatch is an error, never a retry."""
+    if url in _FETCHED:
+        return _FETCHED[url]
+    # The checksum's URL comes from the release's, not from where it
+    # redirected: GitHub serves assets from signed URLs with a query string.
+    _, data = _get(url)
+    _, sums = _get(url + ".sha256")
+    try:
+        expected = sums.decode("ascii").split()[0]
+    except (UnicodeDecodeError, IndexError):
+        raise RuntimeError(f"{url}.sha256 is not a checksum file") from None
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != expected:
+        raise RuntimeError(f"checksum mismatch for {url}: got {actual}, release says {expected}")
+    path = Path(tempfile.mkdtemp(prefix="dizzi-release-")) / "dizzi"
+    path.write_bytes(data)
+    _FETCHED[url] = path
+    return path
 
 
 def dizzi_model(harbor_model: str) -> str:
@@ -127,26 +170,6 @@ class DizziAgent(BaseInstalledAgent):
             )
         return path
 
-    async def _download(self, environment: BaseEnvironment, arch: str) -> None:
-        url = release_url(self.options.releases, self._version, arch)
-        # curl's own message is kept out, since Harbor reads "curl: (22)" as
-        # a network error and retries, but a missing release is not one; its
-        # exit code is kept (22: not found, 6 or 7: no connection).
-        await self.ensure_system_dependencies(environment, ("curl", "coreutils"))
-        await self.exec_as_root(
-            environment,
-            command=(
-                f"set -euo pipefail; cd {INSTALL_DIR}; "
-                f"curl -fsSL -o dizzi.download {shlex.quote(url)} 2>/dev/null "
-                f"|| {{ rc=$?; echo 'no dizzi release binary at {url} (curl exit '$rc')' >&2; exit 1; }}; "
-                f"curl -fsSL -o dizzi.sha256 {shlex.quote(url + '.sha256')} 2>/dev/null "
-                f"|| {{ rc=$?; echo 'no checksum at {url}.sha256 (curl exit '$rc')' >&2; exit 1; }}; "
-                '[ "$(cut -d" " -f1 dizzi.sha256)" = "$(sha256sum dizzi.download | cut -d" " -f1)" ] '
-                f"|| {{ echo 'checksum mismatch for {url}' >&2; exit 1; }}; "
-                "mv dizzi.download dizzi; rm dizzi.sha256"
-            ),
-        )
-
     @override
     async def install(self, environment: BaseEnvironment) -> None:
         result = await self.exec_as_root(environment, command="uname -m")
@@ -155,9 +178,11 @@ class DizziAgent(BaseInstalledAgent):
         if arch is None:
             raise RuntimeError(f"no dizzi build for a {machine!r} container")
         if self.options.binary_dir:
-            await environment.upload_file(self._local_binary(arch), f"{INSTALL_DIR}/dizzi")
+            binary = self._local_binary(arch)
         else:
-            await self._download(environment, arch)
+            url = release_url(self.options.releases, self._version, arch)
+            binary = await asyncio.to_thread(fetch_release, url)
+        await environment.upload_file(binary, f"{INSTALL_DIR}/dizzi")
         await self.exec_as_root(
             environment,
             command=(
