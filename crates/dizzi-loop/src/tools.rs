@@ -99,6 +99,9 @@ pub struct Workspace {
     /// The running command's latest output, for a view to show while it
     /// runs. Emptied when a command starts.
     pub live: Live,
+    /// The session's MCP servers; their tools run here too, outside the
+    /// sandbox. None unless set before the session starts.
+    pub mcp: crate::mcp::Mcp,
 }
 
 /// The tail of a running command's output.
@@ -181,7 +184,7 @@ fn check_input(name: &str, input: &Value) -> Result<(), String> {
 /// Kills a command started in its own process group, with everything it
 /// started. `child.kill()` alone would leave its children running, holding
 /// the output pipe open.
-fn kill_group(child: &mut std::process::Child) {
+pub(crate) fn kill_group(child: &mut std::process::Child) {
     let group = format!("-{}", child.id());
     let _ = Command::new("/bin/kill")
         .args(["-KILL", "--", &group])
@@ -204,6 +207,7 @@ impl Workspace {
             sandbox,
             interrupt: Interrupt::default(),
             live: Live::default(),
+            mcp: crate::mcp::Mcp::none(),
         })
     }
 
@@ -248,6 +252,9 @@ impl Workspace {
     }
 
     pub fn run(&self, name: &str, input: &Value) -> Outcome {
+        if self.mcp.owns(name) {
+            return self.mcp.call(name, input, &|| self.interrupt.raised());
+        }
         if let Err(why) = check_input(name, input) {
             return Outcome {
                 content: format!("not run: {why}"),
@@ -490,9 +497,9 @@ impl Workspace {
 
 /// Seatbelt profile: everything allowed except writing files outside the
 /// workspace, temporary directories and tool caches.
-/// Where dizzi keeps its providers' credentials (`<provider>-key`):
-/// commands may not read any `*-key` there, even though the sandbox
-/// otherwise allows reads anywhere.
+/// Where dizzi keeps its credentials (`<provider>-key`, MCP logins as
+/// `mcp-<server>-key`, and `mcp.toml`, which can hold tokens): commands may
+/// not read them, even though the sandbox otherwise allows reads anywhere.
 pub fn key_dirs() -> Vec<PathBuf> {
     match std::env::var("HOME") {
         Ok(h) if !h.is_empty() => vec![PathBuf::from(h).join(".dizzi")],
@@ -549,7 +556,7 @@ fn profile(root: &Path, key_dirs: &[PathBuf]) -> String {
             .iter()
             .map(|d| {
                 format!(
-                    " (regex #\"^{}/[^/]*-key$\")",
+                    " (regex #\"^{}/([^/]*-key|mcp\\.toml)$\")",
                     regex_literal(&d.display().to_string())
                 )
             })
@@ -753,7 +760,12 @@ mod tests {
         }
         assert_eq!(cat(&other).stdout, b"o", "other reads still work");
         assert_eq!(cat(&lookalike.join("x-key")).stdout, b"l");
-        assert!(seatbelt_profile(&root).contains(r"\.dizzi/[^/]*-key$"));
+        let toml = keys.join("mcp.toml");
+        fs::write(&toml, "t").unwrap();
+        assert!(cat(&toml).stdout.is_empty(), "the MCP config holds tokens");
+        fs::write(keys.join("mcp.toml.bak"), "b").unwrap();
+        assert_eq!(cat(&keys.join("mcp.toml.bak")).stdout, b"b");
+        assert!(seatbelt_profile(&root).contains(r"\.dizzi/([^/]*-key|mcp\.toml)$"));
     }
 
     #[test]
@@ -778,6 +790,17 @@ mod tests {
         assert!(
             !ws.run("bash", &json!({"command": "true", "timeout_secs": null}))
                 .is_error
+        );
+    }
+
+    #[test]
+    fn the_profile_denies_reading_keys_and_the_mcp_config() {
+        let p = profile(Path::new("/w"), &[PathBuf::from("/h/.dizzi")]);
+        assert!(
+            p.contains(
+                r#"(deny file-read* file-write* (regex #"^/h/\.dizzi/([^/]*-key|mcp\.toml)$"))"#
+            ),
+            "{p}"
         );
     }
 

@@ -13,6 +13,7 @@ pub mod history;
 pub mod http;
 pub mod instructions;
 pub mod interrupt;
+pub mod mcp;
 pub mod nap;
 pub mod providers;
 pub mod responses;

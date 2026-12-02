@@ -24,6 +24,8 @@ pub struct Resumed {
     pub total: Usage,
     /// `total` by model.
     pub spent: Vec<Spent>,
+    /// The MCP tools the session started with; it offers exactly these.
+    pub mcp: Vec<crate::mcp::McpTool>,
     /// Human prompts so far.
     pub prompts: usize,
     pub last_prompt: Option<String>,
@@ -96,6 +98,13 @@ pub fn replay(transcript: &str) -> Result<Resumed> {
         ledger: Ledger::default(),
         total: Usage::default(),
         spent: Vec::new(),
+        // Sessions recorded before MCP existed had none.
+        mcp: match start.get("mcp") {
+            None => Vec::new(),
+            Some(m) => {
+                serde_json::from_value(m.clone()).context("the session entry's MCP tools")?
+            }
+        },
         prompts: 0,
         last_prompt: None,
     };
