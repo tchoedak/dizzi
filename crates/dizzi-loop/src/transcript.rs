@@ -79,6 +79,16 @@ impl Transcript {
         )
     }
 
+    /// A switch of model or effort (or both), from the next request on.
+    pub fn settings(&mut self, settings: &Settings) -> Result<()> {
+        self.write(
+            json!({"type": "system", "subtype": "dizzi_settings", "isMeta": true,
+            "provider": settings.provider.name(), "model": settings.model,
+            "effort": settings.effort.as_str(), "maxTokens": settings.max_tokens,
+            "web": settings.web}),
+        )
+    }
+
     /// The workspace header sent with a request, and the ledger it was
     /// rendered from. A system entry, so no reader takes it for a prompt.
     pub fn header(&mut self, prompt_id: &str, text: &str, ledger: &Ledger) -> Result<()> {

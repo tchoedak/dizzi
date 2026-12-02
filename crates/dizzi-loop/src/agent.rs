@@ -12,7 +12,7 @@ use anyhow::Result;
 use dizzi_contracts::{ReviewRequested, SessionStarted, StopRequested, ToolEnded};
 use serde_json::{json, Value};
 
-use crate::api::{Model, Request, Settings, Usage};
+use crate::api::{spend, Model, Request, Settings, Spent, Usage};
 use crate::gating::OutputGate;
 use crate::harness::Harness;
 use crate::header::{self, Body, Ledger};
@@ -67,6 +67,8 @@ pub struct Agent {
     system: String,
     history: History,
     pub total: Usage,
+    /// `total` by model, for pricing a session that switched.
+    pub spent: Vec<Spent>,
     view: Box<dyn View>,
     /// What the workspace header is rendered from.
     ledger: Ledger,
@@ -136,6 +138,7 @@ impl Agent {
             system,
             history,
             total: Usage::default(),
+            spent: Vec::new(),
             view,
             ledger: Ledger::default(),
             header: true,
@@ -177,6 +180,7 @@ impl Agent {
             system: r.system,
             history: r.history,
             total: r.total,
+            spent: r.spent,
             view,
             ledger: r.ledger,
             header: true,
@@ -185,6 +189,29 @@ impl Agent {
             nap_at: Some(nap::DEFAULT_NAP_AT),
             instructions: Vec::new(),
         })
+    }
+
+    fn add_usage(&mut self, u: Usage) {
+        self.total.add(u);
+        spend(&mut self.spent, &self.settings, u);
+    }
+
+    /// Goes on with `model` and `settings` from the next request, between
+    /// turns. The history is kept as it is; each provider sends what of it
+    /// the new model can take (`history::portable`), so a switch back sends
+    /// the original again. Recorded, so a resume switches at the same point.
+    pub fn switch(&mut self, model: Arc<dyn Model>, settings: Settings) -> Result<()> {
+        if settings.web != self.settings.web {
+            anyhow::bail!(
+                "the web tools are fixed for a session: changing them would drop its thinking"
+            );
+        }
+        self.transcript.settings(&settings)?;
+        self.history
+            .set_turn_scoped(settings.caps().turn_scoped_system);
+        self.model = model;
+        self.settings = settings;
+        Ok(())
     }
 
     pub fn transcript_path(&self) -> std::path::PathBuf {
@@ -264,7 +291,7 @@ impl Agent {
             let u = Usage::of(&resp);
             self.ledger.context(Usage::context_of(&resp));
             usage.add(u);
-            self.total.add(u);
+            self.add_usage(u);
             let content = resp["content"].clone();
             let blocks = content.as_array().cloned().unwrap_or_default();
             self.transcript.assistant(&prompt_id, &resp)?;
@@ -395,7 +422,7 @@ impl Agent {
         };
         let u = Usage::of(&resp);
         usage.add(u);
-        self.total.add(u);
+        self.add_usage(u);
         self.transcript.assistant(prompt_id, &resp)?;
         let checkpoint: String = resp["content"]
             .as_array()
@@ -594,6 +621,10 @@ impl Agent {
             cwd: Some(self.workspace.root.display().to_string()),
             transcript_path: Some(self.transcript.path().display().to_string()),
         }
+    }
+
+    pub fn model(&self) -> Arc<dyn Model> {
+        self.model.clone()
     }
 
     pub fn harness(&self) -> Arc<dyn Harness> {
@@ -1009,6 +1040,68 @@ mod tests {
         let names: Vec<&str> = b.instructions.iter().map(|l| l.name.as_str()).collect();
         assert_eq!(names, ["~/.claude/CLAUDE.md", "AGENTS.md"]);
         a.turn("hi", Origin::Human).unwrap();
+    }
+
+    /// A switch changes what the next request carries, never the stored
+    /// history, and a resume switches at the same point.
+    #[test]
+    fn a_switch_is_recorded_and_resumes_at_the_same_point() {
+        let model = Scripted::new(vec![
+            reply(
+                "end_turn",
+                json!([{"type": "thinking", "thinking": "", "signature": "sig-1"},
+                    {"type": "text", "text": "One."}]),
+            ),
+            reply("end_turn", json!([{"type": "text", "text": "Two."}])),
+        ]);
+        let (_dir, mut a) = agent(model.clone(), Arc::new(Recorder::default()));
+        a.turn("first", Origin::Human).unwrap();
+        let before = a.history.clone();
+        let local = Settings {
+            provider: crate::api::Provider::Chat("ollama".into()),
+            model: "qwen3:4b".into(),
+            effort: crate::api::Effort::Low,
+            ..a.settings.clone()
+        };
+        let no_web = Settings {
+            web: false,
+            ..local.clone()
+        };
+        assert!(a.switch(model.clone(), no_web).is_err());
+        a.switch(model.clone(), local.clone()).unwrap();
+        assert_eq!(a.history.messages(), before.messages());
+        a.turn("second", Origin::Human).unwrap();
+
+        let seen = model.seen.lock().unwrap();
+        let roles = |b: &Value| -> Vec<String> {
+            b["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["role"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(roles(&seen[0]), ["user", "system"]);
+        // The new model has no turn-scoped headers: the old one is cleared
+        // and the new one ends the user message.
+        assert_eq!(roles(&seen[1]), ["user", "assistant", "user"]);
+        let last = &seen[1]["messages"][2]["content"];
+        assert_eq!(last[0]["text"], "second");
+        assert!(last[1]["text"].as_str().unwrap().contains("second"));
+        assert!(!seen[1]["tools"].to_string().contains("web_search"));
+        // The thinking stays in the history and the request: the API drops
+        // what a model cannot read.
+        assert_eq!(seen[1]["messages"][1]["content"][0]["signature"], "sig-1");
+        drop(seen);
+        assert_eq!(a.spent.len(), 2);
+        assert_eq!(a.spent[1].model, "qwen3:4b");
+
+        let text = std::fs::read_to_string(a.transcript_path()).unwrap();
+        assert!(text.contains("\"subtype\":\"dizzi_settings\""));
+        let r = crate::resume::replay(&text).unwrap();
+        assert_eq!(r.settings, local);
+        assert_eq!(r.history, a.history);
+        assert_eq!((&r.total, &r.spent), (&a.total, &a.spent));
     }
 
     /// A session resumed from its transcript sends, byte for byte, the

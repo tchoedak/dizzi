@@ -77,7 +77,8 @@ enum Cmd {
         prompt: Option<String>,
         /// Continue a session: this id, or without one the newest session
         /// in this workspace. Its model, effort and max tokens carry over
-        /// unless given; a different model is refused.
+        /// unless given; others given switch to them, as /model and
+        /// /effort do.
         #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "SESSION")]
         resume: Option<String>,
         /// provider:model, or a bare Anthropic model name. Providers:

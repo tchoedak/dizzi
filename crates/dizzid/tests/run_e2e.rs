@@ -501,6 +501,7 @@ fn a_resumed_session_extends_the_last_request_byte_for_byte() {
         ),
         reply("end_turn", json!([{"type": "text", "text": "Said hi."}])),
         reply("end_turn", json!([{"type": "text", "text": "Second."}])),
+        reply("end_turn", json!([{"type": "text", "text": "Third."}])),
     ]);
     let dizzi = |args: &[&str]| {
         Command::new(dizzi_bin())
@@ -523,14 +524,15 @@ fn a_resumed_session_extends_the_last_request_byte_for_byte() {
     };
     ok(&dizzi(&["-p", "say hi", "--effort", "low"]));
 
-    // Another model would invalidate the session's thinking: refused
-    // before any request.
-    let other = dizzi(&["--resume", "-p", "x", "--model", "claude-sonnet-5-5"]);
-    assert!(!other.status.success());
-    assert!(String::from_utf8_lossy(&other.stderr).contains("would drop its thinking"));
-    assert_eq!(seen.lock().unwrap().len(), 2);
-
-    let out = dizzi(&["--resume", "-p", "now say bye"]);
+    // Resumed on another model: a switch, recorded, with the history sent
+    // as it was (the thinking too: the API drops what a model cannot read).
+    let out = dizzi(&[
+        "--resume",
+        "-p",
+        "now say bye",
+        "--model",
+        "claude-sonnet-5-5",
+    ]);
     ok(&out);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -538,8 +540,21 @@ fn a_resumed_session_extends_the_last_request_byte_for_byte() {
         "{stderr}"
     );
 
+    // Resumed again without --model: it stays on the model switched to.
+    ok(&dizzi(&["--resume", "-p", "and again"]));
+
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 3);
+    assert_eq!(seen.len(), 4);
+    let models: Vec<&Value> = seen.iter().map(|s| &s.1["model"]).collect();
+    assert_eq!(
+        models,
+        [
+            "claude-opus-5-5",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-5"
+        ]
+    );
     let (last, resumed) = (&seen[1].1, &seen[2].1);
     assert_eq!(resumed["system"], last["system"]);
     assert_eq!(resumed["output_config"]["effort"], "low");
