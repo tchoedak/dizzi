@@ -4,12 +4,13 @@
 //! own (thinking, effort, caching, fallbacks, the beta headers) and knows
 //! which models have which features. Retries are `http`'s.
 
+use std::borrow::Cow;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
-use crate::api::{Caps, Model, Pricing, Request};
+use crate::api::{Caps, Model, Request};
 use crate::http;
 use crate::sse::{Accumulator, Shown};
 
@@ -86,12 +87,69 @@ fn supports_turn_scoped_system(model: &str) -> bool {
     )
 }
 
+/// The history as this API takes it: what another provider made that it
+/// cannot (`reasoning` blocks, arguments that were not JSON) is left out or
+/// wrapped. Borrowed, so sent byte for byte, when there is none. Thinking
+/// from another Claude model stays: the API itself drops what the model
+/// cannot read, and stripping it would lose it for a switch back.
+pub fn native(messages: &[Value]) -> Cow<'_, [Value]> {
+    let foreign = |b: &Value| {
+        b["type"] == crate::chat::REASONING || (b["type"] == "tool_use" && !b["input"].is_object())
+    };
+    let any = messages
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .any(|m| {
+            m["content"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(foreign))
+        });
+    if !any {
+        return Cow::Borrowed(messages);
+    }
+    Cow::Owned(
+        messages
+            .iter()
+            .map(|m| {
+                let Some(blocks) = m["content"].as_array().filter(|_| m["role"] == "assistant")
+                else {
+                    return m.clone();
+                };
+                let mut kept: Vec<Value> = blocks
+                    .iter()
+                    .filter(|b| b["type"] != crate::chat::REASONING)
+                    .map(|b| {
+                        if b["type"] == "tool_use" && !b["input"].is_object() {
+                            let mut b = b.clone();
+                            b["input"] = json!({"unparsed_arguments": b["input"]});
+                            b
+                        } else {
+                            b.clone()
+                        }
+                    })
+                    .collect();
+                if kept.is_empty() {
+                    kept.push(
+                        json!({"type": "text", "text": "[reasoning only, made by another model]"}),
+                    );
+                }
+                json!({"role": "assistant", "content": kept})
+            })
+            .collect(),
+    )
+}
+
 /// The request body. History is sent as is: assistant content goes back
 /// unchanged, thinking blocks included, so the history stays append-only.
+/// Only a session that switched models gets anything changed (`native`,
+/// `history::portable`), and only what this model cannot take.
 pub fn body(r: &Request) -> Value {
     let s = r.settings;
+    let c = caps(&s.model);
+    let messages = crate::history::portable(r.messages, c);
+    let messages = native(&messages);
     let mut tools = r.tools.clone();
-    if s.web {
+    if s.web && c.web {
         if let Some(t) = tools.as_array_mut() {
             t.extend(web_tools());
         }
@@ -101,7 +159,7 @@ pub fn body(r: &Request) -> Value {
         "max_tokens": s.max_tokens,
         "system": [{"type": "text", "text": r.system}],
         "tools": tools,
-        "messages": r.messages,
+        "messages": messages,
         "stream": true,
         "thinking": {"type": "adaptive"},
         "output_config": {"effort": s.effort.as_str()},
@@ -154,10 +212,6 @@ impl Model for Anthropic {
             what: "the Messages API",
         };
         http::stream(&post, stop, on, &|| Box::new(Events::default()))
-    }
-
-    fn pricing(&self, model: &str) -> Pricing {
-        Pricing::Anthropic(model.to_string())
     }
 }
 
@@ -221,5 +275,32 @@ mod tests {
         assert!(caps("claude-opus-5-5").turn_scoped_system);
         assert!(!caps("claude-sonnet-5").turn_scoped_system);
         assert!(!caps("claude-haiku-5-5").web);
+    }
+
+    #[test]
+    fn another_providers_reasoning_and_unparsed_arguments_are_left_out_or_wrapped() {
+        let own = vec![
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "", "signature": "s"},
+                {"type": "text", "text": "Hello."}]}),
+        ];
+        assert!(matches!(native(&own), Cow::Borrowed(_)));
+        let foreign = vec![
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "assistant", "content": [
+                {"type": "reasoning", "text": "hmm"},
+                {"type": "tool_use", "id": "c1", "name": "bash", "input": "{oops"}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "bad"}]}),
+            json!({"role": "assistant", "content": [{"type": "reasoning", "summary": [], "encrypted_content": "x"}]}),
+        ];
+        let n = native(&foreign);
+        assert_eq!(
+            n[1]["content"],
+            json!([{"type": "tool_use", "id": "c1", "name": "bash",
+                "input": {"unparsed_arguments": "{oops"}}])
+        );
+        assert_eq!(n[2], foreign[2]);
+        assert_eq!(n[3]["content"][0]["type"], "text");
     }
 }

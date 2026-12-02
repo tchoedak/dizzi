@@ -8,7 +8,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 
-use crate::api::{Provider, Settings, Usage};
+use crate::api::{spend, Provider, Settings, Spent, Usage};
 use crate::header::Ledger;
 use crate::history::History;
 
@@ -22,6 +22,8 @@ pub struct Resumed {
     pub history: History,
     pub ledger: Ledger,
     pub total: Usage,
+    /// `total` by model.
+    pub spent: Vec<Spent>,
     /// Human prompts so far.
     pub prompts: usize,
     pub last_prompt: Option<String>,
@@ -35,6 +37,34 @@ pub fn session_line(line: &str) -> Option<(String, String)> {
             e["sessionId"].as_str().unwrap_or_default().to_string(),
             e["cwd"].as_str().unwrap_or_default().to_string(),
         )
+    })
+}
+
+/// The settings a `session` or `settings` entry records.
+fn settings_of(e: &Value) -> Result<Settings> {
+    let text = |k: &str| {
+        e[k].as_str()
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("the entry has no {k}"))
+    };
+    Ok(Settings {
+        // Sessions recorded before providers existed all ran on Anthropic.
+        provider: match e.get("provider") {
+            None => Provider::Anthropic,
+            Some(p) => p
+                .as_str()
+                .ok_or_else(|| anyhow!("the entry's provider is not text"))?
+                .parse()?,
+        },
+        model: text("model")?,
+        effort: text("effort")?.parse()?,
+        max_tokens: e["maxTokens"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| anyhow!("the entry has no maxTokens"))?,
+        // Sessions recorded before the web tools existed were sent without
+        // them.
+        web: e["web"].as_bool().unwrap_or(false),
     })
 }
 
@@ -56,25 +86,7 @@ pub fn replay(transcript: &str) -> Result<Resumed> {
             .map(str::to_string)
             .ok_or_else(|| anyhow!("the session entry has no {k}"))
     };
-    let settings = Settings {
-        // Sessions recorded before providers existed all ran on Anthropic.
-        provider: match start.get("provider") {
-            None => Provider::Anthropic,
-            Some(p) => p
-                .as_str()
-                .ok_or_else(|| anyhow!("the session entry's provider is not text"))?
-                .parse()?,
-        },
-        model: text("model")?,
-        effort: text("effort")?.parse()?,
-        max_tokens: start["maxTokens"]
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| anyhow!("the session entry has no maxTokens"))?,
-        // Sessions recorded before the web tools existed were sent without
-        // them.
-        web: start["web"].as_bool().unwrap_or(false),
-    };
+    let settings = settings_of(&start)?;
     let mut r = Resumed {
         session_id: text("sessionId")?,
         system: text("system")?,
@@ -83,6 +95,7 @@ pub fn replay(transcript: &str) -> Result<Resumed> {
         settings,
         ledger: Ledger::default(),
         total: Usage::default(),
+        spent: Vec::new(),
         prompts: 0,
         last_prompt: None,
     };
@@ -126,6 +139,12 @@ pub fn replay(transcript: &str) -> Result<Resumed> {
                 let u = Usage::of(message);
                 r.ledger.context(Usage::context_of(message));
                 r.total.add(u);
+                spend(&mut r.spent, &r.settings, u);
+            }
+            (Some("system"), Some("settings")) => {
+                r.settings = settings_of(&e).with_context(|| format!("line {n}"))?;
+                r.history
+                    .set_turn_scoped(r.settings.caps().turn_scoped_system);
             }
             (Some("system"), Some("nap")) => {
                 r.history = History::new(r.settings.caps().turn_scoped_system);

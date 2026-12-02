@@ -84,12 +84,7 @@ pub fn resolve(name: &str, entry: Option<&Entry>, key: Option<String>) -> Result
     let base_url = match (entry.base_url, name) {
         (Some(u), _) => u,
         (None, OLLAMA) => OLLAMA_URL.into(),
-        (None, OPENAI) => {
-            if key.is_none() {
-                bail!("openai needs an API key in ~/.dizzi/{OPENAI}-key");
-            }
-            OPENAI_URL.into()
-        }
+        (None, OPENAI) => OPENAI_URL.into(),
         (None, _) => bail!(
             "no base_url for {name}: add [{name}] with base_url = \"https://.../v1\" to ~/.dizzi/{FILE}"
         ),
@@ -103,14 +98,27 @@ pub fn resolve(name: &str, entry: Option<&Entry>, key: Option<String>) -> Result
     })
 }
 
+fn entries(home: &Path) -> Result<BTreeMap<String, Entry>> {
+    let path = home.join(FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => parse(&text).with_context(|| format!("parse {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+/// How `model` at `provider` is priced, from `home`'s config. No key is
+/// needed, so a model the session used earlier can be priced too.
+pub fn pricing(home: &Path, provider: &Provider, model: &str) -> Result<Pricing> {
+    match provider {
+        Provider::Anthropic => Ok(Pricing::Anthropic(model.to_string())),
+        p => Ok(resolve(p.name(), entries(home)?.get(p.name()), None)?.pricing(model)),
+    }
+}
+
 /// Reads the host's entry and key from `home`.
 pub fn load(home: &Path, name: &str) -> Result<HostConfig> {
-    let path = home.join(FILE);
-    let entries = match std::fs::read_to_string(&path) {
-        Ok(text) => parse(&text).with_context(|| format!("parse {}", path.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
-    };
+    let entries = entries(home)?;
     let key_path = home.join(format!("{name}-key"));
     let key = match std::fs::read_to_string(&key_path) {
         Ok(k) if k.trim().is_empty() => bail!("{} is empty", key_path.display()),
@@ -118,7 +126,11 @@ pub fn load(home: &Path, name: &str) -> Result<HostConfig> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e).with_context(|| format!("read {}", key_path.display())),
     };
-    resolve(name, entries.get(name), key)
+    let c = resolve(name, entries.get(name), key)?;
+    if name == OPENAI && c.base_url == OPENAI_URL && c.key.is_none() {
+        bail!("openai needs an API key in ~/.dizzi/{OPENAI}-key");
+    }
+    Ok(c)
 }
 
 #[cfg(test)]
@@ -167,9 +179,7 @@ mod tests {
         );
         assert_eq!(r.pricing("other"), Pricing::Unknown);
         assert!(parse("[anthropic]\nbase_url = \"x\"").is_err());
-        // OpenAI is built in, needs a key at its own URL, and sends effort.
-        let e = resolve(OPENAI, None, None).unwrap_err().to_string();
-        assert!(e.contains("openai-key"), "{e}");
+        // OpenAI is built in and sends effort.
         let o = resolve(OPENAI, None, Some("k".into())).unwrap();
         assert!(o.base_url == OPENAI_URL && o.reasoning_effort && !o.free);
         let local = parse("[openai]\nbase_url = \"http://localhost:11434/v1\"").unwrap();
@@ -192,6 +202,17 @@ mod tests {
         );
         std::fs::write(dir.path().join("ollama-key"), " \n").unwrap();
         assert!(load(dir.path(), OLLAMA).is_err());
+        // OpenAI needs a key at its own URL, but not to be priced.
+        let e = load(dir.path(), OPENAI).unwrap_err().to_string();
+        assert!(e.contains("openai-key"), "{e}");
+        assert_eq!(
+            pricing(dir.path(), &Provider::OpenAI, "gpt-x").unwrap(),
+            Pricing::Unknown
+        );
+        assert_eq!(
+            pricing(dir.path(), &Provider::Chat(OLLAMA.into()), "m").unwrap(),
+            Pricing::Free
+        );
         std::fs::write(dir.path().join(FILE), "not toml [").unwrap();
         assert!(load(dir.path(), OLLAMA).is_err());
     }

@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
 
-use crate::api::{Caps, Effort, Model, Pricing, Request};
+use crate::api::{Caps, Effort, Model, Request};
 use crate::http;
 use crate::providers::HostConfig;
 use crate::sse::{Shown, StreamError};
@@ -134,7 +134,7 @@ fn functions(tools: &Value) -> Vec<Value> {
 pub fn body(r: &Request, effort: Option<&str>) -> Result<Value> {
     let mut b = json!({
         "model": r.settings.model,
-        "messages": messages(r.system, r.messages)?,
+        "messages": messages(r.system, &crate::history::portable(r.messages, CAPS))?,
         "max_tokens": r.settings.max_tokens,
         "stream": true,
         "stream_options": {"include_usage": true},
@@ -369,10 +369,6 @@ impl Model for Chat {
         } else {
             Ok(None)
         }
-    }
-
-    fn pricing(&self, model: &str) -> Pricing {
-        self.config.pricing(model)
     }
 }
 

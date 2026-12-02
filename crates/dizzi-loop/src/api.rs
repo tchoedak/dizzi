@@ -31,11 +31,6 @@ pub trait Model: Send + Sync {
     fn effort(&self, e: Effort) -> Result<Option<&'static str>> {
         Ok(Some(e.as_str()))
     }
-
-    /// How `model`'s tokens are priced.
-    fn pricing(&self, _model: &str) -> Pricing {
-        Pricing::Unknown
-    }
 }
 
 /// Dollars per million tokens.
@@ -248,6 +243,30 @@ impl Default for Settings {
             max_tokens: DEFAULT_MAX_TOKENS,
             web: true,
         }
+    }
+}
+
+/// The tokens one model used in a session. A session that switched models
+/// has one per model, so each is priced at its own rates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Spent {
+    pub provider: Provider,
+    pub model: String,
+    pub usage: Usage,
+}
+
+/// Adds `u` to what `s`'s model has spent.
+pub fn spend(spent: &mut Vec<Spent>, s: &Settings, u: Usage) {
+    match spent
+        .iter_mut()
+        .find(|x| x.provider == s.provider && x.model == s.model)
+    {
+        Some(x) => x.usage.add(u),
+        None => spent.push(Spent {
+            provider: s.provider.clone(),
+            model: s.model.clone(),
+            usage: u,
+        }),
     }
 }
 

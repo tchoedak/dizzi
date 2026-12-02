@@ -32,6 +32,8 @@ pub struct Terminal {
     pub face: &'static str,
     /// Draw the face in color.
     pub color: bool,
+    /// The model and effort, faint between the face and `›`.
+    pub label: String,
     /// Whether the prompt is drawn and the terminal raw.
     active: bool,
     /// The frame row the cursor is on, counted from the prompt's row.
@@ -128,17 +130,22 @@ impl Terminal {
             Ok((w, _)) if w > 0 => w as usize,
             _ => 80,
         };
-        let prompt = if self.face.is_empty() {
-            "› ".to_string()
-        } else {
-            format!("{} › ", self.face)
-        };
+        let prompt: String = [self.face, self.label.as_str(), "› "]
+            .iter()
+            .filter(|p| !p.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ");
         let mut f = layout(&prompt, chars, cursor, width);
-        if self.color && !self.face.is_empty() {
-            let styled = format!(
-                "\x1b[1;38;5;149m{}\x1b[0m \x1b[38;5;245m›\x1b[0m ",
-                self.face
-            );
+        if self.color {
+            let mut styled = String::new();
+            if !self.face.is_empty() {
+                styled.push_str(&format!("\x1b[1;38;5;149m{}\x1b[0m ", self.face));
+            }
+            if !self.label.is_empty() {
+                styled.push_str(&format!("\x1b[38;5;240m{}\x1b[0m ", self.label));
+            }
+            styled.push_str("\x1b[38;5;245m›\x1b[0m ");
             f.rows[0] = f.rows[0].replacen(&prompt, &styled, 1);
         }
         let mut err = io::stderr();
