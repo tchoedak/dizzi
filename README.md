@@ -8,6 +8,13 @@ It runs Claude, OpenAI and local models, and switches between them mid-conversat
 
 ## See it work
 
+![dizzi fixing a failing test in a terminal](docs/assets/dizzi-demo.gif)
+
+A real session (2026-12-02) on a local model, `ollama:qwen3:4b`: dizzi reads the failing test and the code, fixes `stats.py`, runs the tests, and the turn ends `verified`, since a passing check came after the last edit. While it works, one live box shows each step; when it is done, the box becomes one line and the answer prints below it. The model's working time is sped up. Recorded with [scripts/demo/demo.sh](scripts/demo/demo.sh) inside another sandbox, where dizzi's own cannot nest, so it ran with `--no-sandbox`.
+
+<details>
+<summary>Switching models mid-session (text)</summary>
+
 One real session (2026-12-02): a local model reads the code, Claude edits and runs it, and an OpenAI-API model answers from what the other two did. Each turn ends with its tokens and cost (startup lines trimmed).
 
 ```text
@@ -40,6 +47,8 @@ dizzi: now openai:qwen3:4b · effort low; the earlier turns go with it, without 
 42
 [turn: in 502 (cache read 5.8k, written 0) out 154 · price unknown | session ~$0.03+?]
 ```
+
+</details>
 
 ## Benchmarks
 

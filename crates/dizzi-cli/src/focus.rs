@@ -680,11 +680,7 @@ pub fn summary_line(s: &Summary) -> Line {
     if !s.verdict.is_empty() {
         parts.push(s.verdict.to_string());
     }
-    let verdict_style = match s.face {
-        Face::Verified => Style::Green,
-        Face::Unverified | Face::Stopped => Style::Yellow,
-        _ => Style::Dim,
-    };
+    let verdict_style = verdict_style(s.face);
     let last = (!s.verdict.is_empty()).then(|| parts.pop()).flatten();
     let mut l = Line::new()
         .push(Style::Accent, s.face.glyph())
@@ -693,6 +689,30 @@ pub fn summary_line(s: &Summary) -> Line {
         l = l.push(Style::Dim, " · ").push(verdict_style, v);
     }
     l
+}
+
+fn verdict_style(face: Face) -> Style {
+    match face {
+        Face::Verified => Style::Green,
+        Face::Unverified | Face::Stopped => Style::Yellow,
+        _ => Style::Dim,
+    }
+}
+
+/// The summary in `width` columns: one line if it fits, else the verdict on
+/// a line of its own under the rest, so it never breaks mid-phrase.
+pub fn summary_lines(s: &Summary, width: usize) -> Vec<Line> {
+    let full = summary_line(s);
+    if s.verdict.is_empty() || full.width() <= width {
+        return vec![full];
+    }
+    let mut first = full;
+    first.0.truncate(first.0.len() - 2);
+    let indent = " ".repeat(s.face.glyph().width() + 1);
+    let second = Line::new()
+        .push(Style::Plain, indent)
+        .push(verdict_style(s.face), s.verdict);
+    vec![first, second]
 }
 
 /// What `Focus::end` hands back.
@@ -1081,5 +1101,25 @@ mod tests {
             s.render(false),
             "[^_^] 6 steps · 19s · ~$0.06 · ctx 46.0k · session ~$0.21 · verified"
         );
+    }
+
+    #[test]
+    fn a_summary_too_wide_puts_its_verdict_on_its_own_line() {
+        let s = Summary {
+            face: Face::Unverified,
+            calls: 5,
+            took: Duration::from_secs(103),
+            cost: "~$0.00",
+            context: "1.9k",
+            session: "~$0.00",
+            verdict: "unverified: code changed after the last passing check",
+        };
+        assert_eq!(summary_lines(&s, 200), vec![summary_line(&s)]);
+        let two = summary_lines(&s, 100);
+        assert_eq!(two.len(), 2);
+        assert!(two.iter().all(|l| l.width() <= 100), "{two:?}");
+        assert!(!two[0].render(false).contains("unverified"));
+        assert_eq!(two[1].render(false), format!("      {}", s.verdict));
+        assert_eq!(two[1].0[1].0, Style::Yellow);
     }
 }
