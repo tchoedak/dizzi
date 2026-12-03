@@ -1055,6 +1055,13 @@ impl Focus {
         self.0.lock().ok().and_then(|i| i.paint)
     }
 
+    /// Draws in `paint` from the next frame (`/theme`).
+    pub fn set_paint(&self, paint: Option<Palette>) {
+        if let Ok(mut i) = self.0.lock() {
+            i.paint = paint;
+        }
+    }
+
     pub fn begin(&self) {
         if let Ok(mut i) = self.0.lock() {
             i.turn = Some(Turn::new(Instant::now()));

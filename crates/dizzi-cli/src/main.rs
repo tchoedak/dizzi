@@ -9,6 +9,7 @@ mod eval_memory;
 mod eval_review;
 mod focus;
 mod hook;
+mod last;
 mod later;
 mod markdown;
 mod mascot;
@@ -133,7 +134,8 @@ enum Cmd {
         #[arg(long)]
         plain: bool,
         /// The color theme: ink (the default, for a dark terminal),
-        /// nightlight (dark) or daybreak (light). Without it, DIZZI_THEME.
+        /// nightlight (dark) or daybreak (light). Without it, DIZZI_THEME,
+        /// else the last one used.
         #[arg(long, value_name = "NAME")]
         theme: Option<String>,
     },
