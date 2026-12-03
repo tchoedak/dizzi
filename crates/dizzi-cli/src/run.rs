@@ -510,7 +510,24 @@ fn prompt_label(agent: &Agent) -> String {
 fn command(line: &str) -> Option<(&str, &str)> {
     let line = line.trim();
     let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-    matches!(word, "/model" | "/effort" | "/clear" | "/exit").then(|| (word, rest.trim()))
+    COMMANDS.contains(&word).then(|| (word, rest.trim()))
+}
+
+/// The REPL's commands, in the order the prompt's menu lists them.
+const COMMANDS: [&str; 4] = ["/model", "/effort", "/clear", "/exit"];
+
+/// What the prompt completes: the commands, and `/effort`'s levels.
+fn completions() -> Vec<(String, Vec<String>)> {
+    COMMANDS
+        .iter()
+        .map(|c| {
+            let args = match *c {
+                "/effort" => Effort::ALL.iter().map(|e| e.as_str().to_string()).collect(),
+                _ => Vec::new(),
+            };
+            (c.to_string(), args)
+        })
+        .collect()
 }
 
 /// `/clear`: the session so far is closed (its cost line is printed) and a
@@ -809,6 +826,7 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     let mut term = std::io::stdin().is_terminal().then(|| {
         let mut t = crate::prompt::Terminal::default();
         t.label = prompt_label(&agent);
+        t.commands(completions());
         if screen.focus.is_some() {
             t.face = Face::Idle.glyph();
             t.color = color;

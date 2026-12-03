@@ -15,7 +15,30 @@ use crossterm::event::{
 use crossterm::terminal::{self, Clear, ClearType};
 use crossterm::{execute, queue};
 
-use crate::editor::{layout, Editor, Key, Outcome};
+use crate::editor::{layout, Editor, Key, Menu, Outcome};
+
+/// The menu below the prompt, one entry a row: the picked one marked and
+/// bright, the rest faint, and a hint of the keys after them.
+fn menu_rows(m: &Menu, color: bool) -> Vec<String> {
+    let mut rows: Vec<String> = m
+        .items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| match (m.selected == Some(i), color) {
+            (true, true) => format!("  \x1b[38;5;149m› {item}\x1b[0m"),
+            (true, false) => format!("  › {item}"),
+            (false, true) => format!("    \x1b[38;5;245m{item}\x1b[0m"),
+            (false, false) => format!("    {item}"),
+        })
+        .collect();
+    let hint = "    ↑↓ select · tab completes · enter runs";
+    rows.push(if color {
+        format!("\x1b[38;5;240m{hint}\x1b[0m")
+    } else {
+        hint.to_string()
+    });
+    rows
+}
 
 pub enum Read {
     Submit(String),
@@ -63,7 +86,7 @@ fn key(k: KeyEvent, more: bool) -> Option<Key> {
             _ => return None,
         },
         KeyCode::Char(c) => Key::Char(c),
-        KeyCode::Tab => Key::Char('\t'),
+        KeyCode::Tab => Key::Tab,
         KeyCode::Enter if k.modifiers.contains(KeyModifiers::ALT) => Key::Enter { more: true },
         KeyCode::Enter => Key::Enter { more },
         KeyCode::Backspace => Key::Backspace,
@@ -121,10 +144,16 @@ impl Terminal {
 
     fn draw(&mut self) -> io::Result<()> {
         let chars = self.editor.chars().to_vec();
-        self.draw_text(&chars, self.editor.cursor())
+        let menu = self.editor.menu();
+        self.draw_text(&chars, self.editor.cursor(), menu.as_ref())
     }
 
-    fn draw_text(&mut self, chars: &[char], cursor: usize) -> io::Result<()> {
+    /// The `/commands` the prompt completes, with their arguments.
+    pub fn commands(&mut self, commands: Vec<(String, Vec<String>)>) {
+        self.editor.commands = commands;
+    }
+
+    fn draw_text(&mut self, chars: &[char], cursor: usize, menu: Option<&Menu>) -> io::Result<()> {
         // Some terminals (an editor's shell, a bare pty) report no size.
         let width = match terminal::size() {
             Ok((w, _)) if w > 0 => w as usize,
@@ -147,6 +176,9 @@ impl Terminal {
             }
             styled.push_str("\x1b[38;5;245m›\x1b[0m ");
             f.rows[0] = f.rows[0].replacen(&prompt, &styled, 1);
+        }
+        if let Some(m) = menu {
+            f.rows.extend(menu_rows(m, self.color));
         }
         let mut err = io::stderr();
         queue!(err, MoveToColumn(0))?;
@@ -187,7 +219,7 @@ impl Terminal {
                         // Input handled in one burst (a paste) was never
                         // drawn; the message stays on screen as sent.
                         let chars: Vec<char> = t.chars().collect();
-                        self.draw_text(&chars, chars.len())?;
+                        self.draw_text(&chars, chars.len(), None)?;
                         self.end()?;
                         return Ok(Read::Submit(t));
                     }
