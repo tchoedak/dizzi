@@ -108,6 +108,18 @@ fn tool_list(mcp: &Mcp) -> Value {
     t
 }
 
+/// A session resumes only in the workspace it ran in.
+fn ran_here(r: &Resumed, workspace: &Workspace) -> Result<()> {
+    if std::path::Path::new(&r.cwd) != workspace.root {
+        anyhow::bail!(
+            "session {} ran in {}; resume it from there",
+            r.session_id,
+            r.cwd
+        );
+    }
+    Ok(())
+}
+
 impl Agent {
     pub fn new(
         model: Arc<dyn Model>,
@@ -232,13 +244,7 @@ impl Agent {
         transcript_dir: &std::path::Path,
         view: Box<dyn View>,
     ) -> Result<Self> {
-        if std::path::Path::new(&r.cwd) != workspace.root {
-            anyhow::bail!(
-                "session {} ran in {}; resume it from there",
-                r.session_id,
-                r.cwd
-            );
-        }
+        ran_here(&r, &workspace)?;
         let transcript = Transcript::create(transcript_dir, &r.session_id)?;
         Ok(Self {
             model,
@@ -260,6 +266,45 @@ impl Agent {
             tools: tool_list(&workspace.mcp),
             workspace,
         })
+    }
+
+    /// Takes up another session in place (`/resume` in the REPL): its id,
+    /// transcript, system prompt, history, ledger, cost and settings, on
+    /// `model`, as `resume` rebuilds them. The flags, workspace, MCP
+    /// connections and interrupt carry over, so the session must have run
+    /// here with the same MCP tools. The output gate starts empty. A refusal
+    /// leaves the current session as it was.
+    pub fn reopen(&mut self, model: Arc<dyn Model>, r: Resumed) -> Result<()> {
+        if r.session_id == self.session_id {
+            anyhow::bail!("already in session {}", r.session_id);
+        }
+        ran_here(&r, &self.workspace)?;
+        if r.mcp != self.workspace.mcp.tools {
+            anyhow::bail!(
+                "session {} ran with other MCP tools than this one, and they are fixed for a session; resume it with dizzi run --resume {}",
+                r.session_id,
+                r.session_id
+            );
+        }
+        let dir = self
+            .transcript
+            .path()
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("the transcript has no directory"))?
+            .to_path_buf();
+        let transcript = Transcript::create(&dir, &r.session_id)?;
+        self.model = model;
+        self.settings = r.settings;
+        self.session_id = r.session_id;
+        self.transcript = transcript;
+        self.system = r.system;
+        self.history = r.history;
+        self.total = r.total;
+        self.spent = r.spent;
+        self.ledger = r.ledger;
+        self.instructions = Vec::new();
+        self.gate = OutputGate::default();
+        Ok(())
     }
 
     fn add_usage(&mut self, u: Usage) {
@@ -1160,6 +1205,80 @@ mod tests {
         let sent = seen[1]["messages"].to_string();
         assert_eq!(seen[1]["messages"].as_array().unwrap().len(), 1);
         assert!(sent.contains("second") && !sent.contains("first"), "{sent}");
+    }
+
+    /// `/resume`: after a `/clear`, the first session is taken up again in
+    /// place, and its next request is the one it would have sent had it
+    /// never been left.
+    #[test]
+    fn a_reopened_session_sends_what_it_would_have_sent_had_it_never_been_left() {
+        let model = Scripted::new(vec![
+            reply(
+                "end_turn",
+                json!([{"type": "thinking", "thinking": "", "signature": "sig-1"},
+                    {"type": "text", "text": "one"}]),
+            ),
+            reply("end_turn", json!([{"type": "text", "text": "elsewhere"}])),
+            reply("end_turn", json!([{"type": "text", "text": "two"}])),
+        ]);
+        let (_d, mut a) = agent(model.clone(), Arc::new(Recorder::default()));
+        a.header = false;
+        a.turn("first", Origin::Human).unwrap();
+        let (first_id, first_path) = (a.session_id.clone(), a.transcript_path());
+        let (history, total) = (a.history.clone(), a.total);
+        let interrupt = a.workspace.interrupt.flag();
+
+        a.restart(None).unwrap();
+        a.turn("other", Origin::Human).unwrap();
+        let replay =
+            |p: &std::path::Path| crate::resume::replay(&std::fs::read_to_string(p).unwrap());
+
+        let same = replay(&a.transcript_path()).unwrap();
+        let e = a.reopen(model.clone(), same).unwrap_err().to_string();
+        assert!(e.contains("already"), "{e}");
+
+        let mut elsewhere = replay(&first_path).unwrap();
+        elsewhere.cwd = "/somewhere/else".into();
+        let e = a.reopen(model.clone(), elsewhere).unwrap_err().to_string();
+        assert!(e.contains("/somewhere/else"), "{e}");
+
+        let mut other_tools = replay(&first_path).unwrap();
+        other_tools.mcp.push(crate::mcp::McpTool {
+            name: "mcp__s__t".into(),
+            server: "s".into(),
+            tool: "t".into(),
+            definition: json!({}),
+        });
+        let e = a
+            .reopen(model.clone(), other_tools)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("MCP"), "{e}");
+        let left_id = a.session_id.clone();
+        assert_ne!(
+            left_id, first_id,
+            "a refused reopen leaves the session as it was"
+        );
+
+        a.reopen(model.clone(), replay(&first_path).unwrap())
+            .unwrap();
+        assert_eq!(a.session_id, first_id);
+        assert_eq!(a.transcript_path(), first_path);
+        assert_eq!((&a.history, a.total), (&history, total));
+        assert!(!a.header, "the flags carry over");
+        assert!(Arc::ptr_eq(&interrupt, &a.workspace.interrupt.flag()));
+
+        a.turn("second", Origin::Human).unwrap();
+        let seen = model.seen.lock().unwrap();
+        let sent = seen[2]["messages"].to_string();
+        assert!(sent.contains("first") && sent.contains("sig-1"), "{sent}");
+        assert!(sent.contains("second") && !sent.contains("other"), "{sent}");
+        let r = replay(&first_path).unwrap();
+        assert_eq!(
+            (r.prompts, r.last_prompt.as_deref()),
+            (2, Some("second")),
+            "the turn went to the reopened session's transcript"
+        );
     }
 
     #[test]

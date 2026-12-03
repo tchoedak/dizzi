@@ -42,6 +42,34 @@ pub fn session_line(line: &str) -> Option<(String, String)> {
     })
 }
 
+/// What `/resume` lists a session by, read without replaying it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Outline {
+    /// Human prompts so far.
+    pub prompts: usize,
+    pub first_prompt: Option<String>,
+}
+
+/// A transcript's outline. Lines that do not parse are skipped: this only
+/// labels a session in a list, and resuming it replays (and refuses) the
+/// transcript in full.
+pub fn outline(transcript: &str) -> Outline {
+    let mut o = Outline::default();
+    for line in transcript.lines().filter(|l| l.contains(r#""user""#)) {
+        let Ok(e) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if e["type"] != "user" || e["isMeta"] == true {
+            continue;
+        }
+        if let Some(p) = e["message"]["content"].as_str() {
+            o.prompts += 1;
+            o.first_prompt.get_or_insert_with(|| p.to_string());
+        }
+    }
+    o
+}
+
 /// The settings a `session` or `settings` entry records.
 fn settings_of(e: &Value) -> Result<Settings> {
     let text = |k: &str| {
@@ -169,6 +197,29 @@ pub fn replay(transcript: &str) -> Result<Resumed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_outline_counts_the_human_prompts_and_keeps_the_first() {
+        let t = [
+            r#"{"type":"system","subtype":"dizzi_session","sessionId":"s","system":"sys","model":"m","effort":"high","maxTokens":1,"cwd":"/w"}"#,
+            r#"{"type":"user","message":{"role":"user","content":"fix the parser\nit drops tabs"}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}"#,
+            r#"{"type":"user","isMeta":true,"message":{"role":"user","content":[{"type":"text","text":"x"}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":"now the docs"}}"#,
+            "",
+        ]
+        .join("\n");
+        assert_eq!(
+            outline(&t),
+            Outline {
+                prompts: 2,
+                first_prompt: Some("fix the parser\nit drops tabs".into()),
+            }
+        );
+        assert_eq!(outline(t.lines().next().unwrap()).prompts, 0);
+        // A line cut off by a crash is skipped, not fatal: this is a listing.
+        assert_eq!(outline(&format!("{t}\n{{\"type\":\"us")).prompts, 2);
+    }
 
     #[test]
     fn a_transcript_without_a_session_entry_is_refused() {

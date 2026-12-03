@@ -24,7 +24,7 @@ The binaries are `dizzi` (the agent) and `dizzid` (its daemon).
 | ✅ | **Sandboxed shell** | `bash` runs in macOS Seatbelt, writing only to the workspace and temp directories |
 | ✅ | **Cost per turn** | Every turn ends with its tokens and cost |
 | ✅ | **Refusal recovery** | A declined request is resent to Anthropic's fallback model instead of ending the task |
-| ✅ | **Resume** | `dizzi run --resume` picks up the last session in the repo |
+| ✅ | **Sessions** | `/new` starts a fresh one and `/resume` lists and takes up an old one in place; `dizzi run --resume` picks up the last one in the repo |
 | ✅ | **Claude Code and Codex hooks** | The same mechanisms run inside other harnesses ([docs/hooks.md](docs/hooks.md)) |
 | ✅ | **Ablation flags** | Every mechanism can be switched off and measured (`dizzi bench`, `dizzi eval`) |
 | 🔜 | **Habits and learned caution** | Compiling repeated work into habits; slowing down where past turns went wrong |
