@@ -26,6 +26,9 @@ pub enum Key {
     End,
     Up,
     Down,
+    /// Completes a `/command` or its argument from the menu; elsewhere a
+    /// tab character.
+    Tab,
     /// Ctrl-U: delete to the start of the line.
     KillLine,
     /// Ctrl-W: delete the word before the cursor.
@@ -54,6 +57,21 @@ pub struct Editor {
     browsing: Option<usize>,
     /// What was being typed before browsing.
     draft: Vec<char>,
+    /// The `/commands` the menu offers, each with the arguments it takes
+    /// (none for a command without one).
+    pub commands: Vec<(String, Vec<String>)>,
+    /// The menu entry Up and Down moved to, if any.
+    selected: Option<usize>,
+}
+
+/// The completions for what is typed: the word being completed starts at
+/// `start` in the buffer, `items` are the candidates and `selected` the one
+/// Up or Down picked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Menu {
+    pub start: usize,
+    pub items: Vec<String>,
+    pub selected: Option<usize>,
 }
 
 impl Editor {
@@ -95,8 +113,104 @@ impl Editor {
         self.cursor = self.buf.len();
     }
 
+    /// The menu for a one-line `/command` with the cursor at its end: the
+    /// commands that start with what is typed, or once a command that takes
+    /// an argument and a space are typed, its arguments that start with the
+    /// rest. None when nothing matches or the only match is already typed.
+    pub fn menu(&self) -> Option<Menu> {
+        if self.cursor != self.buf.len()
+            || self.buf.first() != Some(&'/')
+            || self.buf.contains(&'\n')
+        {
+            return None;
+        }
+        let text = self.text();
+        let (start, word, pool): (usize, &str, Vec<&String>) = match text.split_once(' ') {
+            None => (
+                0,
+                text.as_str(),
+                self.commands.iter().map(|(c, _)| c).collect(),
+            ),
+            Some((cmd, rest)) => {
+                let rest = rest.trim_start();
+                if rest.contains(char::is_whitespace) {
+                    return None;
+                }
+                let args = &self.commands.iter().find(|(c, _)| c == cmd)?.1;
+                (
+                    text.chars().count() - rest.chars().count(),
+                    rest,
+                    args.iter().collect(),
+                )
+            }
+        };
+        let items: Vec<String> = pool
+            .into_iter()
+            .filter(|c| c.starts_with(word))
+            .cloned()
+            .collect();
+        if items.is_empty() || (items.len() == 1 && items[0] == word) {
+            return None;
+        }
+        let selected = self.selected.filter(|i| *i < items.len());
+        Some(Menu {
+            start,
+            items,
+            selected,
+        })
+    }
+
+    /// Replaces the word being completed with `item`; a command that takes
+    /// an argument gets a space, so its arguments show next.
+    fn accept(&mut self, start: usize, item: &str) {
+        self.buf.truncate(start);
+        self.buf.extend(item.chars());
+        if start == 0
+            && self
+                .commands
+                .iter()
+                .any(|(c, a)| c == item && !a.is_empty())
+        {
+            self.buf.push(' ');
+        }
+        self.cursor = self.buf.len();
+        self.selected = None;
+    }
+
     pub fn key(&mut self, k: Key) -> Outcome {
+        let menu = self.menu();
+        match (&k, &menu) {
+            (Key::Up | Key::Down, Some(m)) => {
+                let n = m.items.len();
+                self.selected = Some(match (m.selected, &k) {
+                    (None, Key::Down) => 0,
+                    (None, _) => n - 1,
+                    (Some(i), Key::Down) => (i + 1) % n,
+                    (Some(i), _) => (i + n - 1) % n,
+                });
+                return Outcome::Edited;
+            }
+            (Key::Tab, Some(m)) => {
+                let item = m.items[m.selected.unwrap_or(0)].clone();
+                self.accept(m.start, &item);
+                return Outcome::Edited;
+            }
+            (Key::Enter { more: false }, Some(m)) if m.selected.is_some() => {
+                let item = m.items[m.selected.unwrap_or(0)].clone();
+                self.accept(m.start, &item);
+                // A command picked from the menu that takes an argument
+                // shows its arguments rather than running bare.
+                if self.buf.last() == Some(&' ') {
+                    return Outcome::Edited;
+                }
+            }
+            _ => {}
+        }
+        if !matches!(k, Key::Up | Key::Down) {
+            self.selected = None;
+        }
         match k {
+            Key::Tab => self.insert("\t"),
             Key::Char(c) => self.insert(&c.to_string()),
             Key::Paste(s) => self.insert(&s.replace("\r\n", "\n").replace('\r', "\n")),
             Key::Enter { more: true } => self.insert("\n"),
@@ -313,6 +427,85 @@ mod tests {
         e.key(Key::Home);
         assert_eq!(e.key(Key::Eof), Outcome::Edited);
         assert_eq!(e.key(Key::Eof), Outcome::Eof);
+    }
+
+    fn with_commands() -> Editor {
+        let mut e = Editor::default();
+        let levels = ["low", "medium", "high"].map(String::from).to_vec();
+        e.commands = vec![
+            ("/model".into(), Vec::new()),
+            ("/effort".into(), levels),
+            ("/exit".into(), Vec::new()),
+        ];
+        e
+    }
+
+    fn items(e: &Editor) -> Vec<String> {
+        e.menu().map(|m| m.items).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_slash_lists_the_commands_and_tab_completes_into_effort_levels() {
+        let mut e = with_commands();
+        typed(&mut e, "/");
+        assert_eq!(items(&e), ["/model", "/effort", "/exit"]);
+        typed(&mut e, "e");
+        assert_eq!(items(&e), ["/effort", "/exit"]);
+        e.key(Key::Tab);
+        assert_eq!(e.text(), "/effort ");
+        assert_eq!(items(&e), ["low", "medium", "high"]);
+        typed(&mut e, "m");
+        e.key(Key::Tab);
+        assert_eq!(e.text(), "/effort medium");
+        assert_eq!(e.menu(), None);
+        assert_eq!(
+            e.key(Key::Enter { more: false }),
+            Outcome::Submit("/effort medium".into())
+        );
+    }
+
+    #[test]
+    fn arrows_pick_a_level_and_enter_runs_it() {
+        let mut e = with_commands();
+        typed(&mut e, "/effort ");
+        e.key(Key::Down);
+        e.key(Key::Down);
+        assert_eq!(e.menu().and_then(|m| m.selected), Some(1));
+        e.key(Key::Up);
+        e.key(Key::Up);
+        assert_eq!(e.menu().and_then(|m| m.selected), Some(2));
+        assert_eq!(
+            e.key(Key::Enter { more: false }),
+            Outcome::Submit("/effort high".into())
+        );
+        // Enter with nothing picked runs what is typed.
+        typed(&mut e, "/effort ");
+        assert_eq!(
+            e.key(Key::Enter { more: false }),
+            Outcome::Submit("/effort ".into())
+        );
+        // Picking a command that takes an argument shows its levels.
+        typed(&mut e, "/ef");
+        e.key(Key::Down);
+        assert_eq!(e.key(Key::Enter { more: false }), Outcome::Edited);
+        assert_eq!(items(&e), ["low", "medium", "high"]);
+    }
+
+    #[test]
+    fn no_menu_off_a_command_so_tab_and_arrows_keep_their_old_meaning() {
+        let mut e = with_commands();
+        typed(&mut e, "hi");
+        e.key(Key::Tab);
+        assert_eq!(e.text(), "hi\t");
+        typed(&mut e, "/tmp/x");
+        assert_eq!(e.menu(), None);
+        e.key(Key::Enter { more: false });
+        typed(&mut e, "/effort high");
+        assert_eq!(e.menu(), None);
+        typed(&mut e, " x");
+        assert_eq!(e.menu(), None);
+        e.key(Key::Up);
+        assert_eq!(e.text(), "hi\t/tmp/x");
     }
 
     #[test]
