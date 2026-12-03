@@ -5,7 +5,7 @@
 //! output wraps as usual.
 
 use std::io::{self, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::cursor::{MoveDown, MoveToColumn, MoveUp};
 use crossterm::event::{
@@ -16,28 +16,62 @@ use crossterm::terminal::{self, Clear, ClearType};
 use crossterm::{execute, queue};
 
 use crate::editor::{layout, Editor, Key, Menu, Outcome};
+use crate::focus::{Line, Style};
+use crate::mascot::{breath, zs};
+use crate::theme::Palette;
 
 /// The menu below the prompt, one entry a row: the picked one marked and
-/// bright, the rest faint, and a hint of the keys after them.
-fn menu_rows(m: &Menu, color: bool) -> Vec<String> {
-    let mut rows: Vec<String> = m
+/// bright, the rest dim, and a hint of the keys after them.
+fn menu_rows(m: &Menu) -> Vec<Line> {
+    let mut rows: Vec<Line> = m
         .items
         .iter()
         .enumerate()
-        .map(|(i, item)| match (m.selected == Some(i), color) {
-            (true, true) => format!("  \x1b[38;5;149m› {item}\x1b[0m"),
-            (true, false) => format!("  › {item}"),
-            (false, true) => format!("    \x1b[38;5;245m{item}\x1b[0m"),
-            (false, false) => format!("    {item}"),
+        .map(|(i, item)| {
+            if m.selected == Some(i) {
+                Line::new().push(Style::Accent, format!("  › {item}"))
+            } else {
+                Line::new().push(Style::Dim, format!("    {item}"))
+            }
         })
         .collect();
-    let hint = "    ↑↓ select · tab completes · enter runs";
-    rows.push(if color {
-        format!("\x1b[38;5;240m{hint}\x1b[0m")
-    } else {
-        hint.to_string()
-    });
+    rows.push(Line::new().push(Style::Faint, "    ↑↓ select · tab completes · enter runs"));
     rows
+}
+
+/// The keys the status row hints at while the human types.
+const HINT: &str = "/ commands · \\⏎ newline";
+
+/// The row above the message: the face and its z's (breath frame `zs`),
+/// the model and effort, and the hint at the right edge where it fits.
+/// Without a face, just the model and effort.
+fn status_row(face: &str, frame: Option<usize>, label: &str, hint: bool, width: usize) -> Line {
+    let mut l = Line::new();
+    if !face.is_empty() {
+        l = l.push(Style::Accent, face);
+        if let Some(n) = frame {
+            l.0.extend(zs(n).0);
+        }
+        l = l.push(Style::Plain, " ");
+    }
+    l = l.push(Style::Faint, label);
+    let room = width.saturating_sub(l.width() + HINT.chars().count());
+    if hint && room >= 2 {
+        l = l
+            .push(Style::Plain, " ".repeat(room))
+            .push(Style::Faint, HINT);
+    }
+    l
+}
+
+/// A row of the message, with its `›` styled.
+fn text_row(row: &str, sent: bool) -> Line {
+    match row.strip_prefix('›') {
+        Some(rest) => Line::new()
+            .push(if sent { Style::Dim } else { Style::Accent }, "›")
+            .push(Style::Plain, rest),
+        None => Line::new().push(Style::Plain, row),
+    }
 }
 
 pub enum Read {
@@ -51,12 +85,17 @@ pub enum Read {
 #[derive(Default)]
 pub struct Terminal {
     editor: Editor,
-    /// The mascot's face before the prompt; none shows a bare `›`.
+    /// The mascot's face on the status row; none shows no face or z's.
     pub face: &'static str,
-    /// Draw the face in color.
-    pub color: bool,
-    /// The model and effort, faint between the face and `›`.
+    /// The colors to draw in; none draws plain text, and the z's stay
+    /// still.
+    pub paint: Option<Palette>,
+    /// The model and effort, faint on the status row.
     pub label: String,
+    /// The last key, or when the prompt was shown: the z's rest after it.
+    quiet_since: Option<Instant>,
+    /// The breath frame on screen.
+    frame: usize,
     /// Whether the prompt is drawn and the terminal raw.
     active: bool,
     /// The frame row the cursor is on, counted from the prompt's row.
@@ -115,29 +154,66 @@ impl Terminal {
         execute!(err, EnableBracketedPaste)?;
         self.row = 0;
         self.last = 0;
+        self.quiet_since = Some(Instant::now());
         self.draw()
     }
 
-    /// Hands the terminal back, leaving the frame on screen and the cursor
-    /// on the line below it.
+    /// Hands the terminal back, leaving the frame on screen as scrollback
+    /// keeps a sent message (no hint, the z's still), and the cursor on
+    /// the line below it.
     pub fn end(&mut self) -> io::Result<()> {
         if !self.active {
             return Ok(());
         }
+        let chars = self.editor.chars().to_vec();
+        self.draw_text(&chars, chars.len(), None, true)?;
+        self.leave()
+    }
+
+    /// Hands the terminal back with the frame as drawn, the cursor on the
+    /// line below it.
+    fn leave(&mut self) -> io::Result<()> {
         let mut err = io::stderr();
         if self.last > self.row {
             queue!(err, MoveDown((self.last - self.row) as u16))?;
         }
         write!(err, "\r\n")?;
-        execute!(err, DisableBracketedPaste)?;
+        self.release()
+    }
+
+    /// Hands the terminal back with the frame erased and the cursor where
+    /// it began. What was typed stays in the editor and is drawn again at
+    /// the next `begin`, so no stale copy of the prompt stays above it.
+    pub fn set_aside(&mut self) -> io::Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        queue!(buf, MoveToColumn(0))?;
+        if self.row > 0 {
+            queue!(buf, MoveUp(self.row as u16))?;
+        }
+        queue!(buf, Clear(ClearType::FromCursorDown))?;
+        let mut err = io::stderr().lock();
+        err.write_all(&buf)?;
+        err.flush()?;
+        drop(err);
+        self.release()
+    }
+
+    fn release(&mut self) -> io::Result<()> {
+        execute!(io::stderr(), DisableBracketedPaste)?;
         terminal::disable_raw_mode()?;
         self.active = false;
+        self.row = 0;
+        self.last = 0;
         Ok(())
     }
 
-    /// A line of its own below the prompt, which is then drawn again.
+    /// A line of its own where the prompt was, which is then drawn again
+    /// below it.
     pub fn note(&mut self, text: &str) -> io::Result<()> {
-        self.end()?;
+        self.set_aside()?;
         eprint!("{text}");
         self.begin()
     }
@@ -145,7 +221,15 @@ impl Terminal {
     fn draw(&mut self) -> io::Result<()> {
         let chars = self.editor.chars().to_vec();
         let menu = self.editor.menu();
-        self.draw_text(&chars, self.editor.cursor(), menu.as_ref())
+        self.draw_text(&chars, self.editor.cursor(), menu.as_ref(), false)
+    }
+
+    /// The breath frame now: still without color, or without a face.
+    fn breath_now(&self) -> usize {
+        match (self.paint, self.face.is_empty(), self.quiet_since) {
+            (Some(_), false, Some(t)) => breath(t.elapsed()),
+            _ => 0,
+        }
     }
 
     /// The `/commands` the prompt completes, with their arguments.
@@ -153,47 +237,58 @@ impl Terminal {
         self.editor.commands = commands;
     }
 
-    fn draw_text(&mut self, chars: &[char], cursor: usize, menu: Option<&Menu>) -> io::Result<()> {
+    /// Draws the status row, the message and the menu, and puts the
+    /// cursor in the message. A `sent` message is drawn as it stays in
+    /// scrollback: no hint, the z's still.
+    fn draw_text(
+        &mut self,
+        chars: &[char],
+        cursor: usize,
+        menu: Option<&Menu>,
+        sent: bool,
+    ) -> io::Result<()> {
         // Some terminals (an editor's shell, a bare pty) report no size.
         let width = match terminal::size() {
             Ok((w, _)) if w > 0 => w as usize,
             _ => 80,
         };
-        let prompt: String = [self.face, self.label.as_str(), "› "]
-            .iter()
-            .filter(|p| !p.is_empty())
-            .copied()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let mut f = layout(&prompt, chars, cursor, width);
-        if self.color {
-            let mut styled = String::new();
-            if !self.face.is_empty() {
-                styled.push_str(&format!("\x1b[1;38;5;149m{}\x1b[0m ", self.face));
-            }
-            if !self.label.is_empty() {
-                styled.push_str(&format!("\x1b[38;5;240m{}\x1b[0m ", self.label));
-            }
-            styled.push_str("\x1b[38;5;245m›\x1b[0m ");
-            f.rows[0] = f.rows[0].replacen(&prompt, &styled, 1);
-        }
+        self.frame = if sent { 0 } else { self.breath_now() };
+        let f = layout(chars, cursor, width);
+        let mut rows = vec![status_row(
+            self.face,
+            Some(self.frame),
+            &self.label,
+            !sent,
+            width,
+        )];
+        rows.extend(f.rows.iter().map(|r| text_row(r, sent)));
         if let Some(m) = menu {
-            f.rows.extend(menu_rows(m, self.color));
+            rows.extend(menu_rows(m));
         }
-        let mut err = io::stderr();
-        queue!(err, MoveToColumn(0))?;
+        // The frame goes out in one write, inside synchronized output where
+        // the terminal has it, so a redraw for the z's never shows a
+        // cleared row, even on a terminal without synchronized output.
+        let mut buf: Vec<u8> = Vec::new();
+        write!(buf, "\x1b[?2026h")?;
+        queue!(buf, MoveToColumn(0))?;
         if self.row > 0 {
-            queue!(err, MoveUp(self.row as u16))?;
+            queue!(buf, MoveUp(self.row as u16))?;
         }
-        queue!(err, Clear(ClearType::FromCursorDown))?;
-        write!(err, "{}", f.rows.join("\r\n"))?;
-        let last = f.rows.len() - 1;
-        if last > f.cursor.0 {
-            queue!(err, MoveUp((last - f.cursor.0) as u16))?;
+        queue!(buf, Clear(ClearType::FromCursorDown))?;
+        let drawn: Vec<String> = rows.iter().map(|l| l.render(self.paint)).collect();
+        write!(buf, "{}", drawn.join("\r\n"))?;
+        let last = rows.len() - 1;
+        // The message starts below the status row.
+        let cursor_row = f.cursor.0 + 1;
+        if last > cursor_row {
+            queue!(buf, MoveUp((last - cursor_row) as u16))?;
         }
-        queue!(err, MoveToColumn(f.cursor.1 as u16))?;
+        queue!(buf, MoveToColumn(f.cursor.1 as u16))?;
+        write!(buf, "\x1b[?2026l")?;
+        let mut err = io::stderr().lock();
+        err.write_all(&buf)?;
         err.flush()?;
-        self.row = f.cursor.0;
+        self.row = cursor_row;
         self.last = last;
         Ok(())
     }
@@ -201,8 +296,13 @@ impl Terminal {
     /// Waits up to `wait` for input and handles everything that arrived.
     pub fn read(&mut self, wait: Duration) -> io::Result<Read> {
         if !event::poll(wait)? {
+            // Nothing typed: the z's move on when their frame changes.
+            if self.active && self.breath_now() != self.frame {
+                self.draw()?;
+            }
             return Ok(Read::Idle);
         }
+        self.quiet_since = Some(Instant::now());
         loop {
             let ev = event::read()?;
             let more = event::poll(Duration::ZERO)?;
@@ -219,8 +319,10 @@ impl Terminal {
                         // Input handled in one burst (a paste) was never
                         // drawn; the message stays on screen as sent.
                         let chars: Vec<char> = t.chars().collect();
-                        self.draw_text(&chars, chars.len(), None)?;
-                        self.end()?;
+                        // The editor has already let the message go, so
+                        // the frame is left as drawn here, not redrawn.
+                        self.draw_text(&chars, chars.len(), None, true)?;
+                        self.leave()?;
                         return Ok(Read::Submit(t));
                     }
                     Outcome::Interrupt => return Ok(Read::Interrupt),

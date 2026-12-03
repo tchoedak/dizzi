@@ -16,6 +16,7 @@ mod mcp;
 mod prompt;
 mod review_hook;
 mod run;
+mod theme;
 mod transcript;
 mod tty;
 mod util;
@@ -131,6 +132,10 @@ enum Cmd {
         /// the live box that collapses to one line when the turn ends.
         #[arg(long)]
         plain: bool,
+        /// The color theme: ink (the default, for a dark terminal),
+        /// nightlight (dark) or daybreak (light). Without it, DIZZI_THEME.
+        #[arg(long, value_name = "NAME")]
+        theme: Option<String>,
     },
     /// The ablation runner (D9, docs/bench.md): tasks from git history, run
     /// by each arm, compared.
@@ -433,6 +438,7 @@ fn main() -> ExitCode {
             no_web,
             no_mcp,
             plain,
+            theme,
         } => run_agent(run::RunArgs {
             prompt,
             resume,
@@ -448,6 +454,7 @@ fn main() -> ExitCode {
             web: !no_web,
             mcp: !no_mcp,
             plain,
+            theme,
         }),
         Cmd::Bench { action } => run_bench(action),
         Cmd::Sleep { days, dry_run } => run_sleep(days, dry_run),

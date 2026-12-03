@@ -297,9 +297,10 @@ impl Editor {
 /// Columns a tab takes on screen.
 const TAB: &str = "    ";
 
-/// The message as screen rows: the prompt before the first line, an indent
-/// of the same width before the rest, wrapped at `width` columns. Tabs show
-/// as spaces; control characters take no room.
+/// The message as screen rows: `› ` before the first, an indent of the
+/// same two columns before every other, whether wrapped or after a
+/// newline. Rows wrap at spaces, a word wider than a row where the row
+/// ends. Tabs show as spaces; control characters take no room.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub rows: Vec<String>,
@@ -307,48 +308,117 @@ pub struct Frame {
     pub cursor: (usize, usize),
 }
 
-pub fn layout(prompt: &str, text: &[char], cursor: usize, width: usize) -> Frame {
-    let width = width.max(4);
-    let indent_w: usize = prompt.chars().map(|c| c.width().unwrap_or(0)).sum();
-    let indent = " ".repeat(indent_w);
-    let mut rows = vec![prompt.to_string()];
-    let mut col = indent_w;
-    let mut at = (0, col);
+/// Columns before the text on every row.
+pub const LEAD: usize = 2;
+const FIRST: &str = "› ";
+const INDENT: &str = "  ";
+
+/// A character drawn on the current row: where it starts in the row's
+/// text and on screen, and whether a row may break after it.
+struct Cell {
+    byte: usize,
+    col: usize,
+    space: bool,
+}
+
+pub fn layout(text: &[char], cursor: usize, width: usize) -> Frame {
+    let width = width.max(LEAD + 2);
+    let mut rows = vec![FIRST.to_string()];
+    let mut cells: Vec<Cell> = Vec::new();
+    let mut col = LEAD;
+    let mut at = None;
     for (i, &c) in text.iter().enumerate() {
-        let w = if c == '\t' {
-            TAB.len()
-        } else {
-            c.width().unwrap_or(0)
+        if c == '\n' {
+            if i == cursor {
+                at = Some((rows.len() - 1, col));
+            }
+            rows.push(INDENT.to_string());
+            cells.clear();
+            col = LEAD;
+            continue;
+        }
+        let (shown, w) = match c {
+            '\t' => (TAB, TAB.len()),
+            c if c.is_control() => ("", 0),
+            c => ("", c.width().unwrap_or(0)),
         };
-        if c != '\n' && col + w > width {
-            rows.push(String::new());
-            col = 0;
+        if w > 0 && col + w > width {
+            if c == ' ' {
+                // The space that ends a full row is not drawn.
+                rows.push(INDENT.to_string());
+                cells.clear();
+                col = LEAD;
+                if i == cursor {
+                    at = Some((rows.len() - 1, col));
+                }
+                continue;
+            }
+            // The word being typed moves to the next row whole, if there is
+            // a space before it on this row and it fits a row.
+            let row = rows.len() - 1;
+            let mut next = INDENT.to_string();
+            let mut next_col = LEAD;
+            if let Some(k) = cells.iter().rposition(|x| x.space) {
+                if let Some(start) = cells.get(k + 1) {
+                    let tail_w = col - start.col;
+                    if LEAD + tail_w + w <= width {
+                        next.push_str(&rows[row][start.byte..]);
+                        rows[row].truncate(start.byte);
+                        next_col = LEAD + tail_w;
+                        if let Some((r, ac)) = at {
+                            if r == row && ac >= start.col {
+                                at = Some((row + 1, LEAD + ac - start.col));
+                            }
+                        }
+                    }
+                }
+            }
+            rows.push(next);
+            cells.clear();
+            col = next_col;
+            // The moved cells are rebuilt from the row's text.
+            let r = rows.last().expect("a row");
+            let mut c_col = LEAD;
+            for (b, ch) in r.char_indices().skip(LEAD) {
+                cells.push(Cell {
+                    byte: b,
+                    col: c_col,
+                    space: ch == ' ',
+                });
+                c_col += ch.width().unwrap_or(0);
+            }
         }
         if i == cursor {
-            at = (rows.len() - 1, col);
+            at = Some((rows.len() - 1, col));
         }
-        if c == '\n' {
-            rows.push(indent.clone());
-            col = indent_w;
+        if w == 0 {
             continue;
         }
         let row = rows.last_mut().expect("a row");
-        match c {
-            '\t' => row.push_str(TAB),
-            c if c.is_control() => {}
-            c => row.push(c),
+        cells.push(Cell {
+            byte: row.len(),
+            col,
+            space: c == ' ',
+        });
+        if shown.is_empty() {
+            row.push(c);
+        } else {
+            row.push_str(shown);
         }
         col += w;
     }
     if cursor >= text.len() {
         // A cursor past a full row starts the next one.
         if col >= width {
-            rows.push(String::new());
-            col = 0;
+            rows.push(INDENT.to_string());
+            col = LEAD;
         }
-        at = (rows.len() - 1, col);
+        at = Some((rows.len() - 1, col));
     }
-    Frame { rows, cursor: at }
+    Frame {
+        rows,
+        cursor: at.unwrap_or((0, LEAD)),
+    }
 }
 
 #[cfg(test)]
@@ -509,25 +579,46 @@ mod tests {
     }
 
     #[test]
-    fn layout_wraps_indents_and_places_the_cursor() {
-        let text: Vec<char> = "abcdefgh\nxy".chars().collect();
-        // Width 6 with a 2-column prompt: 4 characters on the first row.
-        let f = layout("› ", &text, text.len(), 6);
-        assert_eq!(f.rows, ["› abcd", "efgh", "  xy"]);
+    fn layout_indents_every_row_after_the_first_by_the_same_two_columns() {
+        let at_end = |s: &str, w| {
+            let t: Vec<char> = s.chars().collect();
+            layout(&t, t.len(), w)
+        };
+        // Wrapped rows and rows after a newline start in the same column.
+        let f = at_end("abcdefgh\nxy", 6);
+        assert_eq!(f.rows, ["› abcd", "  efgh", "  xy"]);
         assert_eq!(f.cursor, (2, 4));
-        let f = layout("› ", &text, 4, 6);
-        assert_eq!(f.cursor, (1, 0));
-        // A full last row puts the cursor on a new one.
-        let full: Vec<char> = "abcd".chars().collect();
-        let f = layout("› ", &full, 4, 6);
-        assert_eq!(f.rows, ["› abcd", ""]);
-        assert_eq!(f.cursor, (1, 0));
-        // Wide characters take two columns and never split.
-        let wide: Vec<char> = "ab日本".chars().collect();
-        let f = layout("› ", &wide, 4, 7);
-        assert_eq!(f.rows, ["› ab日", "本"]);
+        let t: Vec<char> = "abcdefgh\nxy".chars().collect();
+        assert_eq!(layout(&t, 4, 6).cursor, (1, 2));
+        // A full last row puts the cursor on a new one, indented.
+        let f = at_end("abcd", 6);
+        assert_eq!(f.rows, ["› abcd", "  "]);
         assert_eq!(f.cursor, (1, 2));
-        let tab: Vec<char> = "\tx".chars().collect();
-        assert_eq!(layout("› ", &tab, 2, 20).rows, ["›     x"]);
+        // Wide characters take two columns and never split.
+        let f = at_end("ab日本", 7);
+        assert_eq!(f.rows, ["› ab日", "  本"]);
+        assert_eq!(f.cursor, (1, 4));
+        assert_eq!(at_end("\tx", 20).rows, ["›     x"]);
+    }
+
+    #[test]
+    fn layout_wraps_at_spaces_and_breaks_only_a_word_longer_than_a_row() {
+        let t: Vec<char> = "ab cdef".chars().collect();
+        // The word being typed moves down whole; the cursor goes with it.
+        let f = layout(&t, t.len(), 7);
+        assert_eq!(f.rows, ["› ab ", "  cdef"]);
+        assert_eq!(f.cursor, (1, 6));
+        assert_eq!(layout(&t, 3, 7).cursor, (1, 2));
+        assert_eq!(layout(&t, 1, 7).cursor, (0, 3));
+        // A space that ends a full row is not drawn; the cursor on it
+        // starts the next row.
+        let t: Vec<char> = "abcd efg".chars().collect();
+        let f = layout(&t, 4, 6);
+        assert_eq!(f.rows, ["› abcd", "  efg"]);
+        assert_eq!(f.cursor, (1, 2));
+        // A word that no longer fits moves down; one wider than a whole row
+        // then breaks where that row ends.
+        let t: Vec<char> = "x abcdefghij".chars().collect();
+        assert_eq!(layout(&t, t.len(), 8).rows, ["› x ", "  abcdef", "  ghij"]);
     }
 }
