@@ -467,15 +467,29 @@ fn live_lines(live: &str, n: usize) -> Vec<String> {
     v
 }
 
+/// How many rows the live box may take in a terminal `height` rows tall:
+/// two thirds of it, at least 12 and at most 60, and never more than the
+/// terminal less two rows, so it fits without scrolling.
+pub fn box_rows(height: usize) -> usize {
+    (height * 2 / 3).clamp(12, 60).min(height.saturating_sub(2))
+}
+
+/// Lines of tail a box `rows` high gives a running command's output (a
+/// quarter of it, 3 to 12) and the model's text (an eighth, 2 to 6).
+fn tail_rows(rows: usize) -> (usize, usize) {
+    ((rows / 4).clamp(3, 12), (rows / 8).clamp(2, 6))
+}
+
 /// The live box for `turn`, `width` columns wide at most and `rows` high.
 pub fn frame(turn: &Turn, live: &str, now: Instant, width: usize, rows: usize) -> Vec<Line> {
     let box_w = width.saturating_sub(1).clamp(24, 110);
     let inner = box_w - 4;
     let mut tail: Vec<Line> = Vec::new();
     let since = turn.elapsed(now);
+    let (run_tail, write_tail) = tail_rows(rows);
     match &turn.doing {
         Doing::Running => {
-            for l in live_lines(live, 3) {
+            for l in live_lines(live, run_tail) {
                 tail.push(Line::new().push(Style::Faint, format!("  {}", tail_fit(&l, inner - 2))));
             }
         }
@@ -485,7 +499,7 @@ pub fn frame(turn: &Turn, live: &str, now: Instant, width: usize, rows: usize) -
                 .lines()
                 .rev()
                 .filter(|l| !l.trim().is_empty())
-                .take(2)
+                .take(write_tail)
                 .collect();
             for l in lines.into_iter().rev() {
                 let text = crate::markdown::plain(&clean(l));
@@ -986,7 +1000,7 @@ impl Inner {
             &self.live.text(),
             Instant::now(),
             width,
-            height.saturating_sub(2).min(24),
+            box_rows(height),
         );
         // One write, inside synchronized output where the terminal has it.
         let mut s = String::from("\x1b[?2026h");
@@ -1191,6 +1205,23 @@ mod tests {
         for l in &f {
             assert_eq!(l.width(), 59, "{l}");
         }
+    }
+
+    #[test]
+    fn the_box_grows_with_the_terminal_and_still_fits_a_short_one() {
+        assert_eq!(box_rows(10), 8);
+        assert_eq!(box_rows(24), 16);
+        assert_eq!(box_rows(60), 40);
+        assert_eq!(box_rows(200), 60);
+        let t0 = Instant::now();
+        let t = turn_at(t0);
+        let out: String = (0..40).map(|i| format!("line {i}\n")).collect();
+        let now = t0 + Duration::from_millis(3000);
+        let short = text(&frame(&t, &out, now, 60, box_rows(24)));
+        let tall = text(&frame(&t, &out, now, 60, box_rows(60)));
+        let tail = |f: &[String]| f.iter().filter(|l| l.contains("line ")).count();
+        assert_eq!((tail(&short), tail(&tall)), (4, 10));
+        assert!(short.len() <= 22 && tall.len() <= 58);
     }
 
     #[test]
