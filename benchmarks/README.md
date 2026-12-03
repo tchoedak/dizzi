@@ -53,8 +53,8 @@ Claude Opus 5.5 at max effort, all 124 tasks, graded by Scale's published judge 
 
 | | dizzi | Claude Code ([Artificial Analysis](https://artificialanalysis.ai/agents/coding-agents)) |
 | --- | --- | --- |
-| Score | **66.1%** (82 of 124) | 65.9% |
-| Input tokens / task, cached included | **6.07M** | 14.84M |
+| Score | **66.9%** (83 of 124) | 65.9% |
+| Input tokens / task, cached included | **6.06M** | 14.84M |
 | Output tokens / task | **96k** | 215k |
 | Agent cost / task, list prices | $4.19 (median $3.85, max $13.53) | |
 
@@ -62,14 +62,14 @@ Claude Code's figures average 3 attempts per task, graded by Artificial Analysis
 
 | Category | Passed | | Language | Passed |
 | --- | --- | --- | --- | --- |
-| Architecture | 29 / 44 | | TypeScript | 24 / 31 |
-| Root cause | 26 / 37 | | Python | 22 / 29 |
+| Architecture | 30 / 44 | | TypeScript | 24 / 31 |
+| Root cause | 26 / 37 | | Python | 23 / 29 |
 | Onboarding | 18 / 28 | | Go | 23 / 38 |
 | Security | 6 / 11 | | C | 13 / 26 |
 | API | 3 / 4 | | | |
 
 - **Refusals**: Opus 5.5 declined parts of 10 tasks as cyber-related. dizzi resent each on Claude Opus 4.8 with Anthropic's fallback credit (63 times in all); none was left unanswered.
-- **Timeouts**: 2 tasks reached the 3-hour limit and scored 0; their token use is not in the averages above.
+- **Timeouts**: 2 tasks (paperless-ngx and kitty) hit the 3-hour limit with no output, a stall the run's logs could not explain. Both were rerun once on 2026-12-03, finishing in about 30 minutes each: paperless-ngx passed and kitty failed. The score and averages use the reruns for those two.
 - **CPUs**: some QnA tasks ask for more CPUs than Docker Desktop has; `--override-cpus 8` caps them.
 
 ## Smoke runs (2026-12-02)

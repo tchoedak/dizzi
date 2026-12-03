@@ -56,17 +56,17 @@ dizzi: now openai:qwen3:4b · effort low; the earlier turns go with it, without 
 
 | Claude Opus 5.5, max effort | Score | Input tokens / task | Output tokens / task |
 | --- | --- | --- | --- |
-| **dizzi** | **66.1%** (82 of 124) | **6.07M** | **96k** |
+| **dizzi** | **66.9%** (83 of 124) | **6.06M** | **96k** |
 | Claude Code ([Artificial Analysis](https://artificialanalysis.ai/agents/coding-agents)) | 65.9% | 14.84M | 215k |
 
-All 124 tasks, run on 2026-12-02 through [Harbor](benchmarks/README.md) with the code released as 0.0.2 and graded by Scale's published judge; dizzi's cost was $4.19 a task at list prices. Input counts cached tokens on both sides. Claude Code's figures are Artificial Analysis's averages over 3 attempts per task, graded by their own judge.
+All 124 tasks, run on 2026-12-02 through [Harbor](benchmarks/README.md) with the code released as 0.0.2 and graded by Scale's published judge; the 2 tasks that timed out were rerun once. dizzi's cost was $4.19 a task at list prices. Input counts cached tokens on both sides. Claude Code's figures are Artificial Analysis's averages over 3 attempts per task, graded by their own judge.
 
 dizzi is set up to run all three benchmarks of the [Artificial Analysis Coding Agent Index v2.1](https://artificialanalysis.ai/methodology/coding-agents-benchmarking):
 
 | Benchmark | Measures | dizzi |
 | --- | --- | --- |
 | Terminal-Bench 4.1 | Hard, hours-long terminal tasks, 66, graded by tests | Runs through Harbor; full run pending |
-| SWE-Atlas Codebase QnA | Deep questions about real repositories, 124, graded by rubric | **66.1%**, Opus 5.5 max, above |
+| SWE-Atlas Codebase QnA | Deep questions about real repositories, 124, graded by rubric | **66.9%**, Opus 5.5 max, above |
 | FrontierCode-AA 2.0 | Mergeable changes to open-source repositories, 132 | Private tasks: run only by Artificial Analysis |
 
 How to run them, and how close each is to Artificial Analysis's grading: [benchmarks/](benchmarks/README.md).
