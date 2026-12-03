@@ -17,6 +17,7 @@ use dizzi_loop::view::{Event, View};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::mascot::Face;
+use crate::theme::Palette;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Style {
@@ -77,30 +78,40 @@ impl Style {
 }
 
 impl Style {
-    fn sgr(self) -> &'static str {
-        match self {
-            Style::Plain => "",
-            Style::Bold => "\x1b[1m",
-            Style::Dim => "\x1b[38;5;245m",
-            Style::Faint => "\x1b[38;5;240m",
-            Style::Accent => "\x1b[1;38;5;149m",
-            Style::Green => "\x1b[32m",
-            Style::Red => "\x1b[31m",
-            Style::Yellow => "\x1b[33m",
-            Style::Code => "\x1b[38;5;223;48;5;236m",
-            Style::Link => "\x1b[4m",
-            Style::Heading => "\x1b[1;38;5;117m",
-            Style::Em(e) => match (e.bold, e.italic, e.strike) {
-                (false, false, false) => "",
-                (true, false, false) => "\x1b[1m",
-                (false, true, false) => "\x1b[3m",
-                (false, false, true) => "\x1b[9m",
-                (true, true, false) => "\x1b[1;3m",
-                (true, false, true) => "\x1b[1;9m",
-                (false, true, true) => "\x1b[3;9m",
-                (true, true, true) => "\x1b[1;3;9m",
-            },
-        }
+    /// The escape that starts this style in palette `p`; empty for plain
+    /// text, which keeps the terminal's own colors.
+    fn sgr(self, p: &Palette) -> String {
+        let t = p.theme;
+        let params = match self {
+            Style::Plain => return String::new(),
+            Style::Bold => "1".to_string(),
+            Style::Dim => p.fg(t.dim),
+            Style::Faint => p.fg(t.faint),
+            Style::Accent => format!("1;{}", p.fg(t.accent)),
+            Style::Green => p.fg(t.ok),
+            Style::Red => p.fg(t.err),
+            Style::Yellow => p.fg(t.warn),
+            Style::Code => format!("{};{}", p.fg(t.code_fg), p.bg(t.code_bg)),
+            Style::Link => "4".to_string(),
+            Style::Heading => format!("1;{}", p.fg(t.heading)),
+            Style::Em(e) => {
+                let mut v = Vec::new();
+                if e.bold {
+                    v.push("1");
+                }
+                if e.italic {
+                    v.push("3");
+                }
+                if e.strike {
+                    v.push("9");
+                }
+                if v.is_empty() {
+                    return String::new();
+                }
+                v.join(";")
+            }
+        };
+        format!("\x1b[{params}m")
     }
 }
 
@@ -185,16 +196,18 @@ impl Line {
         out
     }
 
-    pub fn render(&self, color: bool) -> String {
+    /// The line as the terminal is sent it: styled in `paint`, or plain
+    /// text without one.
+    pub fn render(&self, paint: Option<Palette>) -> String {
         let mut s = String::new();
         for (style, text) in &self.0 {
-            if color && *style == Style::Link {
+            let sgr = paint.map(|p| style.sgr(&p)).unwrap_or_default();
+            if paint.is_some() && *style == Style::Link {
                 s.push_str(&format!(
-                    "\x1b]8;;{text}\x1b\\{}{text}\x1b[0m\x1b]8;;\x1b\\",
-                    style.sgr()
+                    "\x1b]8;;{text}\x1b\\{sgr}{text}\x1b[0m\x1b]8;;\x1b\\"
                 ));
-            } else if color && *style != Style::Plain {
-                s.push_str(style.sgr());
+            } else if !sgr.is_empty() {
+                s.push_str(&sgr);
                 s.push_str(text);
                 s.push_str("\x1b[0m");
             } else {
@@ -963,7 +976,7 @@ struct Inner {
     /// The width of each row drawn, to move back over them.
     drawn: Vec<usize>,
     live: Live,
-    color: bool,
+    paint: Option<Palette>,
 }
 
 /// The live box at a terminal. Cloned into the agent as its `View`; a
@@ -1006,7 +1019,7 @@ impl Inner {
         let mut s = String::from("\x1b[?2026h");
         self.erase(&mut s, width);
         for l in &lines {
-            s.push_str(&l.render(self.color));
+            s.push_str(&l.render(self.paint));
             s.push_str("\r\n");
             self.drawn.push(l.width());
         }
@@ -1018,12 +1031,12 @@ impl Inner {
 }
 
 impl Focus {
-    pub fn new(live: Live, color: bool) -> Self {
+    pub fn new(live: Live, paint: Option<Palette>) -> Self {
         let f = Focus(Arc::new(Mutex::new(Inner {
             turn: None,
             drawn: Vec::new(),
             live,
-            color,
+            paint,
         })));
         let weak: Weak<Mutex<Inner>> = Arc::downgrade(&f.0);
         thread::spawn(move || loop {
@@ -1038,8 +1051,8 @@ impl Focus {
         f
     }
 
-    pub fn color(&self) -> bool {
-        self.0.lock().map(|i| i.color).unwrap_or(false)
+    pub fn paint(&self) -> Option<Palette> {
+        self.0.lock().ok().and_then(|i| i.paint)
     }
 
     pub fn begin(&self) {
@@ -1109,9 +1122,15 @@ impl View for Focus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::{Depth, INK};
+
+    const P: Palette = Palette {
+        theme: &INK,
+        depth: Depth::Ansi256,
+    };
 
     fn text(lines: &[Line]) -> Vec<String> {
-        lines.iter().map(|l| l.render(false)).collect()
+        lines.iter().map(|l| l.render(None)).collect()
     }
 
     #[test]
@@ -1119,15 +1138,21 @@ mod tests {
         let l = Line::new()
             .push(Style::Plain, "abcdef")
             .push(Style::Dim, "ghij");
-        assert_eq!(l.clone().fit(10).render(false), "abcdefghij");
-        assert_eq!(l.clone().fit(5).render(false), "abcd…");
+        assert_eq!(l.clone().fit(10).render(None), "abcdefghij");
+        assert_eq!(l.clone().fit(5).render(None), "abcd…");
         assert_eq!(l.fit(5).width(), 5);
         assert_eq!(clean("\x1b[32mok\x1b[0m\tdone"), "ok    done");
         assert_eq!(clean("[10%]\r[50%]\r[100%]"), "[100%]");
         assert_eq!(tail_fit("abcdefgh", 4), "…fgh");
         assert_eq!(
-            Line::new().push(Style::Green, "+4").render(true),
-            "\x1b[32m+4\x1b[0m"
+            Line::new().push(Style::Green, "+4").render(Some(P)),
+            format!("\x1b[{}m+4\x1b[0m", P.fg(INK.ok))
+        );
+        // Plain text keeps the terminal's own colors in any theme.
+        assert_eq!(Line::new().push(Style::Plain, "x").render(Some(P)), "x");
+        assert_eq!(
+            Line::new().push(Style::Code, "x").render(Some(P)),
+            "\x1b[38;5;231;48;5;235mx\x1b[0m"
         );
     }
 
@@ -1469,8 +1494,9 @@ mod tests {
         };
         assert_eq!(e(false, false, false), Style::Plain);
         assert_eq!(e(true, false, false), Style::Bold);
-        assert_eq!(e(true, true, false).sgr(), "\x1b[1;3m");
-        assert_eq!(e(false, false, true).sgr(), "\x1b[9m");
+        assert_eq!(e(true, true, false).sgr(&P), "\x1b[1;3m");
+        assert_eq!(e(true, false, true).sgr(&P), "\x1b[1;9m");
+        assert_eq!(e(false, false, true).sgr(&P), "\x1b[9m");
         assert_eq!(
             Style::Em(Em {
                 bold: false,
@@ -1489,10 +1515,10 @@ mod tests {
             .push(Style::Plain, "see ")
             .push(Style::Link, url);
         assert_eq!(
-            l.render(true),
+            l.render(Some(P)),
             format!("see \x1b]8;;{url}\x1b\\\x1b[4m{url}\x1b[0m\x1b]8;;\x1b\\")
         );
-        assert_eq!(l.render(false), format!("see {url}"));
+        assert_eq!(l.render(None), format!("see {url}"));
         let cut = l.fit(10);
         assert!(cut.0.iter().all(|(st, _)| *st != Style::Link), "{cut:?}");
     }
@@ -1517,7 +1543,7 @@ mod tests {
             verdict: "verified",
         });
         assert_eq!(
-            s.render(false),
+            s.render(None),
             "[^_^] 6 steps · 19s · ~$0.06 · ctx 46.0k · session ~$0.21 · verified"
         );
     }
@@ -1537,8 +1563,8 @@ mod tests {
         let two = summary_lines(&s, 100);
         assert_eq!(two.len(), 2);
         assert!(two.iter().all(|l| l.width() <= 100), "{two:?}");
-        assert!(!two[0].render(false).contains("unverified"));
-        assert_eq!(two[1].render(false), format!("      {}", s.verdict));
+        assert!(!two[0].render(None).contains("unverified"));
+        assert_eq!(two[1].render(None), format!("      {}", s.verdict));
         assert_eq!(two[1].0[1].0, Style::Yellow);
     }
 }

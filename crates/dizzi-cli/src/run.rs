@@ -28,6 +28,7 @@ use signal_hook::consts::SIGINT;
 use crate::focus::{summary_lines, Focus, Line, Style, Summary};
 use crate::mascot::{Face, DOZING};
 use crate::prompt::Read;
+use crate::theme::{Palette, Theme, THEMES};
 use crate::tty::Tty;
 
 /// Review wakes followed in one `-p` run.
@@ -61,6 +62,9 @@ pub struct RunArgs {
     pub mcp: bool,
     /// Print turns as plain lines even at a terminal (`--plain`).
     pub plain: bool,
+    /// The color theme (`--theme`); without one, `DIZZI_THEME`, else the
+    /// default.
+    pub theme: Option<String>,
 }
 
 /// How turns reach the screen: the live box at a terminal, else plain
@@ -155,6 +159,29 @@ fn tilde(path: &Path) -> String {
     }
 }
 
+/// The theme named by `--theme`, else `DIZZI_THEME`, else the default. A
+/// name that is no theme is an error even where nothing is colored, so a
+/// typo never passes unseen.
+fn theme(flag: Option<&str>) -> Result<&'static Theme> {
+    let env = std::env::var("DIZZI_THEME")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let (name, from) = match (flag, env.as_deref()) {
+        (Some(n), _) => (n, "--theme"),
+        (None, Some(n)) => (n, "DIZZI_THEME"),
+        (None, None) => return Ok(THEMES[0]),
+    };
+    crate::theme::named(name).map_err(|e| anyhow::anyhow!("{from}: {e}"))
+}
+
+/// The colors to draw in, if any: `theme` at the terminal's depth.
+fn paint(theme: &'static Theme) -> Option<Palette> {
+    color().then(|| Palette {
+        theme,
+        depth: crate::theme::depth(std::env::var("COLORTERM").ok().as_deref()),
+    })
+}
+
 /// Color unless `NO_COLOR` is set or the terminal is dumb.
 fn color() -> bool {
     std::env::var_os("NO_COLOR").map_or(true, |v| v.is_empty())
@@ -206,7 +233,7 @@ fn run_turn(
     }
     let end = r?;
     let face = Face::after(&end.stop_reason, agent.ledger());
-    let color = focus.color();
+    let paint = focus.paint();
     let model = screen.price(&agent.settings.provider, &agent.settings.model);
     let width = crossterm::terminal::size().map_or(80, |(w, _)| w as usize);
     let lines = summary_lines(
@@ -223,26 +250,26 @@ fn run_turn(
     );
     let mut out = String::new();
     for l in lines {
-        out.push_str(&l.render(color));
+        out.push_str(&l.render(paint));
         out.push('\n');
     }
     for n in fin.notes.iter().filter(|n| *n != "dizzi: interrupted") {
         let l = Line::new()
             .push(Style::Yellow, "! ")
             .push(Style::Dim, n.as_str());
-        out.push_str(&l.render(color));
+        out.push_str(&l.render(paint));
         out.push('\n');
     }
     if let Some(g) = gate_line(&agent.gate.stats) {
-        out.push_str(&Line::new().push(Style::Faint, g).render(color));
+        out.push_str(&Line::new().push(Style::Faint, g).render(paint));
         out.push('\n');
     }
     let answer = end.text.trim();
     if !answer.is_empty() {
         out.push('\n');
-        if color {
+        if paint.is_some() {
             for l in crate::focus::answer(answer, width.saturating_sub(1)) {
-                out.push_str(&l.render(true));
+                out.push_str(&l.render(paint));
                 out.push('\n');
             }
         } else {
@@ -611,10 +638,11 @@ fn switch(agent: &mut Agent, home: &Path, word: &str, arg: &str) -> Result<Strin
 pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     let cwd = std::env::current_dir().context("current directory")?;
     let mut workspace = Workspace::new(&workspace_root(&cwd), args.sandbox)?;
-    let color = color();
+    let theme = theme(args.theme.as_deref())?;
+    let paint = paint(theme);
     let screen = Screen {
         focus: (std::io::stdout().is_terminal() && !args.plain)
-            .then(|| Focus::new(workspace.live.clone(), color)),
+            .then(|| Focus::new(workspace.live.clone(), paint)),
         tty: None,
         home: home.to_path_buf(),
     };
@@ -745,9 +773,10 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     let details = Line::new().push(
         Style::Faint,
         format!(
-            "header {} · gating {} · nap {nap} · web {web}",
+            "header {} · gating {} · nap {nap} · web {web} · theme {}",
             if args.header { "on" } else { "off" },
             if args.gating { "on" } else { "off" },
+            theme.name,
         ),
     );
     let instructions = Line::new().push(
@@ -757,7 +786,7 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
             instructions_line(&agent.instructions, args.resume.is_some())
         ),
     );
-    let styled = color && std::io::stderr().is_terminal();
+    let styled = paint.filter(|_| std::io::stderr().is_terminal());
     for l in [banner, place, details, instructions] {
         eprintln!("{}", l.render(styled));
     }
@@ -818,7 +847,7 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         "{}",
         Line::new()
             .push(Style::Faint, HELP)
-            .render(color && std::io::stderr().is_terminal())
+            .render(paint.filter(|_| std::io::stderr().is_terminal()))
     );
     let (tx, rx) = mpsc::channel::<Input>();
     // At a terminal, the line editor reads the prompt; otherwise (a pipe, a
@@ -829,7 +858,7 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         t.commands(completions());
         if screen.focus.is_some() {
             t.face = Face::Idle.glyph();
-            t.color = color;
+            t.paint = paint;
         }
         t
     });
@@ -863,7 +892,9 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
                 t.begin()?;
                 match rx.try_recv() {
                     Ok(wake) => {
-                        t.end()?;
+                        // The message being typed is drawn again after the
+                        // wake's turn.
+                        t.set_aside()?;
                         wake
                     }
                     Err(_) => match t.read(Duration::from_millis(100))? {
@@ -970,7 +1001,7 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         let l = Line::new()
             .push(Style::Accent, DOZING)
             .push(Style::Dim, format!(" {last}"));
-        eprintln!("{}", l.render(color));
+        eprintln!("{}", l.render(paint));
     } else {
         eprintln!("{last}");
     }
