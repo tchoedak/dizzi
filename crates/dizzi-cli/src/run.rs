@@ -36,7 +36,8 @@ const MAX_WAKES: usize = 3;
 
 /// The line under the banner. It fits 80 columns, so it never wraps mid-word
 /// in a terminal of common width; `/model` or `/effort` alone says more.
-const HELP: &str = "Ctrl-C interrupts · /model, /effort, /clear, /exit · Ctrl-C twice quits";
+const HELP: &str =
+    "Ctrl-C interrupts · /model, /effort, /theme, /clear, /exit · Ctrl-C twice quits";
 
 /// Two Ctrl-Cs at the prompt this close together quit.
 const QUIT_WINDOW: Duration = Duration::from_secs(2);
@@ -159,17 +160,18 @@ fn tilde(path: &Path) -> String {
     }
 }
 
-/// The theme named by `--theme`, else `DIZZI_THEME`, else the default. A
-/// name that is no theme is an error even where nothing is colored, so a
-/// typo never passes unseen.
-fn theme(flag: Option<&str>) -> Result<&'static Theme> {
+/// The theme named by `--theme`, else `DIZZI_THEME`, else the last one
+/// used (`last`, already checked), else the default. A name that is no
+/// theme is an error even where nothing is colored, so a typo never passes
+/// unseen.
+fn theme(flag: Option<&str>, last: Option<&'static Theme>) -> Result<&'static Theme> {
     let env = std::env::var("DIZZI_THEME")
         .ok()
         .filter(|v| !v.trim().is_empty());
     let (name, from) = match (flag, env.as_deref()) {
         (Some(n), _) => (n, "--theme"),
         (None, Some(n)) => (n, "DIZZI_THEME"),
-        (None, None) => return Ok(THEMES[0]),
+        (None, None) => return Ok(last.unwrap_or(THEMES[0])),
     };
     crate::theme::named(name).map_err(|e| anyhow::anyhow!("{from}: {e}"))
 }
@@ -419,19 +421,20 @@ pub fn gate_line(s: &GateStats) -> Option<String> {
 }
 
 /// The settings for this run: the flags given, else a resumed session's,
-/// else the defaults. A resumed session given another model or effort
+/// else `fresh` (what the last session ran with, over the defaults). A resumed session given another model or effort
 /// switches to it, as `/model` and `/effort` do.
 /// `web` is false for `--no-web`. A new session gets the web tools where
 /// its model has them; a resumed one keeps the tool list it ran with, which
 /// its thinking was made with.
 pub fn settings_for(
     recorded: Option<&Settings>,
+    fresh: &Settings,
     model: Option<String>,
     effort: Option<Effort>,
     max_tokens: Option<u32>,
     web: bool,
 ) -> Result<Settings> {
-    let base = recorded.cloned().unwrap_or_default();
+    let base = recorded.unwrap_or(fresh).clone();
     let model = model.as_deref().map(parse_model).transpose()?;
     if recorded.is_some_and(|r| r.web && !web) {
         anyhow::bail!(
@@ -531,7 +534,7 @@ fn prompt_label(agent: &Agent) -> String {
     }
 }
 
-/// A REPL command: `/model`, `/effort`, `/clear` or `/exit`, with what
+/// A REPL command: `/model`, `/effort`, `/theme`, `/clear` or `/exit`, with what
 /// follows it. Anything else, a path that starts with `/` included, is a
 /// prompt.
 fn command(line: &str) -> Option<(&str, &str)> {
@@ -541,15 +544,17 @@ fn command(line: &str) -> Option<(&str, &str)> {
 }
 
 /// The REPL's commands, in the order the prompt's menu lists them.
-const COMMANDS: [&str; 4] = ["/model", "/effort", "/clear", "/exit"];
+const COMMANDS: [&str; 5] = ["/model", "/effort", "/theme", "/clear", "/exit"];
 
-/// What the prompt completes: the commands, and `/effort`'s levels.
+/// What the prompt completes: the commands, `/effort`'s levels and
+/// `/theme`'s names.
 fn completions() -> Vec<(String, Vec<String>)> {
     COMMANDS
         .iter()
         .map(|c| {
             let args = match *c {
                 "/effort" => Effort::ALL.iter().map(|e| e.as_str().to_string()).collect(),
+                "/theme" => THEMES.iter().map(|t| t.name.to_string()).collect(),
                 _ => Vec::new(),
             };
             (c.to_string(), args)
@@ -577,6 +582,40 @@ fn clear(agent: &mut Agent, screen: &Screen, home: &Path) -> Result<String> {
         agent.session_id,
         tilde(&agent.transcript_path())
     ))
+}
+
+/// `/theme [name]`: lists the themes, the current one marked, or picks
+/// one. Returns what to tell the human and the theme picked, if it changed.
+fn pick_theme(arg: &str, current: &'static Theme) -> Result<(String, Option<&'static Theme>)> {
+    if arg.is_empty() {
+        let names: Vec<String> = THEMES
+            .iter()
+            .map(|t| {
+                if t.name == current.name {
+                    format!("{} (current)", t.name)
+                } else {
+                    t.name.to_string()
+                }
+            })
+            .collect();
+        return Ok((
+            format!("themes: {}; /theme name switches", names.join(", ")),
+            None,
+        ));
+    }
+    let t = crate::theme::named(arg).map_err(anyhow::Error::msg)?;
+    if t.name == current.name {
+        return Ok((format!("already theme {}", t.name), None));
+    }
+    Ok((format!("now theme {}", t.name), Some(t)))
+}
+
+/// Records what this session runs with for the next new one. A write that
+/// fails is said, and the session goes on.
+fn remember(home: &Path, last: &crate::last::Last) {
+    if let Err(e) = crate::last::save(home, last) {
+        eprintln!("dizzi: could not remember these settings for the next session: {e:#}");
+    }
 }
 
 /// `/model [provider:model]` and `/effort [level]`: shows the current
@@ -638,8 +677,24 @@ fn switch(agent: &mut Agent, home: &Path, word: &str, arg: &str) -> Result<Strin
 pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     let cwd = std::env::current_dir().context("current directory")?;
     let mut workspace = Workspace::new(&workspace_root(&cwd), args.sandbox)?;
-    let theme = theme(args.theme.as_deref())?;
-    let paint = paint(theme);
+    let mut last = crate::last::load(home).unwrap_or_else(|e| {
+        eprintln!("dizzi: {e:#}; starting from the defaults, and it is written over");
+        crate::last::Last::default()
+    });
+    let last_theme = match last.theme.as_deref().map(crate::theme::named) {
+        Some(Err(e)) => {
+            eprintln!("dizzi: {}: {e}; using the default", crate::last::FILE);
+            None
+        }
+        Some(Ok(t)) => Some(t),
+        None => None,
+    };
+    let fresh = last.settings().unwrap_or_else(|e| {
+        eprintln!("dizzi: {e:#}; starting from the default model and effort");
+        Settings::default()
+    });
+    let theme = theme(args.theme.as_deref(), last_theme)?;
+    let mut paint = paint(theme);
     let screen = Screen {
         focus: (std::io::stdout().is_terminal() && !args.plain)
             .then(|| Focus::new(workspace.live.clone(), paint)),
@@ -670,12 +725,19 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     };
     let settings = settings_for(
         resumed.as_ref().map(|r| &r.settings),
+        &fresh,
         args.model,
         args.effort,
         args.max_tokens,
         args.web,
     )?;
-    let model = build_model(home, &settings.provider)?;
+    let model = build_model(home, &settings.provider).with_context(|| {
+        format!(
+            "model {} (--model picks another; the last one used is in {})",
+            settings.model_label(),
+            tilde(&crate::last::path(home))
+        )
+    })?;
     // Refused here, before the session starts, rather than at the first
     // request.
     let effort = effort_label(&*model, &settings, args.effort.is_some())?;
@@ -729,6 +791,9 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
             a
         }
     };
+    last.theme = Some(theme.name.to_string());
+    last = last.with_settings(&agent.settings);
+    remember(home, &last);
     agent.header = args.header;
     agent.gating = args.gating;
     agent.nap_at = args.nap_at;
@@ -884,6 +949,7 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         interrupt.clear();
         raised
     };
+    let mut current_theme = theme;
     let mut prompted = false;
     let mut last_idle_interrupt: Option<Instant> = None;
     loop {
@@ -947,10 +1013,37 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
                 }
                 continue;
             }
+            Input::Line(l) if command(&l).is_some_and(|(w, _)| w == "/theme") => {
+                let (_, arg) = command(&l).unwrap_or_default();
+                match pick_theme(arg, current_theme) {
+                    Ok((said, None)) => eprintln!("dizzi: {said}"),
+                    Ok((said, Some(t))) => {
+                        current_theme = t;
+                        if let Some(p) = paint.as_mut() {
+                            p.theme = t;
+                        }
+                        if let Some(f) = &screen.focus {
+                            f.set_paint(paint);
+                        }
+                        if let Some(t) = term.as_mut().filter(|t| t.paint.is_some()) {
+                            t.paint = paint;
+                        }
+                        last.theme = Some(t.name.to_string());
+                        remember(home, &last);
+                        eprintln!("dizzi: {said}");
+                    }
+                    Err(e) => eprintln!("dizzi: {e:#}"),
+                }
+                continue;
+            }
             Input::Line(l) if command(&l).is_some() => {
                 let (word, arg) = command(&l).unwrap_or_default();
                 match switch(&mut agent, home, word, arg) {
-                    Ok(said) => eprintln!("dizzi: {said}"),
+                    Ok(said) => {
+                        last = last.with_settings(&agent.settings);
+                        remember(home, &last);
+                        eprintln!("dizzi: {said}");
+                    }
                     Err(e) => eprintln!("dizzi: {e:#}"),
                 }
                 if let Some(t) = term.as_mut() {
@@ -1135,25 +1228,57 @@ mod tests {
             web: false,
         };
         // A session that ran without the web tools keeps running without.
-        let s = settings_for(Some(&recorded), None, Some(Effort::Max), None, true).unwrap();
+        let s = settings_for(
+            Some(&recorded),
+            &Settings::default(),
+            None,
+            Some(Effort::Max),
+            None,
+            true,
+        )
+        .unwrap();
         assert!(!s.web);
         assert_eq!(
             (s.model.as_str(), s.effort, s.max_tokens),
             ("claude-sonnet-5-5", Effort::Max, 8000)
         );
         for same in ["claude-sonnet-5-5", "anthropic:claude-sonnet-5-5"] {
-            assert!(settings_for(Some(&recorded), Some(same.into()), None, None, true).is_ok());
+            assert!(settings_for(
+                Some(&recorded),
+                &Settings::default(),
+                Some(same.into()),
+                None,
+                None,
+                true
+            )
+            .is_ok());
         }
-        let e = settings_for(None, Some("Bad Name:m".into()), None, None, true)
-            .unwrap_err()
-            .to_string();
+        let e = settings_for(
+            None,
+            &Settings::default(),
+            Some("Bad Name:m".into()),
+            None,
+            None,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("not a provider name"), "{e}");
         // A Chat host: no web tools. Another model on resume is a switch.
-        let local = settings_for(None, Some("ollama:qwen3:4b".into()), None, None, true).unwrap();
+        let local = settings_for(
+            None,
+            &Settings::default(),
+            Some("ollama:qwen3:4b".into()),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
         assert_eq!(local.provider, Provider::Chat("ollama".into()));
         assert!(!local.web);
         let moved = settings_for(
             Some(&local),
+            &Settings::default(),
             Some("claude-opus-5-5".into()),
             None,
             None,
@@ -1165,9 +1290,44 @@ mod tests {
             (Provider::Anthropic, "claude-opus-5-5", false)
         );
         assert_eq!(
-            settings_for(None, None, None, None, true).unwrap(),
+            settings_for(None, &Settings::default(), None, None, None, true).unwrap(),
             Settings::default()
         );
+    }
+
+    #[test]
+    fn a_new_session_starts_on_the_last_settings_and_flags_or_a_resumed_one_win() {
+        let fresh = Settings {
+            model: "claude-last".into(),
+            effort: Effort::Low,
+            ..Settings::default()
+        };
+        let s = settings_for(None, &fresh, None, None, None, true).unwrap();
+        assert_eq!((s.model.as_str(), s.effort), ("claude-last", Effort::Low));
+        let s = settings_for(None, &fresh, None, Some(Effort::Max), None, true).unwrap();
+        assert_eq!((s.model.as_str(), s.effort), ("claude-last", Effort::Max));
+        let recorded = Settings::default();
+        let s = settings_for(Some(&recorded), &fresh, None, None, None, true).unwrap();
+        assert_eq!(s, recorded);
+    }
+
+    #[test]
+    fn theme_lists_marks_the_current_and_switches() {
+        let cur = THEMES[0];
+        let (said, picked) = pick_theme("", cur).unwrap();
+        assert!(picked.is_none());
+        assert!(said.contains(&format!("{} (current)", cur.name)), "{said}");
+        for t in THEMES {
+            assert!(said.contains(t.name), "{said}");
+        }
+        assert_eq!(pick_theme(cur.name, cur).unwrap().1, None);
+        let other = THEMES[1];
+        assert_eq!(
+            pick_theme(" Nightlight ".trim(), cur).unwrap().1,
+            Some(other)
+        );
+        assert!(pick_theme("neon", cur).is_err());
+        assert_eq!(command("/theme ink"), Some(("/theme", "ink")));
     }
 
     #[test]
@@ -1190,22 +1350,43 @@ mod tests {
     #[test]
     fn web_tools_go_where_the_model_has_them_and_stay_as_the_session_ran() {
         let new = |model: &str, web| {
-            settings_for(None, Some(model.into()), None, None, web)
-                .unwrap()
-                .web
+            settings_for(
+                None,
+                &Settings::default(),
+                Some(model.into()),
+                None,
+                None,
+                web,
+            )
+            .unwrap()
+            .web
         };
         assert!(new("claude-opus-5-5", true));
         assert!(!new("claude-opus-5-5", false));
         assert!(!new("claude-haiku-5-5", true));
         let with_web = Settings::default();
-        let e = settings_for(Some(&with_web), None, None, None, false)
-            .unwrap_err()
-            .to_string();
+        let e = settings_for(
+            Some(&with_web),
+            &Settings::default(),
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("without them would drop its thinking"), "{e}");
         assert!(
-            settings_for(Some(&with_web), None, None, None, true)
-                .unwrap()
-                .web
+            settings_for(
+                Some(&with_web),
+                &Settings::default(),
+                None,
+                None,
+                None,
+                true
+            )
+            .unwrap()
+            .web
         );
     }
 
