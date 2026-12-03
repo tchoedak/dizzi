@@ -47,6 +47,31 @@ Defaults are `anthropic/claude-opus-5-5` at `high` effort, 1 attempt, 4 at a tim
 - With Anthropic models, dizzi offers its web tools by default, so the agent can search the web. Artificial Analysis gives agents internet access but scores an attempt that looked up the upstream solution as 0.
 - Task images are amd64. On Apple silicon they run under emulation, which is slow for long Terminal-Bench tasks: a full run belongs on an x86 host or one of Harbor's cloud environments (`--env`).
 
+## SWE-Atlas QnA, full run (2026-12-02)
+
+Claude Opus 5.5 at max effort, all 124 tasks, graded by Scale's published judge (Claude Opus 4.5), built from the code released as 0.0.2: `EFFORT=max benchmarks/run.sh qna --override-cpus 8`. The run took 11h 43m with 4 tasks at a time.
+
+| | dizzi | Claude Code ([Artificial Analysis](https://artificialanalysis.ai/agents/coding-agents)) |
+| --- | --- | --- |
+| Score | **66.1%** (82 of 124) | 65.9% |
+| Input tokens / task, cached included | **6.07M** | 14.84M |
+| Output tokens / task | **96k** | 215k |
+| Agent cost / task, list prices | $4.19 (median $3.85, max $13.53) | |
+
+Claude Code's figures average 3 attempts per task, graded by Artificial Analysis's judge (see above).
+
+| Category | Passed | | Language | Passed |
+| --- | --- | --- | --- | --- |
+| Architecture | 29 / 44 | | TypeScript | 24 / 31 |
+| Root cause | 26 / 37 | | Python | 22 / 29 |
+| Onboarding | 18 / 28 | | Go | 23 / 38 |
+| Security | 6 / 11 | | C | 13 / 26 |
+| API | 3 / 4 | | | |
+
+- **Refusals**: Opus 5.5 declined parts of 10 tasks as cyber-related. dizzi resent each on Claude Opus 4.8 with Anthropic's fallback credit (63 times in all); none was left unanswered.
+- **Timeouts**: 2 tasks reached the 3-hour limit and scored 0; their token use is not in the averages above.
+- **CPUs**: some QnA tasks ask for more CPUs than Docker Desktop has; `--override-cpus 8` caps them.
+
 ## Smoke runs (2026-12-02)
 
 These check that the setup works; they are not scores. Claude Sonnet 5.5, medium effort, on this machine. Cost is the agent's; the QnA judge's calls are extra:
