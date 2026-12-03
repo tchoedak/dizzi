@@ -36,8 +36,7 @@ const MAX_WAKES: usize = 3;
 
 /// The line under the banner. It fits 80 columns, so it never wraps mid-word
 /// in a terminal of common width; `/model` or `/effort` alone says more.
-const HELP: &str =
-    "Ctrl-C interrupts · /model, /effort, /theme, /clear, /exit · Ctrl-C twice quits";
+const HELP: &str = "Ctrl-C interrupts · /model /effort /theme /new /resume · Ctrl-C twice quits";
 
 /// Two Ctrl-Cs at the prompt this close together quit.
 const QUIT_WINDOW: Duration = Duration::from_secs(2);
@@ -455,16 +454,23 @@ pub fn settings_for(
     })
 }
 
-/// The newest session that ran in `root`, by its transcript's change time.
-pub fn newest_session(sessions: &Path, root: &Path) -> Result<String> {
-    let mut found: Option<(std::time::SystemTime, String)> = None;
+/// A session transcript in this workspace.
+#[derive(Debug, Clone)]
+pub struct Found {
+    pub id: String,
+    pub path: PathBuf,
+    pub modified: std::time::SystemTime,
+}
+
+/// The sessions that ran in `root`, newest first by their transcripts'
+/// change time. None when the sessions directory does not exist yet.
+pub fn sessions_in(sessions: &Path, root: &Path) -> Result<Vec<Found>> {
     let entries = match std::fs::read_dir(sessions) {
         Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            anyhow::bail!("no dizzi run session to resume in {}", root.display())
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e).with_context(|| format!("read {}", sessions.display())),
     };
+    let mut found = Vec::new();
     for entry in entries {
         let path = entry?.path();
         if path.extension().map_or(true, |x| x != "jsonl") {
@@ -483,13 +489,190 @@ pub fn newest_session(sessions: &Path, root: &Path) -> Result<String> {
             continue;
         }
         let modified = std::fs::metadata(&path)?.modified()?;
-        if found.as_ref().map_or(true, |(t, _)| modified > *t) {
-            found = Some((modified, id));
-        }
+        found.push(Found { id, path, modified });
     }
-    found
-        .map(|(_, id)| id)
+    found.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.id.cmp(&b.id)));
+    Ok(found)
+}
+
+/// The newest session that ran in `root`, by its transcript's change time.
+pub fn newest_session(sessions: &Path, root: &Path) -> Result<String> {
+    sessions_in(sessions, root)?
+        .into_iter()
+        .next()
+        .map(|f| f.id)
         .ok_or_else(|| anyhow::anyhow!("no dizzi run session to resume in {}", root.display()))
+}
+
+/// Sessions `/resume` lists.
+const LISTED: usize = 10;
+
+/// `/resume`'s argument: a number in the list (1 is the newest), else a
+/// prefix of one session's id. One or two digits are always a number in
+/// the list, so one past its end is an error rather than whichever id
+/// happens to start with those digits.
+fn pick<'a>(arg: &str, all: &'a [Found]) -> Result<&'a Found> {
+    let listed = all.len().min(LISTED);
+    if arg.len() <= 2 && !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_digit()) {
+        let n: usize = arg.parse()?;
+        return match n
+            .checked_sub(1)
+            .and_then(|i| all.get(i))
+            .filter(|_| n <= listed)
+        {
+            Some(f) => Ok(f),
+            None => {
+                anyhow::bail!("no session {arg} in the list ({listed} listed); /resume lists them")
+            }
+        };
+    }
+    let matches: Vec<&Found> = all.iter().filter(|f| f.id.starts_with(arg)).collect();
+    match matches.as_slice() {
+        [one] => Ok(one),
+        [] => anyhow::bail!("no session {arg} in this workspace; /resume lists them"),
+        many => anyhow::bail!(
+            "{arg} is more than one session: {}",
+            many.iter()
+                .map(|f| f.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// How long ago, to the largest whole unit.
+fn age(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{}m ago", s / 60),
+        3600..=86399 => format!("{}h ago", s / 3600),
+        _ => format!("{}d ago", s / 86400),
+    }
+}
+
+/// `/resume` alone: the newest sessions here, numbered, each with its age,
+/// short id, prompt count and first prompt; `total` counts them all.
+fn listing(
+    rows: &[(Found, dizzi_loop::resume::Outline)],
+    current: &str,
+    total: usize,
+    now: std::time::SystemTime,
+) -> String {
+    let mut out =
+        String::from("sessions here, newest first; /resume N or an id prefix takes one up:");
+    for (i, (f, o)) in rows.iter().enumerate() {
+        let ago = age(now.duration_since(f.modified).unwrap_or_default());
+        let prompts = match o.prompts {
+            0 => "no prompts".to_string(),
+            1 => "1 prompt".to_string(),
+            n => format!("{n} prompts"),
+        };
+        let first = o.first_prompt.as_deref().map_or(String::new(), |p| {
+            let line = p.lines().next().unwrap_or_default();
+            let short: String = line.chars().take(60).collect();
+            let cut = if line.chars().count() > 60 { "…" } else { "" };
+            format!("  {short:?}{cut}")
+        });
+        let short_id: String = f.id.chars().take(8).collect();
+        let this = if f.id == current { "  (this one)" } else { "" };
+        out.push_str(&format!(
+            "\n  {:>2}  {ago:>9}  {short_id}  {prompts:>10}{first}{this}",
+            i + 1
+        ));
+    }
+    if total > rows.len() {
+        out.push_str(&format!(
+            "\n  and {} older; an id prefix takes up any of them",
+            total - rows.len()
+        ));
+    }
+    out
+}
+
+/// What a resumed session is said with: its id, prompts so far and the
+/// first line of the last one.
+fn resumed_note(r: &dizzi_loop::resume::Resumed) -> String {
+    format!(
+        "resumed session {}: {} prompts so far, last: {}",
+        r.session_id,
+        r.prompts,
+        r.last_prompt.as_deref().map_or("(none)".into(), |p| {
+            let p: String = p
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(100)
+                .collect();
+            format!("{p:?}")
+        })
+    )
+}
+
+/// `/resume [N|id]`: alone, lists the sessions here; with one, closes this
+/// session (its cost line) and takes that one up in place, on the model
+/// and settings it last ran on, as `dizzi run --resume` would. `web` is
+/// false for `--no-web`. On an error the session goes on.
+fn resume_here(
+    agent: &mut Agent,
+    screen: &Screen,
+    home: &Path,
+    arg: &str,
+    web: bool,
+) -> Result<String> {
+    let all = sessions_in(&home.join("sessions"), &agent.workspace.root)?;
+    if arg.is_empty() {
+        if all.is_empty() {
+            anyhow::bail!(
+                "no dizzi run session in {} yet",
+                tilde(&agent.workspace.root)
+            );
+        }
+        let rows: Vec<_> = all
+            .iter()
+            .take(LISTED)
+            .map(|f| {
+                let text = std::fs::read_to_string(&f.path)
+                    .with_context(|| format!("read {}", f.path.display()))?;
+                Ok((f.clone(), dizzi_loop::resume::outline(&text)))
+            })
+            .collect::<Result<_>>()?;
+        return Ok(listing(
+            &rows,
+            &agent.session_id,
+            all.len(),
+            std::time::SystemTime::now(),
+        ));
+    }
+    let f = pick(arg, &all)?;
+    if f.id == agent.session_id {
+        anyhow::bail!("already in session {}", f.id);
+    }
+    let text =
+        std::fs::read_to_string(&f.path).with_context(|| format!("read {}", f.path.display()))?;
+    let r = dizzi_loop::resume::replay(&text)
+        .with_context(|| format!("resume {}", f.path.display()))?;
+    // Only to refuse --no-web on a session that had the web tools.
+    settings_for(Some(&r.settings), &r.settings, None, None, None, web)?;
+    let model = if r.settings.provider == agent.settings.provider {
+        agent.model()
+    } else {
+        build_model(home, &r.settings.provider)
+            .with_context(|| format!("model {}", r.settings.model_label()))?
+    };
+    effort_label(&*model, &r.settings, false)?;
+    let closed = format!(
+        "closed session {} {}",
+        agent.session_id,
+        session_line(&agent.total, &screen.session(&agent.spent))
+    );
+    let note = resumed_note(&r);
+    agent.reopen(model, r)?;
+    Ok(format!(
+        "{closed}\ndizzi: {note} · transcript {}",
+        tilde(&agent.transcript_path())
+    ))
 }
 
 /// The API that serves `provider`'s models.
@@ -534,9 +717,9 @@ fn prompt_label(agent: &Agent) -> String {
     }
 }
 
-/// A REPL command: `/model`, `/effort`, `/theme`, `/clear` or `/exit`, with what
-/// follows it. Anything else, a path that starts with `/` included, is a
-/// prompt.
+/// A REPL command: `/model`, `/effort`, `/theme`, `/new` (or `/clear`),
+/// `/resume` or `/exit`, with what follows it. Anything else, a path that
+/// starts with `/` included, is a prompt.
 fn command(line: &str) -> Option<(&str, &str)> {
     let line = line.trim();
     let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
@@ -544,7 +727,9 @@ fn command(line: &str) -> Option<(&str, &str)> {
 }
 
 /// The REPL's commands, in the order the prompt's menu lists them.
-const COMMANDS: [&str; 5] = ["/model", "/effort", "/theme", "/clear", "/exit"];
+const COMMANDS: [&str; 7] = [
+    "/model", "/effort", "/theme", "/new", "/resume", "/clear", "/exit",
+];
 
 /// What the prompt completes: the commands, `/effort`'s levels and
 /// `/theme`'s names.
@@ -767,21 +952,7 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
             Agent::new(model, harness, workspace, settings, user, &sessions, out)?
         }
         Some(r) => {
-            let note = format!(
-                "resumed session {}: {} prompts so far, last: {}",
-                r.session_id,
-                r.prompts,
-                r.last_prompt.as_deref().map_or("(none)".into(), |p| {
-                    let p: String = p
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(100)
-                        .collect();
-                    format!("{p:?}")
-                })
-            );
+            let note = resumed_note(&r);
             let recorded = r.settings.clone();
             let mut a = Agent::resume(model.clone(), harness, workspace, r, &sessions, out)?;
             if settings != recorded {
@@ -1001,7 +1172,7 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
             }
             Input::Eof => break,
             Input::Line(l) if command(&l).is_some_and(|(w, _)| w == "/exit") => break,
-            Input::Line(l) if command(&l).is_some_and(|(w, _)| w == "/clear") => {
+            Input::Line(l) if command(&l).is_some_and(|(w, _)| w == "/clear" || w == "/new") => {
                 match clear(&mut agent, &screen, home) {
                     Ok(said) => eprintln!("dizzi: {said}"),
                     Err(e) => eprintln!(
@@ -1010,6 +1181,25 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
                 }
                 if let Some(t) = term.as_mut().filter(|t| !t.face.is_empty()) {
                     t.face = Face::Idle.glyph();
+                }
+                continue;
+            }
+            Input::Line(l) if command(&l).is_some_and(|(w, _)| w == "/resume") => {
+                let (_, arg) = command(&l).unwrap_or_default();
+                match resume_here(&mut agent, &screen, home, arg, args.web) {
+                    Ok(said) => {
+                        last = last.with_settings(&agent.settings);
+                        remember(home, &last);
+                        eprintln!("dizzi: {said}");
+                    }
+                    Err(e) if arg.is_empty() => eprintln!("dizzi: {e:#}"),
+                    Err(e) => eprintln!("dizzi: could not resume, so this session goes on: {e:#}"),
+                }
+                if let Some(t) = term.as_mut() {
+                    t.label = prompt_label(&agent);
+                    if !t.face.is_empty() {
+                        t.face = Face::Idle.glyph();
+                    }
                 }
                 continue;
             }
@@ -1340,6 +1530,9 @@ mod tests {
         assert_eq!(command("/effort  low"), Some(("/effort", "low")));
         assert_eq!(command("/exit"), Some(("/exit", "")));
         assert_eq!(command(" /clear"), Some(("/clear", "")));
+        assert_eq!(command("/new"), Some(("/new", "")));
+        assert_eq!(command("/resume 2"), Some(("/resume", "2")));
+        assert_eq!(command("/resumed work"), None);
         assert!(unicode_width::UnicodeWidthStr::width(HELP) <= 80, "{HELP}");
         assert_eq!(command("/clearly a prompt"), None);
         assert_eq!(command("/models"), None);
@@ -1416,5 +1609,124 @@ mod tests {
         assert_eq!(newest_session(dir.path(), Path::new("/w")).unwrap(), "b");
         assert!(newest_session(dir.path(), Path::new("/none")).is_err());
         assert!(newest_session(&dir.path().join("missing"), Path::new("/w")).is_err());
+    }
+
+    fn found(id: &str, secs_ago: u64, now: std::time::SystemTime) -> Found {
+        Found {
+            id: id.into(),
+            path: PathBuf::from(format!("/s/{id}.jsonl")),
+            modified: now - Duration::from_secs(secs_ago),
+        }
+    }
+
+    #[test]
+    fn a_session_is_picked_by_its_number_in_the_list_or_a_unique_id_prefix() {
+        let now = std::time::SystemTime::now();
+        let all = [
+            found("3f2a91c0-aaaa", 10, now),
+            found("3f9b0000-bbbb", 20, now),
+            found("12345678-cccc", 30, now),
+            found("9ac6fd7c-dddd", 40, now),
+        ];
+        assert_eq!(pick("1", &all).unwrap().id, "3f2a91c0-aaaa");
+        assert_eq!(pick("3", &all).unwrap().id, "12345678-cccc");
+        assert_eq!(pick("3f2", &all).unwrap().id, "3f2a91c0-aaaa");
+        assert_eq!(pick("12345678-cccc", &all).unwrap().id, "12345678-cccc");
+        // Past the list's numbers, digits are an id prefix.
+        assert_eq!(pick("123", &all).unwrap().id, "12345678-cccc");
+        let e = pick("3f", &all).unwrap_err().to_string();
+        assert!(
+            e.contains("3f2a91c0-aaaa") && e.contains("3f9b0000-bbbb"),
+            "{e}"
+        );
+        // A list number past the end is an error, never an id prefix: an
+        // id that happens to start with 9 is not session 9.
+        let e = pick("9", &all).unwrap_err().to_string();
+        assert!(e.contains("no session 9") && e.contains("4 listed"), "{e}");
+        assert!(pick("5", &all).is_err());
+        assert!(pick("0", &all).is_err());
+        assert!(pick("zz", &all).is_err());
+    }
+
+    #[test]
+    fn the_list_shows_age_prompts_and_the_first_prompt_newest_first() {
+        let now = std::time::SystemTime::now();
+        let o = |n, p: Option<&str>| dizzi_loop::resume::Outline {
+            prompts: n,
+            first_prompt: p.map(str::to_string),
+        };
+        let long = "x".repeat(200);
+        let rows = [
+            (found("aaaaaaaa-1", 5, now), o(1, Some("hi"))),
+            (
+                found("bbbbbbbb-2", 3 * 3600, now),
+                o(4, Some("fix the parser\nit drops tabs")),
+            ),
+            (found("cccccccc-3", 3 * 86400, now), o(0, None)),
+            (found("dddddddd-4", 90, now), o(2, Some(&long))),
+        ];
+        let text = listing(&rows, "aaaaaaaa-1", 4, now);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 5, "{text}");
+        assert!(lines[0].contains("/resume N"), "{text}");
+        assert!(
+            lines[1].contains(" 1 ")
+                && lines[1].contains("just now")
+                && lines[1].contains("aaaaaaaa")
+                && lines[1].contains("(this one)"),
+            "{text}"
+        );
+        assert!(
+            lines[2].contains("3h ago")
+                && lines[2].contains("4 prompts")
+                && lines[2].contains("\"fix the parser\""),
+            "{text}"
+        );
+        assert!(
+            lines[3].contains("3d ago") && lines[3].contains("no prompts"),
+            "{text}"
+        );
+        assert!(
+            lines[4].contains("1m ago") && lines[4].contains('…'),
+            "{text}"
+        );
+        assert!(!text.contains("bbbbbbbb-2"), "ids are shortened: {text}");
+        let more = listing(&rows[..1], "z", 12, now);
+        assert!(more.contains("11 older"), "{more}");
+    }
+
+    #[test]
+    fn sessions_are_listed_newest_first_and_only_from_this_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |id: &str, cwd: &str, secs: u64| {
+            let p = dir.path().join(format!("{id}.jsonl"));
+            std::fs::write(
+                &p,
+                format!(
+                    r#"{{"type":"system","subtype":"dizzi_session","sessionId":"{id}","cwd":"{cwd}"}}"#
+                ) + "\n",
+            )
+            .unwrap();
+            let t = std::time::UNIX_EPOCH + Duration::from_secs(secs);
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+        at("a", "/w", 100);
+        at("b", "/w", 300);
+        at("c", "/other", 400);
+        at("d", "/w", 200);
+        let ids: Vec<String> = sessions_in(dir.path(), Path::new("/w"))
+            .unwrap()
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(ids, ["b", "d", "a"]);
+        assert!(sessions_in(&dir.path().join("missing"), Path::new("/w"))
+            .unwrap()
+            .is_empty());
     }
 }

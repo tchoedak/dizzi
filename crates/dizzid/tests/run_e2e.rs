@@ -383,6 +383,80 @@ fn the_repl_reads_prompts_until_exit_and_runs_without_a_daemon() {
     assert_eq!(seen[1].1["messages"].as_array().unwrap().len(), 5);
 }
 
+/// `/new` starts a second session and `/resume 2` takes the first one up
+/// again in the same REPL: its next request carries its own conversation,
+/// not the one left, and goes on in its transcript.
+#[test]
+fn the_repl_starts_a_new_session_and_resumes_the_old_one_in_place() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("h");
+    fs::create_dir_all(&home).unwrap();
+    let (url, seen) = stub(vec![
+        reply("end_turn", json!([{"type": "text", "text": "One."}])),
+        reply("end_turn", json!([{"type": "text", "text": "Elsewhere."}])),
+        reply("end_turn", json!([{"type": "text", "text": "Two."}])),
+    ]);
+    let mut child = Command::new(dizzi_bin())
+        .args(["run", "--no-sandbox", "--no-daemon", "--no-review"])
+        .current_dir(tmp.path())
+        .env("DIZZI_HOME", &home)
+        .env("CLAUDE_CONFIG_DIR", &home)
+        .env("ANTHROPIC_BASE_URL", &url)
+        .env("ANTHROPIC_API_KEY", format!("test-{}", "key"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"first\n/new\nother\n/resume\n/resume 9\n/resume 1\n/resume 2\nsecond\n/exit\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+
+    assert!(stderr.contains("newest first"), "{stderr}");
+    assert!(
+        stderr.contains("1 prompt  \"other\"  (this one)")
+            && stderr.contains("1 prompt  \"first\""),
+        "{stderr}"
+    );
+    assert!(stderr.contains("no session 9"), "{stderr}");
+    assert!(stderr.contains("already in session"), "{stderr}");
+    assert!(
+        stderr.contains("resumed session") && stderr.contains("1 prompts so far, last: \"first\""),
+        "{stderr}"
+    );
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3, "listing and refusals send nothing");
+    let (first, resumed) = (&seen[0].1, &seen[2].1);
+    let sent = resumed["messages"].to_string();
+    assert!(
+        sent.contains("first") && sent.contains("One.") && sent.contains("second"),
+        "{sent}"
+    );
+    assert!(
+        !sent.contains("other") && !sent.contains("Elsewhere."),
+        "{sent}"
+    );
+    assert_eq!(resumed["system"], first["system"]);
+    let before = first["messages"].as_array().unwrap();
+    assert_eq!(
+        serde_json::to_string(&resumed["messages"].as_array().unwrap()[..before.len()]).unwrap(),
+        serde_json::to_string(before).unwrap(),
+        "the resumed request extends the first session's byte for byte"
+    );
+    assert_eq!(
+        fs::read_dir(home.join("sessions")).unwrap().count(),
+        2,
+        "the resumed session goes on in its own transcript"
+    );
+}
+
 #[test]
 fn the_bash_tool_does_not_see_the_api_key() {
     let tmp = tempfile::tempdir().unwrap();
