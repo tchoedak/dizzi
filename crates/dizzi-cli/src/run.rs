@@ -508,12 +508,23 @@ pub fn newest_session(sessions: &Path, root: &Path) -> Result<String> {
 const LISTED: usize = 10;
 
 /// `/resume`'s argument: a number in the list (1 is the newest), else a
-/// prefix of one session's id.
+/// prefix of one session's id. One or two digits are always a number in
+/// the list, so one past its end is an error rather than whichever id
+/// happens to start with those digits.
 fn pick<'a>(arg: &str, all: &'a [Found]) -> Result<&'a Found> {
-    if let Ok(n) = arg.parse::<usize>() {
-        if (1..=all.len().min(LISTED)).contains(&n) {
-            return Ok(&all[n - 1]);
-        }
+    let listed = all.len().min(LISTED);
+    if arg.len() <= 2 && !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_digit()) {
+        let n: usize = arg.parse()?;
+        return match n
+            .checked_sub(1)
+            .and_then(|i| all.get(i))
+            .filter(|_| n <= listed)
+        {
+            Some(f) => Ok(f),
+            None => {
+                anyhow::bail!("no session {arg} in the list ({listed} listed); /resume lists them")
+            }
+        };
     }
     let matches: Vec<&Found> = all.iter().filter(|f| f.id.starts_with(arg)).collect();
     match matches.as_slice() {
@@ -1615,6 +1626,7 @@ mod tests {
             found("3f2a91c0-aaaa", 10, now),
             found("3f9b0000-bbbb", 20, now),
             found("12345678-cccc", 30, now),
+            found("9ac6fd7c-dddd", 40, now),
         ];
         assert_eq!(pick("1", &all).unwrap().id, "3f2a91c0-aaaa");
         assert_eq!(pick("3", &all).unwrap().id, "12345678-cccc");
@@ -1627,8 +1639,11 @@ mod tests {
             e.contains("3f2a91c0-aaaa") && e.contains("3f9b0000-bbbb"),
             "{e}"
         );
-        let e = pick("4", &all).unwrap_err().to_string();
-        assert!(e.contains("no session"), "{e}");
+        // A list number past the end is an error, never an id prefix: an
+        // id that happens to start with 9 is not session 9.
+        let e = pick("9", &all).unwrap_err().to_string();
+        assert!(e.contains("no session 9") && e.contains("4 listed"), "{e}");
+        assert!(pick("5", &all).is_err());
         assert!(pick("0", &all).is_err());
         assert!(pick("zz", &all).is_err());
     }
