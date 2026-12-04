@@ -23,6 +23,7 @@ use crate::feedback::dispatch::snapshot_path;
 use crate::intentions::IntentionService;
 use crate::log;
 use crate::memory::MemoryService;
+use crate::notices::FIXER_OFF;
 use crate::review::ReviewService;
 use crate::sleep::SleepService;
 use crate::sources::claude_transcript::{read_last_turns, render};
@@ -38,6 +39,8 @@ pub struct Ctx {
     pub sleep: Arc<SleepService>,
     pub review: Arc<ReviewService>,
     pub intentions: Arc<IntentionService>,
+    /// From `notices::startup`, for `dizzi status`.
+    pub notices: Arc<Vec<String>>,
 }
 
 pub fn handle_conn(stream: UnixStream, ctx: &Ctx) {
@@ -84,6 +87,8 @@ pub fn handle_line(line: &str, ctx: &Ctx) -> Response {
     let result = match req.method.as_str() {
         rpc::PING => to_value(Pong {
             version: env!("CARGO_PKG_VERSION").into(),
+            pid: std::process::id(),
+            notices: ctx.notices.to_vec(),
         }),
         rpc::FEEDBACK_CREATE => params::<NewFeedback>(&req.params)
             .and_then(|p| create_feedback(ctx, p).map_err(internal))
@@ -268,8 +273,13 @@ pub fn create_feedback(ctx: &Ctx, mut new: NewFeedback) -> Result<CreateFeedback
     };
     let note = ctx.store.insert(&id, &new, anchored)?;
     if ctx.wake.send(()).is_err() {
-        warnings.push("dispatcher is not running; note will wait".into());
-        log!("dispatcher wake failed for {id}");
+        if ctx.notices.iter().any(|n| n == FIXER_OFF) {
+            warnings.push(FIXER_OFF.into());
+            log!("{id} waits: the feedback fixer is off");
+        } else {
+            warnings.push("dispatcher is not running; note will wait".into());
+            log!("dispatcher wake failed for {id}");
+        }
     }
     log!("recorded {id} ({anchored} events)");
     Ok(CreateFeedbackResult { note, warnings })

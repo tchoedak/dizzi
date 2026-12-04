@@ -17,8 +17,8 @@ Guidance for coding agents (including Dizzi's own feedback fixers) working in th
   - `dizzi-bench`: pure rules for the ablation runner (`docs/bench.md`): which commits make tasks, the prompt, run metrics from transcripts, the report. No IO.
   - `dizzi-loop`: dizzi's own agent loop (Phase 2 tracer bullet, `docs/agent-loop.md`): the provider-neutral model layer and its providers (Anthropic, OpenAI's Responses API, and Chat Completions hosts such as Ollama), the sandboxed tools, MCP (`src/mcp/`: the client, OAuth, `mcp.toml` and the import rules), the transcript, the loop. Talks to dizzid only through `dizzi-client`.
   - `dizzi-client`: the only client of the dizzid Unix socket.
-  - `dizzi-cli`: the `dizzi` binary (hook entry points, `dizzi run`, `dizzi fb`, `dizzi episodes`, `dizzi eval false-done`, `dizzi eval gate`, `dizzi eval memory`, `dizzi eval review`, `dizzi eval intentions`, `dizzi eval harness`, `dizzi bench`, `dizzi hook review`, `dizzi later`, `dizzi mcp`, `dizzi memory`, `dizzi sleep`, `dizzi status`).
-  - `dizzid`: the daemon. Composition root in `src/main.rs`; feedback loop in `src/feedback/`; memory in `src/memory.rs`, sleep in `src/sleep.rs`, the memory report in `src/memory_report.rs`, review in `src/review.rs`, and intentions in `src/intentions.rs`. Sessions dizzid launches for sleep and review run with `DIZZI_HOOKS=off`.
+  - `dizzi-cli`: the `dizzi` package and its one binary: `dizzi daemon` runs dizzid (the dizzid library), which commands and hooks start when it is down (`src/autostart.rs`, off with `DIZZI_AUTOSTART=off`), and the rest (hook entry points, `dizzi run`, `dizzi fb`, `dizzi episodes`, `dizzi eval false-done`, `dizzi eval gate`, `dizzi eval memory`, `dizzi eval review`, `dizzi eval intentions`, `dizzi eval harness`, `dizzi bench`, `dizzi hook review`, `dizzi later`, `dizzi mcp`, `dizzi memory`, `dizzi sleep`, `dizzi status`).
+  - `dizzid`: the daemon's library. Composition root in `src/entry.rs`; feedback loop in `src/feedback/`; memory in `src/memory.rs`, sleep in `src/sleep.rs`, the memory report in `src/memory_report.rs`, review in `src/review.rs`, and intentions in `src/intentions.rs`. Sessions dizzid launches for sleep and review run with `DIZZI_HOOKS=off`.
 
 ## Commands
 
@@ -28,7 +28,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-- `crates/dizzid/tests/*_e2e.rs` start a real `dizzid` and bind a Unix socket. Sandboxes that forbid binding sockets fail them with `Operation not permitted`; that is the sandbox, not a regression. In that case run `cargo test --workspace --lib --bins` plus `cargo test -p dizzi-cli --test hook`, and say in your report that the e2e tests could not run.
+- `crates/dizzi-cli/tests/*_e2e.rs` start a real dizzid (`dizzi daemon`) and bind a Unix socket. Sandboxes that forbid binding sockets fail them with `Operation not permitted`; that is the sandbox, not a regression. In that case run `cargo test --workspace --lib --bins` plus `cargo test -p dizzi-cli --test hook`, and say in your report that the e2e tests could not run.
 - Cargo may be offline in sandboxes (`CARGO_NET_OFFLINE=true`). Do not add dependencies there; if a change needs one, say so in your report instead.
 
 ## Rules

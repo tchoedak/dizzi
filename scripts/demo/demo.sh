@@ -21,7 +21,7 @@ venv=${TMPDIR:-/tmp}/dizzi-demo-venv
 
 command -v rsvg-convert >/dev/null || { echo "rsvg-convert is needed (brew install librsvg)" >&2; exit 1; }
 [ -x "$venv/bin/python" ] || { python3 -m venv "$venv" && "$venv/bin/pip" install -q pyte pillow; }
-(cd "$root" && cargo build -q -p dizzi-cli)
+(cd "$root" && cargo build -q -p dizzi)
 
 mkdir -p "$tmp/home/stats-demo"
 cd "$tmp/home/stats-demo"

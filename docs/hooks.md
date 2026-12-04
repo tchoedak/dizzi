@@ -2,14 +2,13 @@
 
 Dizzi's mechanisms also run inside existing harnesses, through their hooks, with `dizzid` doing the work. `dizzi run`, dizzi's own agent, gets all of this without any wiring.
 
-Install both binaries and start the daemon:
+Install dizzi:
 
 ```sh
-cargo install --git https://github.com/tchoedak/dizzi --locked dizzi-cli   # the `dizzi` binary
-cargo install --git https://github.com/tchoedak/dizzi --locked dizzid      # the daemon
-dizzid &                                          # or run it under launchd
-dizzi status
+curl -LsSf https://github.com/tchoedak/dizzi/releases/latest/download/dizzi-installer.sh | sh
 ```
+
+The first hook or command that needs dizzid starts it (`dizzi daemon`, logging to `~/.dizzi/dizzid.log`); `dizzi status` shows whether it runs and what its configuration leaves off. `DIZZI_AUTOSTART=off` turns that off, and then you start it yourself with `dizzi daemon &`.
 
 ## The feedback loop
 

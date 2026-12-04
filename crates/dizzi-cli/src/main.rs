@@ -1,5 +1,6 @@
 //! `dizzi`: CliEntry, HookEntry and (later) McpToolEntry.
 
+mod autostart;
 mod bench;
 mod editor;
 mod episode_hooks;
@@ -60,6 +61,8 @@ enum Cmd {
     },
     /// Leave feedback on what the harness just did, or manage notes.
     Fb(FbArgs),
+    /// Run dizzid, the per-user daemon, in the foreground.
+    Daemon,
     /// Check whether dizzid is running.
     Status,
     /// Recent episodes (recorded tool calls), newest first.
@@ -419,6 +422,7 @@ fn main() -> ExitCode {
             event: HookEvent::Review,
         } => run_review_hook(),
         Cmd::Fb(args) => run_fb(args),
+        Cmd::Daemon => Ok(dizzid::entry::main()),
         Cmd::Status => run_status(),
         Cmd::Episodes { session, limit } => run_episodes(session, limit),
         Cmd::Memory { action } => run_memory(action),
@@ -495,8 +499,15 @@ fn main() -> ExitCode {
     }
 }
 
+/// A client for dizzid, started first if it is not running. A failed start
+/// is said on stderr; the caller then meets an unreachable daemon, as it
+/// would have without auto-start.
 fn client() -> Result<DaemonClient> {
-    Ok(DaemonClient::new(paths::socket_path(&paths::dizzi_home()?)))
+    let home = paths::dizzi_home()?;
+    if let Err(e) = autostart::ensure(&home) {
+        eprintln!("dizzi: {e:#}");
+    }
+    Ok(DaemonClient::new(paths::socket_path(&home)))
 }
 
 /// Set by dizzid in sessions it launches itself (sleep runs), so they
@@ -1060,15 +1071,24 @@ fn run_sleep(days: Option<u32>, dry_run: bool) -> Result<ExitCode> {
     })
 }
 
+/// Reports without starting dizzid: status is how you find out it is down.
 fn run_status() -> Result<ExitCode> {
-    let c = client()?;
+    let c = DaemonClient::new(paths::socket_path(&paths::dizzi_home()?));
     match c.call::<_, Pong>(rpc::PING, &serde_json::json!({})) {
         Ok(p) => {
-            println!("dizzid {} running on {}", p.version, c.socket().display());
+            println!(
+                "dizzid {} running on {} (pid {})",
+                p.version,
+                c.socket().display(),
+                p.pid
+            );
+            for n in &p.notices {
+                println!("  {n}");
+            }
             Ok(ExitCode::SUCCESS)
         }
         Err(ClientError::Unreachable { path, .. }) => {
-            println!("dizzid not running (no socket at {path}); start it with: dizzid &");
+            println!("dizzid not running (no socket at {path}); start it with: dizzi daemon &");
             Ok(ExitCode::FAILURE)
         }
         Err(e) => Err(e.into()),

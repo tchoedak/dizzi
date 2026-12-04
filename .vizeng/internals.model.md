@@ -18,16 +18,17 @@ role contracts (a card states only deviations):
 ## HookEntry [Entry]
 group: clients
 purpose: `dizzi hook <event>`: per-tool-call bridge from the host harness to dizzid.
-does: decode host JSON (codec); forward HostEvent to dizzid; encode Verdict for host; capture `fb:` prompts as FeedbackNote, block from model
+does: decode host JSON (codec); forward HostEvent to dizzid; encode Verdict for host; capture `fb:` prompts as FeedbackNote, block from model; start dizzid when its socket is unreachable (as CliEntry)
 never: hold state between invocations; call model providers
 fails: daemon unreachable -> local ReflexThreatGate; Deny/Ask -> deny, else allow + warning; malformed input -> non-zero exit, never silent allow
-invariants: p99 < 50ms excluding daemon work
+invariants: p99 < 50ms excluding daemon work and the one call that starts dizzid (bounded at 3s)
 paths: crates/dizzi-cli/src/hook.rs; crates/dizzi-cli/src/episode_hooks.rs
 -> calls ClaudeCodeHookCodecTransform (hook JSON)
 -> calls DaemonRpcClientAdapter (HostEvent)
 -> calls ReflexThreatGate (fallback veto) [weak]
 -> calls ReviewOrchestrator (review.turn)
 -> calls IntentionOrchestrator (start, tool, stop)
+-> calls DizzidEntry (start when down) [weak]
 
 ## McpToolEntry [Entry] (proposed)
 group: clients
@@ -42,14 +43,15 @@ notes: Not built: designed before the code, kept as the plan. `dizzi mcp` itself
 ## CliEntry [Entry]
 group: clients
 purpose: `dizzi` commands for humans and agents: status, memory, sleep review, intentions, caution, `dizzi fb`.
-does: render compact output; require interactive human confirmation for protection-lowering commands (6.6)
+does: render compact output; require interactive human confirmation for protection-lowering commands (6.6); start dizzid (`dizzi daemon`) when its socket is unreachable, unless DIZZI_AUTOSTART=off; `dizzi status` never starts it
 never: write stores directly
-fails: non-zero exit with one-line reason
-paths: crates/dizzi-cli/src/main.rs
+fails: non-zero exit with one-line reason; dizzid cannot start -> one stderr line naming its log, then as if it were down
+paths: crates/dizzi-cli/src/main.rs; crates/dizzi-cli/src/autostart.rs
 -> calls DaemonRpcClientAdapter (commands)
 -> calls MemoryReportAssembler (memory.report)
 -> calls McpImportRules (dizzi mcp import)
 -> writes McpConfigStore (mcp.toml)
+-> calls DizzidEntry (start when down) [weak]
 
 ## DaemonRpcClientAdapter [Adapter]
 group: clients
@@ -72,11 +74,11 @@ notes: Built (item 1) inside episode_hooks.rs, mapping payloads straight to RPC 
 ## DizzidEntry [Entry]
 group: runtime
 purpose: dizzid process main and the single composition root; serves JSON-RPC on the socket.
-does: construct every Store, Adapter, Source and Orchestrator; listen on 0600 Unix socket; dispatch RPC methods to orchestrators; start Sources
+does: construct every Store, Adapter, Source and Orchestrator; listen on 0600 Unix socket; dispatch RPC methods to orchestrators; start Sources; hold <home>/dizzid.lock for the process lifetime, before any store or the socket; start FeedbackDispatchOrchestrator only when config names a `repo`; report notices (features off, or on without their program) at startup and in ping
 never: contain domain rules
 effects: Unix socket; process signals
-fails: store open/migration failure -> refuse to start, exit non-zero
-paths: crates/dizzid/src/main.rs
+fails: store open/migration failure -> refuse to start, exit non-zero; another dizzid holds the lock -> exit non-zero, "already running"; `repo` set but not a git repo -> refuse to start
+paths: crates/dizzid/src/entry.rs; crates/dizzi-cli/src/main.rs
 -> calls EventPipelineOrchestrator (HostEvent)
 -> calls HabitRunOrchestrator (run habit)
 -> calls PlanPremortemOrchestrator (plan)
@@ -376,7 +378,7 @@ group: phase2
 purpose: Phase 2 own agent loop: rebuild workspace each turn, run frame and fine models (1.x, 11.x).
 does: render WorkspaceHeader; gate tool output; call frame and fine models; send HostEvents to dizzid; keep the history through History (pure), the same path resume replays; nap near the context window: a checkpoint, then a fresh conversation (13.3, nap.rs pure); emit what a turn shows as View events; at a terminal a live box that collapses to one line with the mascot's face (focus.rs pure frame)
 paths: crates/dizzi-loop/src/agent.rs; crates/dizzi-cli/src/run.rs; crates/dizzi-loop/src/history.rs; crates/dizzi-loop/src/resume.rs; crates/dizzi-loop/src/interrupt.rs; crates/dizzi-loop/src/nap.rs; crates/dizzi-cli/src/editor.rs; crates/dizzi-cli/src/prompt.rs; crates/dizzi-loop/src/instructions.rs; crates/dizzi-loop/src/view.rs; crates/dizzi-cli/src/focus.rs; crates/dizzi-cli/src/mascot.rs; crates/dizzi-cli/src/tty.rs; crates/dizzi-cli/src/markdown.rs; crates/dizzi-cli/src/theme.rs
-notes: Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns, tool dispatch, gate continuations, the background review; the workspace header and the output gate added 2026-11-25; streaming 2026-11-29; resume (dizzi run --resume, the history replayed from the transcript byte for byte) 2026-11-30; Ctrl-C interrupts (the request on its own thread, the command's process group killed) 2026-11-30; naps at 800k tokens of context (--nap-at, --no-nap) 2026-11-30; a raw-mode line editor for the prompt at a terminal (multi-line pastes, no line limit, history) 2026-11-30; the API's server-side web search and fetch (--no-web), with pause_turn resumed 2026-11-30; the human's own instructions (~/.dizzi/AGENTS.md, else Claude Code's user CLAUDE.md) with nested includes 2026-11-30. The turn as View events, drawn at a terminal as a live box that collapses to one line with the mascot's face ([^_^] verified, [°_°] unverified, [x_x] stopped), --plain for lines 2026-12-01. Answers render their inline markdown at a color terminal (bold, highlighted code, URLs as OSC 8 hyperlinks; markdown.rs pure) and /clear starts a new session in place (Agent::restart) 2026-12-02; /new (alias of /clear) and /resume (list the workspace's sessions, take one up in place: Agent::reopen, resume::outline) 2026-12-03; block markdown (ATX and setext headings, `~~~` and longer fences, rules, quotes, task boxes, GFM tables, footnotes) and CommonMark emphasis pairing (italic, strikethrough, escapes) 2026-12-02; color themes (ink, nightlight, daybreak; --theme, DIZZI_THEME; theme.rs pure), the prompt's status row with breathing z's (mascot::breath pure) and its two-column, space-wrapped message layout 2026-12-02.
+notes: Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns, tool dispatch, gate continuations, the background review; the workspace header and the output gate added 2026-11-25; streaming 2026-11-29; resume (dizzi run --resume, the history replayed from the transcript byte for byte) 2026-11-30; Ctrl-C interrupts (the request on its own thread, the command's process group killed) 2026-11-30; naps at 800k tokens of context (--nap-at, --no-nap) 2026-11-30; a raw-mode line editor for the prompt at a terminal (multi-line pastes, no line limit, history) 2026-11-30; the API's server-side web search and fetch (--no-web), with pause_turn resumed 2026-11-30; the human's own instructions (~/.dizzi/AGENTS.md, else Claude Code's user CLAUDE.md) with nested includes 2026-11-30. The turn as View events, drawn at a terminal as a live box that collapses to one line with the mascot's face ([^_^] verified, [°_°] unverified, [x_x] stopped), --plain for lines 2026-12-01. Answers render their inline markdown at a color terminal (bold, highlighted code, URLs as OSC 8 hyperlinks; markdown.rs pure) and /clear starts a new session in place (Agent::restart) 2026-12-02; block markdown (ATX and setext headings, `~~~` and longer fences, rules, quotes, task boxes, GFM tables, footnotes) and CommonMark emphasis pairing (italic, strikethrough, escapes) 2026-12-02; color themes (ink, nightlight, daybreak; --theme, DIZZI_THEME; theme.rs pure), the prompt's status row with breathing z's (mascot::breath pure) and its two-column, space-wrapped message layout 2026-12-02.
 -> calls WorkspaceHeaderTransform (Ledger -> header)
 -> calls OutputGatePolicy (raw output -> admitted)
 -> calls ModelProviderAdapter (frame + fine) [weak]
@@ -396,7 +398,7 @@ out: header text, at most 1500 characters
 effects: Body::gather runs git status; the ledger and renderer are pure
 fails: git unavailable -> shown in the header, not hidden
 paths: crates/dizzi-loop/src/header.rs
-tests: crates/dizzi-loop/src/header.rs; crates/dizzi-loop/src/agent.rs; crates/dizzid/tests/run_e2e.rs
+tests: crates/dizzi-loop/src/header.rs; crates/dizzi-loop/src/agent.rs; crates/dizzi-cli/tests/run_e2e.rs
 notes: Built 2026-11-25 without pruning (docs/agent-loop.md section 5): sent as a turn-scoped system message so only the newest copy renders. Ablation: dizzi run --no-header.
 
 ## OutputGatePolicy [Policy]
@@ -517,7 +519,7 @@ effects: git via WorkingTreeSource; reads verifier files
 fails: any error -> logged, no memory for this call
 invariants: at most one surfacing per memory per session; both arms count against the budgets
 paths: crates/dizzid/src/memory.rs; crates/dizzid/src/server.rs
-tests: crates/dizzid/src/memory.rs; crates/dizzid/tests/memory_e2e.rs
+tests: crates/dizzid/src/memory.rs; crates/dizzi-cli/tests/memory_e2e.rs
 -> calls PlaceMemoryStore (memories, surfacings)
 -> calls MemoryRecallRules (candidates)
 -> calls EpisodeLogStore (edited paths)
@@ -573,7 +575,7 @@ out: ReviewOutcome { wake }; ReviewReport
 effects: runs codex exec -s read-only (or claude -p, or a command); writes ~/.dizzi/review/<id>/
 fails: reviewer exit, timeout or bad answer -> recorded as failed or timed-out, logged, no wake; store error -> the RPC fails and the hook prints it
 paths: crates/dizzid/src/review.rs; crates/dizzi-cli/src/review_hook.rs; crates/dizzi-cli/src/eval_review.rs
-tests: crates/dizzid/tests/review_e2e.rs
+tests: crates/dizzi-cli/tests/review_e2e.rs
 -> calls ReviewRules (facts, answer)
 -> writes ReviewStore (claim, findings)
 -> reads EpisodeLogStore (turn episodes)
@@ -609,7 +611,7 @@ out: context blocks; Intention; IntentionReport
 effects: git (repo resolution); runs codex exec -s read-only (or claude -p, or a command) for the judge; writes ~/.dizzi/intentions-judge/
 fails: store error -> logged, no block; judge run failure -> logged, counted, other repos still run; for the CLI RPCs -> returned
 paths: crates/dizzid/src/intentions.rs; crates/dizzi-cli/src/later.rs
-tests: crates/dizzid/tests/intentions_e2e.rs
+tests: crates/dizzi-cli/tests/intentions_e2e.rs
 -> calls IntentionRules (lines, cues)
 -> writes IntentionStore (intentions, firings)
 -> calls MemoryRecallRules (places, draw)

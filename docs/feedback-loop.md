@@ -97,7 +97,7 @@ The sleep job (3.4 recombination) also clusters resolved and open notes into the
 `~/.dizzi/config.toml`. Every key is optional; unknown keys are an error.
 
 ```toml
-repo = "/Users/you/projects/dizzi"   # repo the fixer works on
+repo = "/Users/you/projects/dizzi"   # the dizzi checkout the fixer works on; unset, the fixer is off and notes wait
 base_branch = "main"
 debounce_secs = 120                   # group notes left close together
 push = true                           # push to `origin` (needs the remote)

@@ -1,16 +1,16 @@
 [package]
-name = "dizzi-cli"
-description = "The dizzi command: hook entry points, feedback, status"
+name = "dizzi"
+description = "The dizzi command, including its daemon (`dizzi daemon`)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
 
 [[bin]]
 name = "dizzi"
 path = "src/main.rs"
-
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
@@ -21,12 +21,13 @@ dizzi-episodes.workspace = true
 dizzi-memory.workspace = true
 dizzi-intentions.workspace = true
 dizzi-loop.workspace = true
+dizzid.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 signal-hook.workspace = true
 crossterm.workspace = true
 unicode-width.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 tempfile.workspace = true

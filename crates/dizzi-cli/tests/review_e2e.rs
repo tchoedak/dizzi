@@ -25,7 +25,8 @@ impl Drop for Daemon {
 }
 
 fn start(home: &Path) -> (Daemon, DaemonClient) {
-    let child = Command::new(env!("CARGO_BIN_EXE_dizzid"))
+    let child = Command::new(env!("CARGO_BIN_EXE_dizzi"))
+        .arg("daemon")
         .env("DIZZI_HOME", home)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
