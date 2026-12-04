@@ -52,6 +52,7 @@ paths: crates/dizzi-cli/src/main.rs; crates/dizzi-cli/src/autostart.rs
 -> calls McpImportRules (dizzi mcp import)
 -> writes McpConfigStore (mcp.toml)
 -> calls DizzidEntry (start when down) [weak]
+-> calls ProviderGuideOrchestrator (dizzi providers)
 
 ## DaemonRpcClientAdapter [Adapter]
 group: clients
@@ -340,11 +341,12 @@ notes: Not built: designed before the code, kept as the plan.
 ## ModelProviderAdapter [Adapter]
 group: world
 purpose: Sole caller of LLM APIs behind one provider trait (D5).
-does: messages, tools, streaming; token and cost accounting
+does: messages, tools, streaming; token and cost accounting; list a provider's models to check a key (no tokens spent)
 effects: HTTPS to Anthropic and Chat Completions hosts; HTTP to a local Ollama
 fails: errors mapped to ModelError {rate_limit, auth, overload, invalid}; retries bounded and logged
 paths: crates/dizzi-loop/src/api.rs; crates/dizzi-loop/src/anthropic.rs; crates/dizzi-loop/src/chat.rs; crates/dizzi-loop/src/responses.rs; crates/dizzi-loop/src/providers.rs; crates/dizzi-loop/src/http.rs; crates/dizzi-loop/src/sse.rs
-notes: Built 2026-11-24: the Anthropic Messages API over raw HTTP behind the Model trait (D5). Streams since 2026-11-30: dizzi_loop::sse assembles the events into the non-streaming message (pure); a broken stream resends the request. Provider-neutral since 2026-12-01: Model::send takes a Request; Settings carries Provider, model, Effort; Provider::caps gives per-model Caps. History stays in the Messages API's block shape; each provider translates at its edge (anthropic.rs). Chat Completions hosts since 2026-12-01 (chat.rs, providers.rs: Ollama built in, others in ~/.dizzi/providers.toml); http.rs holds the shared streaming POST and retries. OpenAI since 2026-12-01 (responses.rs): the Responses API, stateless (store: false), its encrypted reasoning items kept as reasoning blocks and sent back. Switching mid-session since 2026-12-02 (/model, /effort, Agent::switch): recorded as dizzi_settings, the history never rewritten; history::portable and anthropic::native adapt what a request carries to the model it goes to.
+notes: Built 2026-11-24: the Anthropic Messages API over raw HTTP behind the Model trait (D5). Streams since 2026-11-30: dizzi_loop::sse assembles the events into the non-streaming message (pure); a broken stream resends the request. Provider-neutral since 2026-12-01: Model::send takes a Request; Settings carries Provider, model, Effort; Provider::caps gives per-model Caps. History stays in the Messages API's block shape; each provider translates at its edge (anthropic.rs). Chat Completions hosts since 2026-12-01 (chat.rs, providers.rs: Ollama built in, others in ~/.dizzi/providers.toml); http.rs holds the shared streaming POST and retries. OpenAI since 2026-12-01 (responses.rs): the Responses API, stateless (store: false), its encrypted reasoning items kept as reasoning blocks and sent back. Switching mid-session since 2026-12-02 (/model, /effort, Agent::switch): recorded as dizzi_settings, the history never rewritten; history::portable and anthropic::native adapt what a request carries to the model it goes to. Guided provider setup since 2026-12-03 (docs/agent-loop.md, "Setting up a provider"): providers::list_models checks a key by listing models; Anthropic's key is ANTHROPIC_API_KEY, else ~/.dizzi/anthropic-key.
+-> reads ProviderConfigStore (keys, hosts)
 
 ## HostEventContract [Contract] (proposed)
 group: contracts
@@ -388,6 +390,7 @@ notes: Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns
 -> writes TranscriptSink (entries)
 -> calls DaemonRpcClientAdapter (hook RPCs)
 -> reads McpConfigStore (servers)
+-> calls ProviderGuideOrchestrator (first run, /providers)
 
 ## WorkspaceHeaderTransform [Transform]
 group: phase2
@@ -685,3 +688,33 @@ never: overwrite a server already in mcp.toml
 fails: unsupported transport or header helper -> skipped with the reason
 paths: crates/dizzi-loop/src/mcp/import.rs; crates/dizzi-cli/src/mcp.rs
 notes: Built 2026-12-02 for `dizzi mcp import`; the CLI reads the files.
+
+## ProviderSetupRules [Transform]
+group: loop
+purpose: The guided provider setup's rules: what it offers, how a key is checked, what it writes.
+does: the providers offered: Anthropic, OpenAI, Ollama, and the hosts OpenRouter, Groq, Together, LM Studio or a custom one; the model-list request that checks a key; a model list, newest first; the providers.toml edit for a host, comments and prices kept; check host names, base URLs and pasted keys; what counts as set up, and what /providers lists
+never: count Ollama alone, or an mcp-* key, as set up
+fails: unparseable providers.toml -> error, never nothing set up; a name that is built in or not a provider name -> refused with the reason
+paths: crates/dizzi-loop/src/setup.rs
+notes: Built 2026-12-03. Pure; the IO is ProviderConfigStore and ModelProviderAdapter.
+
+## ProviderConfigStore [Store]
+group: loop
+purpose: Sole owner of the model providers' keys (~/.dizzi/<provider>-key) and hosts (~/.dizzi/providers.toml).
+does: read what is set up; save a checked key (0600, replaced in one step); set a host's table, keeping the rest of the file; remove a provider's key file and table
+never: write a key that did not check; print a key
+fails: unreadable or unparseable file -> error; an empty key file -> error, not a missing key; removing what is already gone -> done
+paths: crates/dizzi-loop/src/providers.rs
+notes: Built 2026-12-03 with the guided provider setup. The bash sandbox may not read the key files.
+
+## ProviderGuideOrchestrator [Orchestrator]
+group: loop
+purpose: The guided provider setup at a terminal: on a first run with nothing set up, /providers, and dizzi providers.
+does: ask one thing at a time in the scrollback with the prompt's menus (guide.rs, a pure state machine); run each key check on a thread, so Esc stops it; save only what checked out; show the provider's own words when it did not; check every provider live for the list /providers opens with; return the model picked: the session starts on it, switches to it, or new sessions start on it
+never: show a key as typed; run without a terminal: -p, a pipe or --plain keep the error, which names dizzi providers
+fails: a check that fails or is stopped -> back to the key, nothing saved; a removal that fails -> said under the list
+paths: crates/dizzi-cli/src/guide.rs; crates/dizzi-cli/src/guide_term.rs
+notes: Built 2026-12-03 (docs/agent-loop.md, "Setting up a provider"). DIZZI_SETUP=off turns the first-run guide off (its ablation).
+-> calls ProviderSetupRules (choices, checks, edits)
+-> calls ModelProviderAdapter (list models)
+-> writes ProviderConfigStore (keys, host tables)

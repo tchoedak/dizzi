@@ -83,13 +83,14 @@ Or download an archive for your platform from [the latest release](https://githu
 ## Quick start
 
 ```sh
-export ANTHROPIC_API_KEY=...        # billed per token
 cd your-repo && dizzi run           # a REPL; `dizzi run -p "..."` for one prompt
 ```
 
+The first run, with no model set up, walks you through one: pick Anthropic, OpenAI, Ollama or any OpenAI-compatible host, paste a key, and pick a model. Each key is checked by listing the provider's models (no tokens spent) before it is saved under `~/.dizzi/`. `/providers` in a session, or `dizzi providers`, brings the guide back to add, fix or remove one. `ANTHROPIC_API_KEY` still works and wins over a saved key.
+
 dizzi starts its daemon, dizzid, the first time it needs it; `dizzi status` says what runs.
 
-Other models: `--model openai:<model>` (key in `~/.dizzi/openai-key`), `--model ollama:qwen3:4b`, or any host in `~/.dizzi/providers.toml`. Design and limits: [docs/agent-loop.md](docs/agent-loop.md).
+Other models: `--model openai:<model>`, `--model ollama:qwen3:4b`, or any host in `~/.dizzi/providers.toml`. Design and limits: [docs/agent-loop.md](docs/agent-loop.md).
 
 ## Docs
 

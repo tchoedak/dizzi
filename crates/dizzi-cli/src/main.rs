@@ -9,6 +9,8 @@ mod eval_harness;
 mod eval_memory;
 mod eval_review;
 mod focus;
+mod guide;
+mod guide_term;
 mod hook;
 mod last;
 mod later;
@@ -142,6 +144,10 @@ enum Cmd {
         #[arg(long, value_name = "NAME")]
         theme: Option<String>,
     },
+    /// Set up model providers: Anthropic, OpenAI, Ollama, or any
+    /// OpenAI-compatible host. Each key is checked before it is saved. The
+    /// same guide `/providers` opens in a session.
+    Providers,
     /// The ablation runner (D9, docs/bench.md): tasks from git history, run
     /// by each arm, compared.
     Bench {
@@ -424,6 +430,7 @@ fn main() -> ExitCode {
         Cmd::Fb(args) => run_fb(args),
         Cmd::Daemon => Ok(dizzid::entry::main()),
         Cmd::Status => run_status(),
+        Cmd::Providers => run_providers(),
         Cmd::Episodes { session, limit } => run_episodes(session, limit),
         Cmd::Memory { action } => run_memory(action),
         Cmd::Later { action } => run_later(action),
@@ -866,6 +873,10 @@ fn run_agent(args: run::RunArgs) -> Result<ExitCode> {
     let home = paths::dizzi_home()?;
     let socket = paths::socket_path(&home);
     run::run(args, &home, socket).map(ExitCode::from)
+}
+
+fn run_providers() -> Result<ExitCode> {
+    run::providers(&paths::dizzi_home()?).map(ExitCode::from)
 }
 
 fn run_eval_intentions(days: u32) -> Result<ExitCode> {

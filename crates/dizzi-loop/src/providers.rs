@@ -18,13 +18,17 @@
 //! either overrides those. `[openai] base_url` points at another host that
 //! serves the Responses API, which then needs no key.
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 use crate::api::{Price, Pricing, Provider};
+use crate::setup::{Found, Removal, Table, Target, ANTHROPIC};
 
 pub const FILE: &str = "providers.toml";
 pub const OLLAMA: &str = "ollama";
@@ -32,7 +36,7 @@ const OLLAMA_URL: &str = "http://localhost:11434/v1";
 pub const OPENAI: &str = "openai";
 const OPENAI_URL: &str = "https://api.openai.com/v1";
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
     pub base_url: Option<String>,
@@ -71,7 +75,7 @@ pub fn parse(text: &str) -> Result<BTreeMap<String, Entry>> {
         match name.parse::<Provider>()? {
             Provider::Chat(_) | Provider::OpenAI => {}
             Provider::Anthropic => {
-                bail!("[{name}] is not configured here: the Anthropic key is ANTHROPIC_API_KEY")
+                bail!("[{name}] is not configured here: the Anthropic key is ANTHROPIC_API_KEY or ~/.dizzi/anthropic-key")
             }
         }
     }
@@ -119,18 +123,159 @@ pub fn pricing(home: &Path, provider: &Provider, model: &str) -> Result<Pricing>
 /// Reads the host's entry and key from `home`.
 pub fn load(home: &Path, name: &str) -> Result<HostConfig> {
     let entries = entries(home)?;
-    let key_path = home.join(format!("{name}-key"));
-    let key = match std::fs::read_to_string(&key_path) {
-        Ok(k) if k.trim().is_empty() => bail!("{} is empty", key_path.display()),
-        Ok(k) => Some(k.trim().to_string()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e).with_context(|| format!("read {}", key_path.display())),
-    };
+    let key = read_key(home, name)?;
     let c = resolve(name, entries.get(name), key)?;
     if name == OPENAI && c.base_url == OPENAI_URL && c.key.is_none() {
-        bail!("openai needs an API key in ~/.dizzi/{OPENAI}-key");
+        bail!("openai needs an API key in ~/.dizzi/{OPENAI}-key: `dizzi providers` sets one up");
     }
     Ok(c)
+}
+
+pub fn key_path(home: &Path, name: &str) -> PathBuf {
+    home.join(format!("{name}-key"))
+}
+
+/// `name`'s key file: none where there is no file; an empty one is an
+/// error, not a missing key.
+pub fn read_key(home: &Path, name: &str) -> Result<Option<String>> {
+    let key_path = key_path(home, name);
+    match std::fs::read_to_string(&key_path) {
+        Ok(k) if k.trim().is_empty() => bail!("{} is empty", key_path.display()),
+        Ok(k) => Ok(Some(k.trim().to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", key_path.display())),
+    }
+}
+
+/// What is set up: the Anthropic key in the environment (`anthropic_env`,
+/// read by the caller), the key files for Anthropic, OpenAI and each host
+/// with a table, and the tables. A config that does not read is an error,
+/// never "nothing set up".
+pub fn found(home: &Path, anthropic_env: bool) -> Result<Found> {
+    let entries = entries(home)?;
+    let mut keys = BTreeSet::new();
+    let names = [ANTHROPIC, OPENAI]
+        .into_iter()
+        .map(String::from)
+        .chain(entries.keys().cloned());
+    for name in names {
+        if key_path(home, &name)
+            .try_exists()
+            .with_context(|| format!("look for {}", key_path(home, &name).display()))?
+        {
+            keys.insert(name);
+        }
+    }
+    Ok(Found {
+        anthropic_env,
+        keys,
+        entries,
+    })
+}
+
+/// Writes `text` to `path`, readable only by its owner, replacing the file
+/// in one step so a crash never leaves half of it.
+fn write_private(path: &Path, text: &str) -> Result<()> {
+    let dir = path.parent().context("a file in a directory")?;
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let name = path.file_name().context("a file name")?.to_string_lossy();
+    let tmp = dir.join(format!(".{name}.{}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("write {}", tmp.display()))?;
+    f.write_all(text.as_bytes())
+        .and_then(|()| f.sync_all())
+        .with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))
+}
+
+/// Saves `name`'s key (checked by `setup::check_key`) to its key file.
+pub fn save_key(home: &Path, name: &str, key: &str) -> Result<PathBuf> {
+    let key = crate::setup::check_key(key)?;
+    let p = key_path(home, name);
+    write_private(&p, &format!("{key}\n"))?;
+    Ok(p)
+}
+
+fn config_text(home: &Path) -> Result<String> {
+    let path = home.join(FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(t) => Ok(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+/// Sets `name`'s table in `providers.toml`, keeping the rest of the file.
+pub fn save_table(home: &Path, name: &str, t: &Table) -> Result<()> {
+    let text = crate::setup::with_table(&config_text(home)?, name, t)?;
+    write_private(&home.join(FILE), &text)
+}
+
+/// Deletes what `r` names for `name`. A file already gone is not an error:
+/// what was asked for is true.
+pub fn remove(home: &Path, name: &str, r: &Removal) -> Result<()> {
+    if r.table {
+        let text = crate::setup::without_table(&config_text(home)?, name)?;
+        write_private(&home.join(FILE), &text)?;
+    }
+    if r.key_file {
+        let p = key_path(home, name);
+        match std::fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("delete {}", p.display())),
+        }
+    }
+    Ok(())
+}
+
+/// How long a model list may take. A local server answers at once; a
+/// remote one in well under this.
+const PROBE_CONNECT: Duration = Duration::from_secs(5);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// `t`'s models, listed with `key`. The error is the sentence to show the
+/// human: the provider's own words where it answered.
+pub fn list_models(t: &Target, key: Option<&str>) -> std::result::Result<Vec<String>, String> {
+    let p = crate::setup::probe(t, key);
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(PROBE_CONNECT)
+        .timeout(PROBE_TIMEOUT)
+        .build();
+    let mut req = agent.get(&p.url);
+    for (k, v) in &p.headers {
+        req = req.set(k, v);
+    }
+    let body = match req.call() {
+        Ok(r) => r
+            .into_string()
+            .map_err(|e| format!("{} sent an answer that did not read: {e}", t.host()))?,
+        Err(ureq::Error::Status(code, r)) => {
+            let text = r.into_string().unwrap_or_default();
+            return Err(crate::setup::refusal(
+                t,
+                code,
+                &crate::http::error_message(&text),
+            ));
+        }
+        Err(ureq::Error::Transport(e)) => {
+            return Err(match e.kind() {
+                ureq::ErrorKind::ConnectionFailed => crate::setup::unreachable(t),
+                _ => format!("could not reach {}: {e}", t.host()),
+            })
+        }
+    };
+    let models = crate::setup::models(&body)
+        .map_err(|e| format!("{} sent no model list: {e:#}", t.host()))?;
+    if models.is_empty() {
+        return Err(crate::setup::no_models(t));
+    }
+    Ok(models)
 }
 
 #[cfg(test)]
@@ -189,6 +334,121 @@ mod tests {
             ("http://localhost:11434/v1", None)
         );
         assert!(parse("[x]\nbase_ur = \"typo\"").is_err());
+    }
+
+    #[test]
+    fn keys_and_tables_are_saved_private_and_load_back_and_removal_takes_both() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        assert!(found(&home, false).unwrap().nothing_set_up());
+        let key = format!("k-{}", 42);
+        let p = save_key(&home, "openrouter", &format!(" {key}\n")).unwrap();
+        assert_eq!(p, home.join("openrouter-key"));
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(save_key(&home, "openrouter", "a b").is_err());
+        std::fs::write(home.join(FILE), "# kept\n").unwrap();
+        let t = Table {
+            base_url: "https://openrouter.ai/api/v1".into(),
+            free: false,
+        };
+        save_table(&home, "openrouter", &t).unwrap();
+        let text = std::fs::read_to_string(home.join(FILE)).unwrap();
+        assert!(text.starts_with("# kept\n"), "{text}");
+        let c = load(&home, "openrouter").unwrap();
+        assert_eq!(c.key.as_deref(), Some(key.as_str()));
+        assert_eq!(c.base_url, "https://openrouter.ai/api/v1");
+        let f = found(&home, false).unwrap();
+        assert!(!f.nothing_set_up());
+        assert!(f.keys.contains("openrouter"));
+        remove(
+            &home,
+            "openrouter",
+            &Removal {
+                key_file: true,
+                table: true,
+            },
+        )
+        .unwrap();
+        assert!(!home.join("openrouter-key").exists());
+        assert!(found(&home, false).unwrap().nothing_set_up());
+        // Removing what is already gone is done, not an error.
+        remove(
+            &home,
+            "openrouter",
+            &Removal {
+                key_file: true,
+                table: true,
+            },
+        )
+        .unwrap();
+        std::fs::write(home.join(FILE), "broken [").unwrap();
+        assert!(found(&home, false).is_err(), "a broken config is no answer");
+    }
+
+    /// A server that answers every request with `status` and `body`, and
+    /// records each request's head.
+    fn serve(status: u16, body: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut head = String::new();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    head.push_str(&line);
+                }
+                tx.send(head).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        (url, rx)
+    }
+
+    #[test]
+    fn the_model_list_checks_the_key_and_says_why_it_failed() {
+        let (url, seen) = serve(200, r#"{"data": [{"id": "m1"}, {"id": "m2"}]}"#);
+        let t = Target::custom("h", &url);
+        let key = format!("k{}", 7);
+        assert_eq!(list_models(&t, Some(&key)).unwrap(), ["m1", "m2"]);
+        let head = seen.recv().unwrap();
+        assert!(head.starts_with("GET /v1/models "), "{head}");
+        assert!(
+            head.to_lowercase()
+                .contains(&format!("authorization: bearer {key}")),
+            "{head}"
+        );
+        let (url, _seen) = serve(401, r#"{"error": {"message": "invalid key"}}"#);
+        let e = list_models(&Target::custom("h", &url), Some(&key)).unwrap_err();
+        assert!(e.ends_with("refused the key: 401 invalid key"), "{e}");
+        let (url, _seen) = serve(200, r#"{"object": "list", "data": null}"#);
+        let mut ollama = Target::ollama();
+        ollama.base_url = url;
+        assert!(list_models(&ollama, None)
+            .unwrap_err()
+            .contains("ollama pull"));
+        // A port nothing listens on.
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", free.local_addr().unwrap());
+        drop(free);
+        let e = list_models(&Target::custom("h", &url), None).unwrap_err();
+        assert!(e.starts_with("nothing answers at 127.0.0.1:"), "{e}");
     }
 
     #[test]
