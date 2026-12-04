@@ -36,7 +36,8 @@ const MAX_WAKES: usize = 3;
 
 /// The line under the banner. It fits 80 columns, so it never wraps mid-word
 /// in a terminal of common width; `/model` or `/effort` alone says more.
-const HELP: &str = "Ctrl-C interrupts · /model /effort /theme /new /resume · Ctrl-C twice quits";
+const HELP: &str =
+    "Ctrl-C interrupts · /model /effort /providers /new /resume · Ctrl-C twice quits";
 
 /// Two Ctrl-Cs at the prompt this close together quit.
 const QUIT_WINDOW: Duration = Duration::from_secs(2);
@@ -149,7 +150,7 @@ fn mcp_line(started: &[Started], on: bool) -> Option<String> {
 }
 
 /// `path` with the home directory as `~`.
-fn tilde(path: &Path) -> String {
+pub(crate) fn tilde(path: &Path) -> String {
     match dizzi_contracts::paths::user_home() {
         Ok(home) => match path.strip_prefix(&home) {
             Ok(rest) => format!("~/{}", rest.display()),
@@ -676,9 +677,9 @@ fn resume_here(
 }
 
 /// The API that serves `provider`'s models.
-fn build_model(home: &Path, provider: &Provider) -> Result<Arc<dyn Model>> {
+pub(crate) fn build_model(home: &Path, provider: &Provider) -> Result<Arc<dyn Model>> {
     Ok(match provider {
-        Provider::Anthropic => Arc::new(Anthropic::from_env()?),
+        Provider::Anthropic => Arc::new(Anthropic::load(home)?),
         Provider::OpenAI => Arc::new(Responses::new(dizzi_loop::providers::load(
             home,
             dizzi_loop::providers::OPENAI,
@@ -727,8 +728,15 @@ fn command(line: &str) -> Option<(&str, &str)> {
 }
 
 /// The REPL's commands, in the order the prompt's menu lists them.
-const COMMANDS: [&str; 7] = [
-    "/model", "/effort", "/theme", "/new", "/resume", "/clear", "/exit",
+const COMMANDS: [&str; 8] = [
+    "/model",
+    "/effort",
+    "/providers",
+    "/theme",
+    "/new",
+    "/resume",
+    "/clear",
+    "/exit",
 ];
 
 /// What the prompt completes: the commands, `/effort`'s levels and
@@ -843,20 +851,103 @@ fn switch(agent: &mut Agent, home: &Path, word: &str, arg: &str) -> Result<Strin
     if settings == agent.settings {
         return Ok(format!("already {}", now(agent, &current)));
     }
-    let effort = effort_label(&*model, &settings, word == "/effort").map_err(|e| {
+    switch_to(agent, model, settings, word == "/effort").map_err(|e| {
         if word == "/model" {
             e.context("change /effort first")
         } else {
             e
         }
-    })?;
+    })
+}
+
+/// Switches the session to `settings` on `model` from the next request, as
+/// one `dizzi_settings` entry. An effort the provider has no level for is
+/// refused first, as is one `asked` for that it would not send.
+fn switch_to(
+    agent: &mut Agent,
+    model: Arc<dyn Model>,
+    settings: Settings,
+    asked: bool,
+) -> Result<String> {
+    let effort = effort_label(&*model, &settings, asked)?;
     let crossed = settings.provider != agent.settings.provider;
     agent.switch(model, settings)?;
-    let mut said = format!("now {}", now(agent, &effort));
+    let mut said = format!("now {} · effort {effort}", agent.settings.model_label());
     if crossed {
         said.push_str("; the earlier turns go with it, without the other provider's reasoning");
     }
     Ok(said)
+}
+
+/// `/providers`: the guide over the session. A model picked there is
+/// switched to as `/model` would; returns what to tell the human, if
+/// anything changed the session.
+fn providers_here(
+    agent: &mut Agent,
+    home: &Path,
+    paint: Option<Palette>,
+) -> Result<Option<String>> {
+    let current = Some((
+        agent.settings.provider.name().to_string(),
+        agent.settings.model.clone(),
+    ));
+    let Some(p) = crate::guide_term::manage(home, paint, current, agent.settings.effort, true)?
+    else {
+        return Ok(None);
+    };
+    let (provider, name) = parse_model(&p.model)?;
+    let settings = Settings {
+        provider,
+        model: name,
+        effort: p.effort.unwrap_or(agent.settings.effort),
+        ..agent.settings.clone()
+    };
+    if settings == agent.settings {
+        return Ok(Some(format!("already {}", settings.model_label())));
+    }
+    let model = build_model(home, &settings.provider)?;
+    switch_to(agent, model, settings, false).map(Some)
+}
+
+/// `dizzi providers`: the guide outside a session. A model picked there is
+/// where new sessions start.
+pub fn providers(home: &Path) -> Result<u8> {
+    if !crate::guide_term::interactive() {
+        anyhow::bail!("dizzi providers is a guide: run it in a terminal");
+    }
+    let mut last = crate::last::load(home)?;
+    let last_theme = match last.theme.as_deref().map(crate::theme::named) {
+        Some(Err(e)) => {
+            eprintln!("dizzi: {}: {e}; using the default", crate::last::FILE);
+            None
+        }
+        Some(Ok(t)) => Some(t),
+        None => None,
+    };
+    let theme = theme(None, last_theme)?;
+    let paint = paint(theme);
+    let fresh = last.settings()?;
+    let current = Some((fresh.provider.name().to_string(), fresh.model.clone()));
+    let nothing = dizzi_loop::providers::found(home, dizzi_loop::anthropic::env_key().is_some())?
+        .nothing_set_up();
+    let picked = if nothing {
+        crate::guide_term::first_run(home, paint, current, fresh.effort)?
+    } else {
+        crate::guide_term::manage(home, paint, current, fresh.effort, false)?
+    };
+    if let Some(p) = picked {
+        let (provider, model) = parse_model(&p.model)?;
+        let s = Settings {
+            provider,
+            model,
+            effort: p.effort.unwrap_or(fresh.effort),
+            ..fresh
+        };
+        last = last.with_settings(&s);
+        crate::last::save(home, &last)?;
+        eprintln!("dizzi: new sessions start on {}", s.model_label());
+    }
+    Ok(0)
 }
 
 pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
@@ -908,6 +999,8 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
             )
         }
     };
+    // Whether a flag named the model, kept before `settings_for` takes it.
+    let model_flag = args.model.is_some();
     let settings = settings_for(
         resumed.as_ref().map(|r| &r.settings),
         &fresh,
@@ -916,13 +1009,53 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         args.max_tokens,
         args.web,
     )?;
-    let model = build_model(home, &settings.provider).with_context(|| {
-        format!(
-            "model {} (--model picks another; the last one used is in {})",
-            settings.model_label(),
-            tilde(&crate::last::path(home))
-        )
-    })?;
+    let (settings, model) = match build_model(home, &settings.provider) {
+        Ok(m) => (settings, m),
+        Err(e) => {
+            let e = e.context(format!(
+                "model {} (--model picks another; the last one used is in {})",
+                settings.model_label(),
+                tilde(&crate::last::path(home))
+            ));
+            // A first run, with nothing set up, at a terminal: the guide
+            // instead of the error. Anywhere else, the error.
+            let offer = args.prompt.is_none()
+                && !args.plain
+                && crate::guide_term::offered()
+                && crate::guide_term::interactive()
+                && dizzi_loop::providers::found(home, dizzi_loop::anthropic::env_key().is_some())?
+                    .nothing_set_up();
+            if !offer {
+                return Err(e);
+            }
+            let current = Some((settings.provider.name().to_string(), settings.model.clone()));
+            let Some(picked) = crate::guide_term::first_run(home, paint, current, settings.effort)?
+            else {
+                return Err(e);
+            };
+            // The model picked, unless a flag or a resumed session named one.
+            let settings = if !model_flag && resumed.is_none() {
+                let (provider, model) = parse_model(&picked.model)?;
+                let base = Settings {
+                    provider,
+                    model,
+                    effort: picked.effort.unwrap_or(settings.effort),
+                    ..fresh.clone()
+                };
+                settings_for(None, &base, None, args.effort, args.max_tokens, args.web)?
+            } else {
+                settings
+            };
+            let model = build_model(home, &settings.provider).with_context(|| {
+                format!(
+                    "model {} (--model picks another; the last one used is in {})",
+                    settings.model_label(),
+                    tilde(&crate::last::path(home))
+                )
+            })?;
+            (settings, model)
+        }
+    };
     // Refused here, before the session starts, rather than at the first
     // request.
     let effort = effort_label(&*model, &settings, args.effort.is_some())?;
@@ -1226,6 +1359,26 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
                         eprintln!("dizzi: {said}");
                     }
                     Err(e) => eprintln!("dizzi: {e:#}"),
+                }
+                continue;
+            }
+            Input::Line(l) if command(&l).is_some_and(|(w, _)| w == "/providers") => {
+                match term.as_mut() {
+                    None => eprintln!(
+                        "dizzi: /providers is a guide and needs a terminal; run `dizzi providers` in one"
+                    ),
+                    Some(t) => {
+                        match providers_here(&mut agent, home, paint) {
+                            Ok(Some(said)) => {
+                                last = last.with_settings(&agent.settings);
+                                remember(home, &last);
+                                eprintln!("dizzi: {said}");
+                            }
+                            Ok(None) => {}
+                            Err(e) => eprintln!("dizzi: {e:#}"),
+                        }
+                        t.label = prompt_label(&agent);
+                    }
                 }
                 continue;
             }

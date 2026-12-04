@@ -188,19 +188,21 @@ pub struct Anthropic {
 }
 
 impl Anthropic {
-    /// `ANTHROPIC_API_KEY`, and `ANTHROPIC_BASE_URL` if set.
-    pub fn from_env() -> Result<Self> {
-        let key = std::env::var("ANTHROPIC_API_KEY")
-            .ok()
-            .filter(|k| !k.trim().is_empty())
-            .ok_or_else(|| {
-                anyhow!("ANTHROPIC_API_KEY is not set: dizzi run calls the Messages API with your API key")
-            })?;
-        let base = std::env::var("ANTHROPIC_BASE_URL")
-            .unwrap_or_else(|_| "https://api.anthropic.com".into());
+    /// `ANTHROPIC_API_KEY`, else the key `dizzi providers` saved in
+    /// `home/anthropic-key`; and `ANTHROPIC_BASE_URL` if set.
+    pub fn load(home: &std::path::Path) -> Result<Self> {
+        let key = match env_key() {
+            Some(k) => k,
+            None => crate::providers::read_key(home, crate::setup::ANTHROPIC)?.ok_or_else(|| {
+                anyhow!(
+                    "no Anthropic API key: set ANTHROPIC_API_KEY, or run `dizzi providers` to save one to {}",
+                    crate::providers::key_path(home, crate::setup::ANTHROPIC).display()
+                )
+            })?,
+        };
         Ok(Self {
             agent: http::agent(),
-            url: format!("{}/v1/messages", base.trim_end_matches('/')),
+            url: format!("{}/v1/messages", base_url()),
             headers: vec![
                 ("x-api-key", key),
                 ("anthropic-version", API_VERSION.into()),
@@ -211,6 +213,23 @@ impl Anthropic {
             ],
         })
     }
+}
+
+/// `ANTHROPIC_API_KEY`, where it is set and not empty.
+pub fn env_key() -> Option<String> {
+    std::env::var("ANTHROPIC_API_KEY")
+        .ok()
+        .filter(|k| !k.trim().is_empty())
+}
+
+/// The API's root: `ANTHROPIC_BASE_URL`, else Anthropic's.
+pub fn base_url() -> String {
+    std::env::var("ANTHROPIC_BASE_URL")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| crate::setup::ANTHROPIC_URL.into())
+        .trim_end_matches('/')
+        .to_string()
 }
 
 /// The request to send again after `refused`, client-side, when the

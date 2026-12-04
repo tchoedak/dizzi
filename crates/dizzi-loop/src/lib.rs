@@ -18,6 +18,7 @@ pub mod nap;
 pub mod providers;
 pub mod responses;
 pub mod resume;
+pub mod setup;
 pub mod sse;
 pub mod tools;
 pub mod transcript;
