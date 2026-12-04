@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds a static Linux `dizzi` (musl), the same binary a release's
-# `dizzi-<arch>-unknown-linux-musl.tar.xz` carries (built by dist, see
+# `dizzi-<arch>-unknown-linux-musl.tar.gz` carries (built by dist, see
 # dist-workspace.toml), and what the benchmark adapter uploads with
 # `--ak binary_dir=target/linux` to test changes not yet released.
 # Usage: benchmarks/build-linux.sh [arm64|amd64]

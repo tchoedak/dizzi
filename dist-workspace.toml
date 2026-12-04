@@ -7,7 +7,7 @@ members = ["cargo:."]
 # The preferred dist version to use in CI (Cargo.toml SemVer syntax)
 cargo-dist-version = "0.34.0"
 ci = "github"
-installers = ["shell", "homebrew"]
+installers = ["shell", "homebrew", "npm"]
 # Static musl binaries on Linux run on any distro, and in the benchmark's
 # containers. Windows waits for a non-Unix-socket transport to dizzid.
 targets = [
@@ -16,12 +16,18 @@ targets = [
     "aarch64-unknown-linux-musl",
     "x86_64-unknown-linux-musl",
 ]
-# Where the shell installer puts dizzi and dizzid: the first that is set.
+# Where the shell installer puts dizzi: the first that is set.
 install-path = ["$XDG_BIN_HOME/", "$XDG_DATA_HOME/../bin", "~/.local/bin"]
+# gzip, not xz: the installers unpack with the system tar, and slim
+# images (node:*-slim, many CI containers) have no xz.
+unix-archive = ".tar.gz"
 install-updater = false
 tap = "tchoedak/homebrew-tap"
 formula = "dizzi"
-publish-jobs = ["homebrew"]
+# `npm i -g dizzi` and `npx dizzi`: a package that downloads the binary
+# for the machine it runs on. Published with the NPM_TOKEN secret.
+npm-package = "dizzi"
+publish-jobs = ["homebrew", "npm"]
 # A pull request that changes the release builds every target without
 # publishing anything.
 pr-run-mode = "upload"

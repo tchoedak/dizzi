@@ -2,7 +2,8 @@
 
 Install uploads the static Linux binary for the container's `uname -m`
 from a GitHub release (`--ak version=0.0.3`, or the latest release): the
-`dizzi` inside the release's musl archive, or for releases before dist
+`dizzi` inside the release's musl archive (`.tar.gz`; 0.0.3's are
+`.tar.xz`), or for releases before dist
 (0.0.1, 0.0.2) the bare binary. The host downloads it once per job and
 checks it against the release's sha256, so a container needs no curl,
 package manager or internet access. To test
@@ -55,6 +56,8 @@ ARCHES = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm
 TRIPLES = {"amd64": "x86_64-unknown-linux-musl", "arm64": "aarch64-unknown-linux-musl"}
 # Released before dist, as bare `dizzi-linux-<arch>` binaries.
 BARE_RELEASES = {"0.0.1", "0.0.2"}
+# The first dist release, archived with xz; later ones use gzip.
+XZ_RELEASES = {"0.0.3"}
 
 
 class DizziOptions(InstalledAgentOptions):
@@ -71,11 +74,12 @@ class DizziOptions(InstalledAgentOptions):
 def release_url(releases: str, version: str | None, arch: str) -> str:
     """The release asset for `arch`: `version`'s, or the latest release's."""
     if version is None:
-        return f"{releases}/latest/download/dizzi-{TRIPLES[arch]}.tar.xz"
+        return f"{releases}/latest/download/dizzi-{TRIPLES[arch]}.tar.gz"
     version = version.removeprefix("v")
     if version in BARE_RELEASES:
         return f"{releases}/download/v{version}/dizzi-linux-{arch}"
-    return f"{releases}/download/v{version}/dizzi-{TRIPLES[arch]}.tar.xz"
+    ext = ".tar.xz" if version in XZ_RELEASES else ".tar.gz"
+    return f"{releases}/download/v{version}/dizzi-{TRIPLES[arch]}{ext}"
 
 
 # One download per release asset per job: trials run in one process.
@@ -109,7 +113,7 @@ def fetch_release(url: str) -> Path:
     actual = hashlib.sha256(data).hexdigest()
     if actual != expected:
         raise RuntimeError(f"checksum mismatch for {url}: got {actual}, release says {expected}")
-    if url.endswith(".tar.xz"):
+    if url.endswith((".tar.gz", ".tar.xz")):
         data = _dizzi_in(url, data)
     path = Path(tempfile.mkdtemp(prefix="dizzi-release-")) / "dizzi"
     path.write_bytes(data)
@@ -119,7 +123,7 @@ def fetch_release(url: str) -> Path:
 
 def _dizzi_in(url: str, archive: bytes) -> bytes:
     """The `dizzi` binary in a dist archive (`dizzi-<triple>/dizzi`)."""
-    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:xz") as tar:
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:*") as tar:
         for member in tar.getmembers():
             if member.isfile() and Path(member.name).name == "dizzi":
                 f = tar.extractfile(member)

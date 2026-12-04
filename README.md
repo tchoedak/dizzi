@@ -66,6 +66,12 @@ curl -LsSf https://github.com/tchoedak/dizzi/releases/latest/download/dizzi-inst
 brew install tchoedak/tap/dizzi
 ```
 
+**npm** (Node 14.18 or later) - downloads the binary for your machine:
+
+```sh
+npm install -g dizzi     # or try it once: npx dizzi run
+```
+
 **From source** (Rust 1.80 or later):
 
 ```sh
