@@ -50,15 +50,38 @@ dizzi is set up to run all three benchmarks of the [Artificial Analysis Coding A
 
 How to run them, and how close each is to Artificial Analysis's grading: [benchmarks/](benchmarks/README.md).
 
-## Quick start
+## Install
+
+macOS (Apple silicon, Intel) and Linux (x86_64, arm64, any distro). Windows: use WSL for now.
+
+**Install script** - puts `dizzi` in `~/.local/bin`:
 
 ```sh
 curl -LsSf https://github.com/tchoedak/dizzi/releases/latest/download/dizzi-installer.sh | sh
+```
+
+**Homebrew:**
+
+```sh
+brew install tchoedak/tap/dizzi
+```
+
+**From source** (Rust 1.80 or later):
+
+```sh
+cargo install --git https://github.com/tchoedak/dizzi --locked dizzi
+```
+
+Or download an archive for your platform from [the latest release](https://github.com/tchoedak/dizzi/releases/latest) and put `dizzi` on your `PATH`. The Linux binaries are static, so they run on Alpine and other musl distros too.
+
+## Quick start
+
+```sh
 export ANTHROPIC_API_KEY=...        # billed per token
 cd your-repo && dizzi run           # a REPL; `dizzi run -p "..."` for one prompt
 ```
 
-dizzi starts its daemon, dizzid, the first time it needs it; `dizzi status` says what runs. The installer puts `dizzi` in `~/.local/bin`, on macOS (Apple silicon, Intel) and Linux (x86_64, arm64, any distro). Or `brew install tchoedak/tap/dizzi`, or from source `cargo install --git https://github.com/tchoedak/dizzi --locked dizzi`. Windows: use WSL for now.
+dizzi starts its daemon, dizzid, the first time it needs it; `dizzi status` says what runs.
 
 Other models: `--model openai:<model>` (key in `~/.dizzi/openai-key`), `--model ollama:qwen3:4b`, or any host in `~/.dizzi/providers.toml`. Design and limits: [docs/agent-loop.md](docs/agent-loop.md).
 
