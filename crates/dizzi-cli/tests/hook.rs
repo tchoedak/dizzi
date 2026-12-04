@@ -6,6 +6,7 @@ use std::process::{Command, Stdio};
 
 fn run_hook(home: &std::path::Path, prompt: &str) -> (bool, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_dizzi"))
+        .env("DIZZI_AUTOSTART", "off")
         .args(["hook", "prompt-submit"])
         .env("DIZZI_HOME", home)
         .stdin(Stdio::piped())
@@ -75,6 +76,7 @@ fn hooks_do_nothing_in_sessions_dizzi_launched() {
     let home = tempfile::tempdir().unwrap();
     for hook in ["prompt-submit", "post-tool", "stop"] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_dizzi"))
+            .env("DIZZI_AUTOSTART", "off")
             .args(["hook", hook])
             .env("DIZZI_HOME", home.path())
             .env("DIZZI_HOOKS", "off")
@@ -116,6 +118,7 @@ fn the_review_hook_is_quiet_without_a_daemon_or_for_codex() {
         r#"{"session_id": "s", "turn_id": "t", "hook_event_name": "Stop"}"#,
     ] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_dizzi"))
+            .env("DIZZI_AUTOSTART", "off")
             .args(["hook", "review"])
             .env("DIZZI_HOME", home.path())
             .stdin(Stdio::piped())

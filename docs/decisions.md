@@ -139,7 +139,7 @@ Permissive with an explicit patent grant, the norm for infrastructure tooling.
 
 ## D11. Naming - Accepted
 
-- Project and binaries: **dizzi** (`dizzi`, `dizzid`).
+- Project and binary: **dizzi**. The daemon, dizzid, runs as `dizzi daemon`.
 - Public repositories and package registries: **dizzi** (GitHub repo, crates, Homebrew formula).
 
 ## D12. Maintainer contact - Accepted
@@ -158,7 +158,7 @@ Full design: [feedback-loop.md](feedback-loop.md).
 ## Open items
 
 - **O1. Name availability.** Resolved by D11.
-- **O2. Distribution.** `cargo install`, Homebrew tap, prebuilt release binaries - pick once there is something to ship.
+- **O2. Distribution.** Resolved: [dist](https://github.com/axodotdev/cargo-dist) (`dist-workspace.toml`) builds one archive per target with the single `dizzi` binary on a `v*` tag, plus a shell installer and the `tchoedak/homebrew-tap` formula; `cargo install` still works from source. Linux binaries are static musl. Windows waits for a dizzid transport other than a Unix socket.
 - **O3. Scope of "user".** Single-user, local-first is assumed. Team-shared memory/intentions is out of scope until decided.
 - **O4. Security contact and Code of Conduct.** Resolved by D12.
 - **O5. Hook-surface spike.** Resolved for Claude Code by [spike O5](spikes/o5-hook-surface.md): hooks can carry 2.1-2.6, not output rewriting (8.2, 8.3). Codex has the same hook events but is unverified.

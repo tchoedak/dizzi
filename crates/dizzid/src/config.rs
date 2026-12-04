@@ -258,8 +258,9 @@ impl Default for IntentionsConfig {
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// The Dizzi repository fixers work on.
-    pub repo: PathBuf,
+    /// The dizzi checkout fixers work on. None turns the feedback fixer
+    /// off: notes are kept and wait.
+    pub repo: Option<PathBuf>,
     pub base_branch: String,
     pub debounce_secs: u64,
     pub push: bool,
@@ -283,10 +284,7 @@ impl Config {
         } else {
             toml::from_str("").context("default config")?
         };
-        let repo = match raw.repo {
-            Some(r) => r,
-            None => dizzi_contracts::paths::user_home()?.join("projects/dizzi"),
-        };
+        let repo = raw.repo;
         if let FixerConfig::Command { argv } = &raw.fixer {
             if argv.is_empty() {
                 bail!("fixer.kind = \"command\" requires a non-empty argv");
@@ -364,11 +362,13 @@ impl Config {
 
     /// Startup check: fail loudly now rather than on the first note.
     pub fn validate(&self) -> Result<()> {
-        if !self.repo.join(".git").exists() {
-            bail!(
-                "repo {} is not a git repository (set `repo` in config.toml)",
-                self.repo.display()
-            );
+        if let Some(repo) = &self.repo {
+            if !repo.join(".git").exists() {
+                bail!(
+                    "repo {} is not a git repository (fix `repo` in config.toml, or remove it to turn the feedback fixer off)",
+                    repo.display()
+                );
+            }
         }
         Ok(())
     }
@@ -519,6 +519,27 @@ mod tests {
     }
 
     #[test]
+    fn no_repo_is_valid_and_a_repo_that_is_not_git_is_not() {
+        let home = tempfile::tempdir().unwrap();
+        let c = Config::load(home.path()).unwrap();
+        assert_eq!(c.repo, None);
+        c.validate().unwrap();
+
+        let not_git = home.path().join("plain");
+        fs::create_dir(&not_git).unwrap();
+        fs::write(
+            home.path().join("config.toml"),
+            format!("repo = {:?}\n", not_git.display().to_string()),
+        )
+        .unwrap();
+        let err = Config::load(home.path()).unwrap().validate().unwrap_err();
+        assert!(err.to_string().contains("is not a git repository"), "{err}");
+
+        fs::create_dir(not_git.join(".git")).unwrap();
+        Config::load(home.path()).unwrap().validate().unwrap();
+    }
+
+    #[test]
     fn command_fixer_parses() {
         let home = tempfile::tempdir().unwrap();
         fs::write(
@@ -527,7 +548,7 @@ mod tests {
         )
         .unwrap();
         let c = Config::load(home.path()).unwrap();
-        assert_eq!(c.repo, PathBuf::from("/r"));
+        assert_eq!(c.repo, Some(PathBuf::from("/r")));
         assert_eq!(c.debounce_secs, 0);
         assert_eq!(
             c.fixer,

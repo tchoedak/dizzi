@@ -10,6 +10,8 @@ from pathlib import Path
 
 import hashlib
 import http.server
+import io
+import tarfile
 import threading
 
 from dizzi_harbor import agent
@@ -31,12 +33,19 @@ class Releases(unittest.TestCase):
     def test_a_version_or_the_latest_release(self):
         self.assertEqual(
             release_url(RELEASES, None, "amd64"),
-            f"{RELEASES}/latest/download/dizzi-linux-amd64",
+            f"{RELEASES}/latest/download/dizzi-x86_64-unknown-linux-musl.tar.xz",
         )
-        for v in ("0.0.1", "v0.0.1"):
+        for v in ("0.0.3", "v0.0.3"):
             self.assertEqual(
                 release_url(RELEASES, v, "arm64"),
-                f"{RELEASES}/download/v0.0.1/dizzi-linux-arm64",
+                f"{RELEASES}/download/v0.0.3/dizzi-aarch64-unknown-linux-musl.tar.xz",
+            )
+
+    def test_releases_before_dist_keep_their_bare_binaries(self):
+        for v in ("0.0.1", "v0.0.2"):
+            self.assertEqual(
+                release_url(RELEASES, v, "arm64"),
+                f"{RELEASES}/download/v{v.removeprefix('v')}/dizzi-linux-arm64",
             )
 
 
@@ -51,6 +60,21 @@ class Fetch(unittest.TestCase):
         (root / "dizzi-linux-amd64.sha256").write_text(f"{digest}  dizzi-linux-amd64\n")
         (root / "bad").write_bytes(b"binary")
         (root / "bad.sha256").write_text("0" * 64 + "  bad\n")
+        # A dist archive: a top directory with dizzi and docs;
+        # dist writes `<sha256> *<name>` checksums.
+        triple = "x86_64-unknown-linux-musl"
+        archive = root / f"dizzi-{triple}.tar.xz"
+        with tarfile.open(archive, "w:xz") as tar:
+            for name, data in (("LICENSE", b"l"), ("dizzi", b"archived"), ("README.md", b"r")):
+                info = tarfile.TarInfo(f"dizzi-{triple}/{name}")
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        (root / f"{archive.name}.sha256").write_text(f"{digest} *{archive.name}\n")
+        with tarfile.open(root / "empty.tar.xz", "w:xz"):
+            pass
+        digest = hashlib.sha256((root / "empty.tar.xz").read_bytes()).hexdigest()
+        (root / "empty.tar.xz.sha256").write_text(f"{digest} *empty.tar.xz\n")
         class Handler(http.server.SimpleHTTPRequestHandler):
             # Like GitHub: /redirect/<asset> answers 302 to a signed URL.
             def do_GET(self):
@@ -61,7 +85,9 @@ class Fetch(unittest.TestCase):
                     return
                 super().do_GET()
 
-        handler = lambda *a, **k: Handler(*a, directory=self.dir.name, **k)
+        def handler(*a, **k):
+            return Handler(*a, directory=self.dir.name, **k)
+
         http.server.SimpleHTTPRequestHandler.log_message = lambda *a: None
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -77,6 +103,15 @@ class Fetch(unittest.TestCase):
         self.assertEqual(path.read_bytes(), b"binary")
         self.assertIs(fetch_release(f"{self.base}/dizzi-linux-amd64"), path)
 
+    def test_an_archive_yields_its_dizzi_binary(self):
+        path = fetch_release(f"{self.base}/dizzi-x86_64-unknown-linux-musl.tar.xz")
+        self.assertEqual(path.name, "dizzi")
+        self.assertEqual(path.read_bytes(), b"archived")
+
+    def test_an_archive_without_dizzi_is_refused(self):
+        with self.assertRaisesRegex(RuntimeError, "no dizzi binary in"):
+            fetch_release(f"{self.base}/empty.tar.xz")
+
     def test_a_redirect_to_a_signed_url_still_finds_the_checksum(self):
         path = fetch_release(f"{self.base}/redirect/dizzi-linux-amd64")
         self.assertEqual(path.read_bytes(), b"binary")
@@ -91,7 +126,9 @@ class Fetch(unittest.TestCase):
 class Usage(unittest.TestCase):
     def test_tokens_are_summed_over_every_response_in_every_session(self):
         with tempfile.TemporaryDirectory() as d:
-            entry = lambda u: json.dumps({"type": "assistant", "message": {"usage": u}})
+            def entry(u):
+                return json.dumps({"type": "assistant", "message": {"usage": u}})
+
             Path(d, "a.jsonl").write_text(
                 "\n".join(
                     [

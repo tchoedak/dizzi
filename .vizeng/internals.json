@@ -20,7 +20,8 @@
           "decode host JSON (codec)",
           "forward HostEvent to dizzid",
           "encode Verdict for host",
-          "capture `fb:` prompts as FeedbackNote, block from model"
+          "capture `fb:` prompts as FeedbackNote, block from model",
+          "start dizzid when its socket is unreachable (as CliEntry)"
         ],
         "never": [
           "hold state between invocations",
@@ -31,7 +32,7 @@
           "malformed input -> non-zero exit, never silent allow"
         ],
         "invariants": [
-          "p99 < 50ms excluding daemon work"
+          "p99 < 50ms excluding daemon work and the one call that starts dizzid (bounded at 3s)"
         ],
         "paths": [
           "crates/dizzi-cli/src/hook.rs",
@@ -84,16 +85,19 @@
         "purpose": "`dizzi` commands for humans and agents: status, memory, sleep review, intentions, caution, `dizzi fb`.",
         "does": [
           "render compact output",
-          "require interactive human confirmation for protection-lowering commands (6.6)"
+          "require interactive human confirmation for protection-lowering commands (6.6)",
+          "start dizzid (`dizzi daemon`) when its socket is unreachable, unless DIZZI_AUTOSTART=off; `dizzi status` never starts it"
         ],
         "never": [
           "write stores directly"
         ],
         "fails": [
-          "non-zero exit with one-line reason"
+          "non-zero exit with one-line reason",
+          "dizzid cannot start -> one stderr line naming its log, then as if it were down"
         ],
         "paths": [
-          "crates/dizzi-cli/src/main.rs"
+          "crates/dizzi-cli/src/main.rs",
+          "crates/dizzi-cli/src/autostart.rs"
         ]
       },
       "shape": "box",
@@ -167,7 +171,10 @@
           "construct every Store, Adapter, Source and Orchestrator",
           "listen on 0600 Unix socket",
           "dispatch RPC methods to orchestrators",
-          "start Sources"
+          "start Sources",
+          "hold <home>/dizzid.lock for the process lifetime, before any store or the socket",
+          "start FeedbackDispatchOrchestrator only when config names a `repo`",
+          "report notices (features off, or on without their program) at startup and in ping"
         ],
         "never": [
           "contain domain rules"
@@ -177,10 +184,13 @@
           "process signals"
         ],
         "fails": [
-          "store open/migration failure -> refuse to start, exit non-zero"
+          "store open/migration failure -> refuse to start, exit non-zero",
+          "another dizzid holds the lock -> exit non-zero, \"already running\"",
+          "`repo` set but not a git repo -> refuse to start"
         ],
         "paths": [
-          "crates/dizzid/src/main.rs"
+          "crates/dizzid/src/entry.rs",
+          "crates/dizzi-cli/src/main.rs"
         ]
       },
       "shape": "box",
@@ -1081,7 +1091,7 @@
         "tests": [
           "crates/dizzi-loop/src/header.rs",
           "crates/dizzi-loop/src/agent.rs",
-          "crates/dizzid/tests/run_e2e.rs"
+          "crates/dizzi-cli/tests/run_e2e.rs"
         ],
         "notes": "Built 2026-11-25 without pruning (docs/agent-loop.md section 5): sent as a turn-scoped system message so only the newest copy renders. Ablation: dizzi run --no-header."
       },
@@ -1407,7 +1417,7 @@
         ],
         "tests": [
           "crates/dizzid/src/memory.rs",
-          "crates/dizzid/tests/memory_e2e.rs"
+          "crates/dizzi-cli/tests/memory_e2e.rs"
         ]
       }
     },
@@ -1537,7 +1547,7 @@
           "crates/dizzi-cli/src/eval_review.rs"
         ],
         "tests": [
-          "crates/dizzid/tests/review_e2e.rs"
+          "crates/dizzi-cli/tests/review_e2e.rs"
         ]
       }
     },
@@ -1631,7 +1641,7 @@
           "crates/dizzi-cli/src/later.rs"
         ],
         "tests": [
-          "crates/dizzid/tests/intentions_e2e.rs"
+          "crates/dizzi-cli/tests/intentions_e2e.rs"
         ]
       }
     },
@@ -2535,6 +2545,24 @@
       "to": "mcp-config",
       "rel": "writes",
       "label": "mcp.toml",
+      "arrow": "end"
+    },
+    {
+      "id": "e46",
+      "from": "cli-entry",
+      "to": "dizzid-entry",
+      "rel": "calls",
+      "label": "start when down",
+      "style": "dotted",
+      "arrow": "end"
+    },
+    {
+      "id": "e47",
+      "from": "hook-entry",
+      "to": "dizzid-entry",
+      "rel": "calls",
+      "label": "start when down",
+      "style": "dotted",
       "arrow": "end"
     }
   ]

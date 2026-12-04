@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Builds a static Linux `dizzi` (musl): what a release ships (see
-# .github/workflows/release.yml), and what the benchmark adapter uploads with
+# Builds a static Linux `dizzi` (musl), the same binary a release's
+# `dizzi-<arch>-unknown-linux-musl.tar.xz` carries (built by dist, see
+# dist-workspace.toml), and what the benchmark adapter uploads with
 # `--ak binary_dir=target/linux` to test changes not yet released.
 # Usage: benchmarks/build-linux.sh [arm64|amd64]
 # Output: target/linux/<arch>/dizzi
@@ -14,7 +15,7 @@ docker run --rm --platform "linux/$arch" \
   -e CARGO_TARGET_DIR="/src/target/linux/$arch/build" \
   rust:1-alpine sh -euc '
     apk add --no-cache musl-dev >/dev/null
-    cargo build --release --locked -p dizzi-cli
+    cargo build --release --locked -p dizzi
     cp "$CARGO_TARGET_DIR/release/dizzi" "/src/target/linux/'"$arch"'/dizzi"
   '
 file "$root/target/linux/$arch/dizzi" 2>/dev/null || true

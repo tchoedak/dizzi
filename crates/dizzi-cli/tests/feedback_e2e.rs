@@ -119,7 +119,8 @@ fn setup(fixer_body: &str) -> Env {
 }
 
 fn start(env: &Env) -> (Daemon, DaemonClient) {
-    let child = Command::new(env!("CARGO_BIN_EXE_dizzid"))
+    let child = Command::new(env!("CARGO_BIN_EXE_dizzi"))
+        .arg("daemon")
         .env("DIZZI_HOME", &env.home)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())

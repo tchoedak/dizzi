@@ -1,32 +1,35 @@
 //! DizzidEntry: process main and the single composition root.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 
+use crate::config::Config;
+use crate::episodes::EpisodeService;
+use crate::feedback::dispatch;
+use crate::intentions::{spawn_judge_scheduler, IntentionService};
+use crate::log;
+use crate::memory::MemoryService;
+use crate::notices;
+use crate::review::ReviewService;
+use crate::server::{create_feedback, handle_conn, Ctx};
+use crate::sleep::{spawn_scheduler, SleepService};
+use crate::store::episodes::EpisodeStore;
+use crate::store::feedback::FeedbackStore;
+use crate::store::intentions::IntentionStore;
+use crate::store::memory::MemoryStore;
+use crate::store::reviews::ReviewStore;
+use crate::util::{on_path, private_dir};
 use anyhow::{bail, Context, Result};
 use dizzi_contracts::{paths, NewFeedback};
-use dizzid::config::Config;
-use dizzid::episodes::EpisodeService;
-use dizzid::feedback::dispatch;
-use dizzid::intentions::{spawn_judge_scheduler, IntentionService};
-use dizzid::log;
-use dizzid::memory::MemoryService;
-use dizzid::review::ReviewService;
-use dizzid::server::{create_feedback, handle_conn, Ctx};
-use dizzid::sleep::{spawn_scheduler, SleepService};
-use dizzid::store::episodes::EpisodeStore;
-use dizzid::store::feedback::FeedbackStore;
-use dizzid::store::intentions::IntentionStore;
-use dizzid::store::memory::MemoryStore;
-use dizzid::store::reviews::ReviewStore;
-use dizzid::util::private_dir;
+use rustix::fs::{flock, FlockOperation};
+use rustix::io::Errno;
 
-fn main() -> ExitCode {
+pub fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -39,15 +42,30 @@ fn main() -> ExitCode {
 fn run() -> Result<()> {
     let home = paths::dizzi_home()?;
     private_dir(&home).with_context(|| format!("create {}", home.display()))?;
+    // Held until exit, before any store or the socket is touched: two
+    // dizzids started at once (two hooks auto-starting it) cannot both run.
+    let _lock = hold_lock(&home)?;
     let cfg = Config::load(&home)?;
     cfg.validate()?;
+    let notices = notices::startup(&cfg, on_path);
+    for n in &notices {
+        log!("{n}");
+    }
 
     let store = Arc::new(FeedbackStore::open(&home)?);
     let recovered = dispatch::recover_interrupted(&store)?;
     if recovered > 0 {
         log!("marked {recovered} interrupted note(s) needs-human");
     }
-    let (wake, _dispatcher) = dispatch::spawn(store.clone(), cfg.clone());
+    // Without a repo there is no dispatcher: a wake fails, and the note's
+    // reply says the fixer is off.
+    let (wake, _dispatcher) = match &cfg.repo {
+        Some(repo) => {
+            let (wake, handle) = dispatch::spawn(store.clone(), cfg.clone(), repo.clone());
+            (wake, Some(handle))
+        }
+        None => (mpsc::channel().0, None),
+    };
     let db = home.join("state.db");
     let episode_store = Arc::new(EpisodeStore::open(&db)?);
     let episodes = Arc::new(EpisodeService::new(
@@ -87,7 +105,7 @@ fn run() -> Result<()> {
         store.clone(),
         cfg.memory.clone(),
         home.clone(),
-        cfg.repo.clone(),
+        cfg.repo.clone().unwrap_or_else(|| home.clone()),
         paths::user_home()?,
     ));
     let _scheduler = spawn_scheduler(sleep.clone());
@@ -99,6 +117,7 @@ fn run() -> Result<()> {
         sleep,
         review,
         intentions,
+        notices: Arc::new(notices),
     };
 
     let ingested = ingest_outbox(&home, &ctx)?;
@@ -124,7 +143,9 @@ fn run() -> Result<()> {
     log!(
         "listening on {} (repo {}, fixer {:?}, prediction {:?}, memory {:?}, review {:?}, intentions {:?})",
         sock.display(),
-        cfg.repo.display(),
+        cfg.repo
+            .as_deref()
+            .map_or_else(|| "none, fixer off".into(), |r| r.display().to_string()),
         cfg.fixer,
         cfg.prediction,
         cfg.memory,
@@ -142,6 +163,24 @@ fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// An exclusive lock on `<home>/dizzid.lock`, released when the process
+/// exits however it exits.
+fn hold_lock(home: &Path) -> Result<fs::File> {
+    let path = home.join("dizzid.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(file),
+        Err(Errno::WOULDBLOCK) => bail!("another dizzid is already running for {}", home.display()),
+        Err(e) => Err(e).with_context(|| format!("lock {}", path.display())),
+    }
 }
 
 /// Delivers notes clients saved while dizzid was down. A file that fails to

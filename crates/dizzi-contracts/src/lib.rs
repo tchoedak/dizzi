@@ -142,6 +142,12 @@ pub struct GetFeedback {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Pong {
     pub version: String,
+    /// The daemon's process id.
+    #[serde(default)]
+    pub pid: u32,
+    /// Features the configuration leaves off or unable to run.
+    #[serde(default)]
+    pub notices: Vec<String>,
 }
 
 /// A host session started (Claude Code `SessionStart`).

@@ -28,7 +28,8 @@ impl Drop for Daemon {
 }
 
 fn start(home: &Path) -> (Daemon, DaemonClient) {
-    let child = Command::new(env!("CARGO_BIN_EXE_dizzid"))
+    let child = Command::new(env!("CARGO_BIN_EXE_dizzi"))
+        .arg("daemon")
         .env("DIZZI_HOME", home)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
@@ -44,15 +45,9 @@ fn start(home: &Path) -> (Daemon, DaemonClient) {
     (daemon, client)
 }
 
-/// The `dizzi` binary, built next to dizzid by `cargo test --workspace`.
+/// The `dizzi` binary, built with dizzid as part of this package.
 fn dizzi_bin() -> PathBuf {
-    let p = Path::new(env!("CARGO_BIN_EXE_dizzid")).with_file_name("dizzi");
-    assert!(
-        p.exists(),
-        "{} missing: run cargo test --workspace",
-        p.display()
-    );
-    p
+    PathBuf::from(env!("CARGO_BIN_EXE_dizzi"))
 }
 
 type Seen = Arc<Mutex<Vec<(HashMap<String, String>, Value)>>>;
@@ -212,6 +207,7 @@ EOF"#;
         ),
     ]);
     let out = Command::new(dizzi_bin())
+        .env("DIZZI_AUTOSTART", "off")
         .args(["run", "-p", "add a library with f", "--no-sandbox"])
         .current_dir(&repo)
         .env("DIZZI_HOME", &home)
@@ -346,6 +342,7 @@ fn the_repl_reads_prompts_until_exit_and_runs_without_a_daemon() {
         ),
     ]);
     let mut child = Command::new(dizzi_bin())
+        .env("DIZZI_AUTOSTART", "off")
         .args(["run", "--no-sandbox"])
         .current_dir(tmp.path())
         .env("DIZZI_HOME", &home)
@@ -397,6 +394,7 @@ fn the_repl_starts_a_new_session_and_resumes_the_old_one_in_place() {
         reply("end_turn", json!([{"type": "text", "text": "Two."}])),
     ]);
     let mut child = Command::new(dizzi_bin())
+        .env("DIZZI_AUTOSTART", "off")
         .args(["run", "--no-sandbox", "--no-daemon", "--no-review"])
         .current_dir(tmp.path())
         .env("DIZZI_HOME", &home)
@@ -473,6 +471,7 @@ fn the_bash_tool_does_not_see_the_api_key() {
     ]);
     let key = format!("test-{}", "key");
     let out = Command::new(dizzi_bin())
+        .env("DIZZI_AUTOSTART", "off")
         .args([
             "run",
             "-p",
@@ -514,6 +513,7 @@ fn a_stream_that_breaks_is_sent_again_and_only_the_whole_answer_is_kept() {
     let broken = full[..full.find("message_delta").unwrap()].to_string();
     let (url, seen) = stub(vec![json!({"raw": broken}), answer]);
     let out = Command::new(dizzi_bin())
+        .env("DIZZI_AUTOSTART", "off")
         .args([
             "run",
             "-p",
@@ -581,6 +581,7 @@ fn a_refusal_without_a_server_fallback_is_recovered_on_the_fallback_model() {
     answer["model"] = json!("claude-opus-4-8");
     let (url, seen) = stub(vec![refused, answer]);
     let out = Command::new(dizzi_bin())
+        .env("DIZZI_AUTOSTART", "off")
         .args([
             "run",
             "--no-sandbox",
@@ -659,6 +660,7 @@ fn a_resumed_session_extends_the_last_request_byte_for_byte() {
     ]);
     let dizzi = |args: &[&str]| {
         Command::new(dizzi_bin())
+            .env("DIZZI_AUTOSTART", "off")
             .args(["run", "--no-sandbox", "--no-daemon", "--no-review"])
             .args(args)
             .current_dir(tmp.path())
@@ -751,6 +753,7 @@ fn a_session_past_its_nap_limit_naps_mid_turn_and_resumes_after_the_nap() {
     ]);
     let dizzi = |args: &[&str]| {
         Command::new(dizzi_bin())
+            .env("DIZZI_AUTOSTART", "off")
             .args(["run", "--no-sandbox", "--no-daemon", "--no-review"])
             .args(args)
             .current_dir(tmp.path())
@@ -828,6 +831,7 @@ fn the_humans_own_instructions_and_the_repos_go_in_the_system_prompt() {
         json!([{"type": "text", "text": "ok"}]),
     )]);
     let out = Command::new(dizzi_bin())
+        .env("DIZZI_AUTOSTART", "off")
         .args([
             "run",
             "--no-sandbox",
@@ -899,6 +903,7 @@ fn ctrl_c_interrupts_the_turn_and_the_repl_goes_on() {
         ),
     ]);
     let mut child = Command::new(dizzi_bin())
+        .env("DIZZI_AUTOSTART", "off")
         .args(["run", "--no-sandbox", "--no-daemon"])
         .current_dir(tmp.path())
         .env("DIZZI_HOME", &home)

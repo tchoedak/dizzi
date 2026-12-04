@@ -244,10 +244,18 @@ fn warn_once(home: &Path, session_id: &str) -> Option<String> {
         .and_then(|_| write_private_new(&marker, ""))
         .unwrap_or(true);
     first.then(|| {
-        system_message(
+        let start = if crate::autostart::enabled() {
+            format!(
+                "dizzi could not start it; why is in {}",
+                crate::autostart::log_path(home).display()
+            )
+        } else {
+            "DIZZI_AUTOSTART=off, so start it with `dizzi daemon &`".to_string()
+        };
+        system_message(&format!(
             "dizzi: dizzid is not running, so episodes, predictions and the evidence gate are \
-             off for this session. Start it with `dizzid &` (or its launch agent).",
-        )
+             off for this session; {start}."
+        ))
     })
 }
 

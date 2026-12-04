@@ -7,10 +7,6 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
-[[bin]]
-name = "dizzid"
-path = "src/main.rs"
-
 [dependencies]
 anyhow.workspace = true
 dizzi-contracts.workspace = true
@@ -20,15 +16,12 @@ dizzi-intentions.workspace = true
 dizzi-review.workspace = true
 regex.workspace = true
 rusqlite.workspace = true
+rustix = { workspace = true, features = ["fs"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 toml.workspace = true
 uuid.workspace = true
-
-[dev-dependencies]
-dizzi-client.workspace = true
-dizzi-loop.workspace = true
 
 [lints]
 workspace = true

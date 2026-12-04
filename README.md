@@ -2,7 +2,7 @@
 
 A coding agent for the terminal, built like a mind rather than a context window: it predicts before it acts, won't call a change done without evidence, remembers by place, and keeps its promises across sessions.
 
-The binaries are `dizzi` (the agent) and `dizzid` (its daemon).
+One binary, `dizzi`: the agent, and its daemon dizzid (`dizzi daemon`).
 
 > **Status: early.** The agent works; the mechanisms are hypotheses still being measured. Start with [docs/inspiration.md](docs/inspiration.md).
 
@@ -53,10 +53,12 @@ How to run them, and how close each is to Artificial Analysis's grading: [benchm
 ## Quick start
 
 ```sh
-cargo install --git https://github.com/tchoedak/dizzi --locked dizzi-cli
+curl -LsSf https://github.com/tchoedak/dizzi/releases/latest/download/dizzi-installer.sh | sh
 export ANTHROPIC_API_KEY=...        # billed per token
 cd your-repo && dizzi run           # a REPL; `dizzi run -p "..."` for one prompt
 ```
+
+dizzi starts its daemon, dizzid, the first time it needs it; `dizzi status` says what runs. The installer puts `dizzi` in `~/.local/bin`, on macOS (Apple silicon, Intel) and Linux (x86_64, arm64, any distro). Or `brew install tchoedak/tap/dizzi`, or from source `cargo install --git https://github.com/tchoedak/dizzi --locked dizzi`. Windows: use WSL for now.
 
 Other models: `--model openai:<model>` (key in `~/.dizzi/openai-key`), `--model ollama:qwen3:4b`, or any host in `~/.dizzi/providers.toml`. Design and limits: [docs/agent-loop.md](docs/agent-loop.md).
 

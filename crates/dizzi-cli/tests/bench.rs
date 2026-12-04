@@ -86,6 +86,7 @@ fn git(repo: &Path, args: &[&str]) {
 
 fn dizzi(home: &Path, url: &str, args: &[&str], extra: &[(&str, &str)]) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_dizzi"));
+    c.env("DIZZI_AUTOSTART", "off");
     c.args(args)
         .env("DIZZI_HOME", home)
         .env("CLAUDE_CONFIG_DIR", home)

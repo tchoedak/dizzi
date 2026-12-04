@@ -1,0 +1,33 @@
+[workspace]
+members = ["cargo:."]
+
+# Config for 'dist'. After changing it, run `dist generate` to rewrite
+# .github/workflows/release.yml, and commit both.
+[dist]
+# The preferred dist version to use in CI (Cargo.toml SemVer syntax)
+cargo-dist-version = "0.34.0"
+ci = "github"
+installers = ["shell", "homebrew"]
+# Static musl binaries on Linux run on any distro, and in the benchmark's
+# containers. Windows waits for a non-Unix-socket transport to dizzid.
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-musl",
+]
+# Where the shell installer puts dizzi and dizzid: the first that is set.
+install-path = ["$XDG_BIN_HOME/", "$XDG_DATA_HOME/../bin", "~/.local/bin"]
+install-updater = false
+tap = "tchoedak/homebrew-tap"
+formula = "dizzi"
+publish-jobs = ["homebrew"]
+# A pull request that changes the release builds every target without
+# publishing anything.
+pr-run-mode = "upload"
+
+[dist.github-custom-runners]
+aarch64-unknown-linux-musl = "ubuntu-24.04-arm"
+x86_64-unknown-linux-musl = "ubuntu-latest"
+aarch64-apple-darwin = "macos-14"
+x86_64-apple-darwin = "macos-14"

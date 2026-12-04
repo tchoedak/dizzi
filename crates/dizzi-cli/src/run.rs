@@ -927,6 +927,9 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     // request.
     let effort = effort_label(&*model, &settings, args.effort.is_some())?;
     let harness: Arc<dyn Harness> = if args.daemon {
+        if let Err(e) = crate::autostart::ensure(home) {
+            eprintln!("dizzi: {e:#}");
+        }
         Arc::new(Daemon::new(DaemonClient::new(socket)))
     } else {
         Arc::new(Detached)

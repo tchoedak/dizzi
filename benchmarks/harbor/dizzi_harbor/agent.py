@@ -1,9 +1,11 @@
 """dizzi as a Harbor installed agent.
 
 Install uploads the static Linux binary for the container's `uname -m`
-from a GitHub release (`--ak version=0.0.1`, or the latest release). The
-host downloads it once per job and checks it against the release's sha256,
-so a container needs no curl, package manager or internet access. To test
+from a GitHub release (`--ak version=0.0.3`, or the latest release): the
+`dizzi` inside the release's musl archive, or for releases before dist
+(0.0.1, 0.0.2) the bare binary. The host downloads it once per job and
+checks it against the release's sha256, so a container needs no curl,
+package manager or internet access. To test
 changes not yet released, `--ak binary_dir=target/linux` uploads a local
 build from `benchmarks/build-linux.sh <arch>` instead.
 
@@ -24,10 +26,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import json
 import os
 import re
 import shlex
+import tarfile
 import tempfile
 import urllib.error
 import urllib.request
@@ -48,6 +52,9 @@ INSTALL_DIR = "/installed-agent"
 # Outside /logs, so a key written here never reaches the results.
 DIZZI_HOME = "/installed-agent/dizzi-home"
 ARCHES = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
+TRIPLES = {"amd64": "x86_64-unknown-linux-musl", "arm64": "aarch64-unknown-linux-musl"}
+# Released before dist, as bare `dizzi-linux-<arch>` binaries.
+BARE_RELEASES = {"0.0.1", "0.0.2"}
 
 
 class DizziOptions(InstalledAgentOptions):
@@ -63,10 +70,12 @@ class DizziOptions(InstalledAgentOptions):
 
 def release_url(releases: str, version: str | None, arch: str) -> str:
     """The release asset for `arch`: `version`'s, or the latest release's."""
-    asset = f"dizzi-linux-{arch}"
     if version is None:
-        return f"{releases}/latest/download/{asset}"
-    return f"{releases}/download/v{version.removeprefix('v')}/{asset}"
+        return f"{releases}/latest/download/dizzi-{TRIPLES[arch]}.tar.xz"
+    version = version.removeprefix("v")
+    if version in BARE_RELEASES:
+        return f"{releases}/download/v{version}/dizzi-linux-{arch}"
+    return f"{releases}/download/v{version}/dizzi-{TRIPLES[arch]}.tar.xz"
 
 
 # One download per release asset per job: trials run in one process.
@@ -100,10 +109,23 @@ def fetch_release(url: str) -> Path:
     actual = hashlib.sha256(data).hexdigest()
     if actual != expected:
         raise RuntimeError(f"checksum mismatch for {url}: got {actual}, release says {expected}")
+    if url.endswith(".tar.xz"):
+        data = _dizzi_in(url, data)
     path = Path(tempfile.mkdtemp(prefix="dizzi-release-")) / "dizzi"
     path.write_bytes(data)
     _FETCHED[url] = path
     return path
+
+
+def _dizzi_in(url: str, archive: bytes) -> bytes:
+    """The `dizzi` binary in a dist archive (`dizzi-<triple>/dizzi`)."""
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:xz") as tar:
+        for member in tar.getmembers():
+            if member.isfile() and Path(member.name).name == "dizzi":
+                f = tar.extractfile(member)
+                if f is not None:
+                    return f.read()
+    raise RuntimeError(f"no dizzi binary in {url}")
 
 
 def dizzi_model(harbor_model: str) -> str:

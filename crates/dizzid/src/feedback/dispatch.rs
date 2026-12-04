@@ -63,10 +63,15 @@ pub struct FeedbackDispatchOrchestrator {
 }
 
 /// Starts the dispatcher thread. Send `()` to wake it after new notes arrive.
-pub fn spawn(store: Arc<FeedbackStore>, cfg: Config) -> (Sender<()>, JoinHandle<()>) {
+/// Runs fixers on `repo`, the dizzi checkout from config.
+pub fn spawn(
+    store: Arc<FeedbackStore>,
+    cfg: Config,
+    repo: PathBuf,
+) -> (Sender<()>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
     let d = FeedbackDispatchOrchestrator {
-        git: GitWorktreeAdapter::new(cfg.repo.clone()),
+        git: GitWorktreeAdapter::new(repo),
         store,
         cfg,
     };
@@ -229,7 +234,7 @@ impl FeedbackDispatchOrchestrator {
                 note_id: &lead.id,
                 brief_path: &brief_in_wt,
                 result_path: &result_path,
-                git_dir: &self.cfg.repo.join(".git"),
+                git_dir: &self.git.repo().join(".git"),
             },
         )?;
         let log_path = note_dir.join(FIXER_LOG_FILE);

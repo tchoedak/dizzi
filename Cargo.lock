@@ -200,16 +200,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "dizzi-bench"
-version = "0.0.2"
-dependencies = [
- "dizzi-contracts",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "dizzi-cli"
+name = "dizzi"
 version = "0.0.2"
 dependencies = [
  "anyhow",
@@ -222,12 +213,22 @@ dependencies = [
  "dizzi-intentions",
  "dizzi-loop",
  "dizzi-memory",
+ "dizzid",
  "rustix 1.1.6",
  "serde",
  "serde_json",
  "signal-hook",
  "tempfile",
  "unicode-width",
+]
+
+[[package]]
+name = "dizzi-bench"
+version = "0.0.2"
+dependencies = [
+ "dizzi-contracts",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -314,15 +315,14 @@ name = "dizzid"
 version = "0.0.2"
 dependencies = [
  "anyhow",
- "dizzi-client",
  "dizzi-contracts",
  "dizzi-episodes",
  "dizzi-intentions",
- "dizzi-loop",
  "dizzi-memory",
  "dizzi-review",
  "regex",
  "rusqlite",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "tempfile",
