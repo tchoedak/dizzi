@@ -33,13 +33,19 @@ class Releases(unittest.TestCase):
     def test_a_version_or_the_latest_release(self):
         self.assertEqual(
             release_url(RELEASES, None, "amd64"),
-            f"{RELEASES}/latest/download/dizzi-x86_64-unknown-linux-musl.tar.xz",
+            f"{RELEASES}/latest/download/dizzi-x86_64-unknown-linux-musl.tar.gz",
         )
-        for v in ("0.0.3", "v0.0.3"):
+        for v in ("0.0.4", "v0.0.4"):
             self.assertEqual(
                 release_url(RELEASES, v, "arm64"),
-                f"{RELEASES}/download/v0.0.3/dizzi-aarch64-unknown-linux-musl.tar.xz",
+                f"{RELEASES}/download/v0.0.4/dizzi-aarch64-unknown-linux-musl.tar.gz",
             )
+
+    def test_the_first_dist_release_keeps_its_xz_archives(self):
+        self.assertEqual(
+            release_url(RELEASES, "0.0.3", "arm64"),
+            f"{RELEASES}/download/v0.0.3/dizzi-aarch64-unknown-linux-musl.tar.xz",
+        )
 
     def test_releases_before_dist_keep_their_bare_binaries(self):
         for v in ("0.0.1", "v0.0.2"):
@@ -63,14 +69,15 @@ class Fetch(unittest.TestCase):
         # A dist archive: a top directory with dizzi and docs;
         # dist writes `<sha256> *<name>` checksums.
         triple = "x86_64-unknown-linux-musl"
-        archive = root / f"dizzi-{triple}.tar.xz"
-        with tarfile.open(archive, "w:xz") as tar:
-            for name, data in (("LICENSE", b"l"), ("dizzi", b"archived"), ("README.md", b"r")):
-                info = tarfile.TarInfo(f"dizzi-{triple}/{name}")
-                info.size = len(data)
-                tar.addfile(info, io.BytesIO(data))
-        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-        (root / f"{archive.name}.sha256").write_text(f"{digest} *{archive.name}\n")
+        for ext, mode in ((".tar.gz", "w:gz"), (".tar.xz", "w:xz")):
+            archive = root / f"dizzi-{triple}{ext}"
+            with tarfile.open(archive, mode) as tar:
+                for name, data in (("LICENSE", b"l"), ("dizzi", b"archived"), ("README.md", b"r")):
+                    info = tarfile.TarInfo(f"dizzi-{triple}/{name}")
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            (root / f"{archive.name}.sha256").write_text(f"{digest} *{archive.name}\n")
         with tarfile.open(root / "empty.tar.xz", "w:xz"):
             pass
         digest = hashlib.sha256((root / "empty.tar.xz").read_bytes()).hexdigest()
@@ -104,9 +111,10 @@ class Fetch(unittest.TestCase):
         self.assertIs(fetch_release(f"{self.base}/dizzi-linux-amd64"), path)
 
     def test_an_archive_yields_its_dizzi_binary(self):
-        path = fetch_release(f"{self.base}/dizzi-x86_64-unknown-linux-musl.tar.xz")
-        self.assertEqual(path.name, "dizzi")
-        self.assertEqual(path.read_bytes(), b"archived")
+        for ext in (".tar.gz", ".tar.xz"):
+            path = fetch_release(f"{self.base}/dizzi-x86_64-unknown-linux-musl{ext}")
+            self.assertEqual(path.name, "dizzi")
+            self.assertEqual(path.read_bytes(), b"archived")
 
     def test_an_archive_without_dizzi_is_refused(self):
         with self.assertRaisesRegex(RuntimeError, "no dizzi binary in"):
