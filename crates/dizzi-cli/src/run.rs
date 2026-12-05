@@ -63,6 +63,8 @@ pub struct RunArgs {
     pub mcp: bool,
     /// Print turns as plain lines even at a terminal (`--plain`).
     pub plain: bool,
+    /// Print steps the live box pruned into scrollback (false: `--no-spill`).
+    pub spill: bool,
     /// The color theme (`--theme`); without one, `DIZZI_THEME`, else the
     /// default.
     pub theme: Option<String>,
@@ -973,7 +975,7 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     let mut paint = paint(theme);
     let screen = Screen {
         focus: (std::io::stdout().is_terminal() && !args.plain)
-            .then(|| Focus::new(workspace.live.clone(), paint)),
+            .then(|| Focus::with_spill(workspace.live.clone(), paint, args.spill)),
         tty: None,
         home: home.to_path_buf(),
     };
@@ -1145,9 +1147,10 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     let details = Line::new().push(
         Style::Faint,
         format!(
-            "header {} · gating {} · nap {nap} · web {web} · theme {}",
+            "header {} · gating {} · spill {} · nap {nap} · web {web} · theme {}",
             if args.header { "on" } else { "off" },
             if args.gating { "on" } else { "off" },
+            if args.spill { "on" } else { "off" },
             theme.name,
         ),
     );
