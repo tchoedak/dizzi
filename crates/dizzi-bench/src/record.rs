@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// What is compared. Every `dizzi run` arm runs without dizzid and
 /// without review, and Claude Code runs with dizzi's hooks off, so the arms
@@ -111,6 +112,74 @@ impl Tokens {
     }
 }
 
+/// Dollars per million tokens, for hosts dizzi's built-in prices do not
+/// cover. A Chat Completions model from `~/.dizzi/providers.toml` is priced
+/// here, so a bench budget can be enforced without a change to dizzi-loop.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Price {
+    pub input: f64,
+    pub output: f64,
+    /// Defaults to the input price.
+    pub cache_read: Option<f64>,
+}
+
+/// The cost of one run's tokens at list price; `None` when the model is not
+/// listed, so a run must never read as free. Anthropic's first-party models
+/// (the table `Usage::dollars` prices) are built in, so an API sweep has a
+/// budget before any `prices` entry; a Chat host's own table wins when it
+/// lists the same name.
+pub fn cost_usd(t: &Tokens, model: &str, prices: &BTreeMap<String, Price>) -> Option<f64> {
+    let m = 1_000_000.0;
+    match model {
+        "claude-opus-5-5" => Some(
+            t.input as f64 * 4.0 / m
+                + t.output as f64 * 20.0 / m
+                + t.cache_read as f64 * 0.20 / m
+                + t.cache_write as f64 * 5.0 / m,
+        ),
+        "claude-sonnet-5-5" => Some(
+            t.input as f64 * 2.0 / m
+                + t.output as f64 * 10.0 / m
+                + t.cache_read as f64 * 0.10 / m
+                + t.cache_write as f64 * 2.5 / m,
+        ),
+        "claude-fable-5-2" => Some(
+            t.input as f64 * 8.0 / m
+                + t.output as f64 * 40.0 / m
+                + t.cache_read as f64 * 0.20 / m
+                + t.cache_write as f64 * 10.0 / m,
+        ),
+        _ => {
+            let p = prices.get(model)?;
+            Some(
+                t.input as f64 * p.input / m
+                    + t.output as f64 * p.output / m
+                    + t.cache_read as f64 * p.cache_read.unwrap_or(p.input) / m
+                    + t.cache_write as f64 * p.input / m,
+            )
+        }
+    }
+}
+
+/// `name` as one safe path component under `~/.dizzi/bench/`: no
+/// separators, no `..`, not empty. Names the user controls (a model, a repo
+/// name, a task id) become directory names; one with `../` in it must fail
+/// loudly, never resolve outside the bench root.
+pub fn safe_component(name: &str) -> Result<&str, String> {
+    let bad = |why: &str| Err(format!("{name:?} {why}"));
+    if name.is_empty() {
+        return bad("is empty");
+    }
+    if name == "." || name == ".." {
+        return bad("is a relative path name");
+    }
+    if name.contains(['/', '\\', '\0']) {
+        return bad("holds a path separator");
+    }
+    Ok(name)
+}
+
 /// What a `dizzi run` transcript says a run used.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TranscriptMetrics {
@@ -145,7 +214,7 @@ pub fn transcript_metrics(jsonl: &str) -> Result<TranscriptMetrics, String> {
             Some("assistant") => {
                 m.requests += 1;
                 m.usage.add(Tokens::of(&e["message"]["usage"]));
-                if let Some(model) = e["message"]["model"].as_str() {
+                if let Some(model) = e["message"]["model"].as_str().filter(|s| !s.is_empty()) {
                     m.model = Some(model.to_string());
                 }
             }
@@ -269,5 +338,99 @@ mod tests {
         let failed =
             json!({"type": "result", "subtype": "error_max_turns", "is_error": false}).to_string();
         assert!(claude_metrics(&failed).unwrap().is_error);
+    }
+
+    #[test]
+    fn an_empty_host_model_name_keeps_the_requested_model() {
+        let lines = [
+            json!({"type": "assistant", "message": {"model": "", "content": [],
+                "usage": {"input_tokens": 10, "output_tokens": 5}}}),
+        ];
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let m = transcript_metrics(&text).unwrap();
+        assert_eq!((m.requests, m.model.as_deref()), (1, None));
+    }
+
+    #[test]
+    fn tokens_are_priced_for_built_in_and_listed_models_only() {
+        let mut prices = BTreeMap::new();
+        prices.insert(
+            "glm-5.3-flash".to_string(),
+            Price {
+                input: 0.15,
+                output: 0.50,
+                cache_read: Some(0.03),
+            },
+        );
+        let t = Tokens {
+            input: 100_000,
+            output: 10_000,
+            cache_read: 1_000_000,
+            cache_write: 0,
+        };
+        // Anthropic's built-in table.
+        let opus = cost_usd(&t, "claude-opus-5-5", &prices).unwrap();
+        assert!(
+            (opus - (0.10 * 4.0 + 10.0 * 20.0 / 1000.0 + 0.20)).abs() < 1e-9,
+            "{opus}"
+        );
+        // A listed Chat host's own prices.
+        let glm = cost_usd(&t, "glm-5.3-flash", &prices).unwrap();
+        assert!(
+            (glm - (0.10 * 0.15 + 10.0 * 0.50 / 1000.0 + 0.03)).abs() < 1e-9,
+            "{glm}"
+        );
+        // An unlisted model never reads as free.
+        assert_eq!(cost_usd(&t, "mystery", &prices), None);
+        // A listed model with no cache price pays the input price there.
+        prices.insert(
+            "listed".to_string(),
+            Price {
+                input: 1.0,
+                output: 2.0,
+                cache_read: None,
+            },
+        );
+        let cheap = cost_usd(&Tokens::default(), "listed", &prices).unwrap();
+        assert_eq!(cheap, 0.0);
+    }
+
+    #[test]
+    fn first_party_anthropic_models_are_priced_without_a_table() {
+        let t = Tokens {
+            input: 100_000,
+            output: 10_000,
+            cache_read: 1_000_000,
+            cache_write: 0,
+        };
+        let empty = BTreeMap::new();
+        let sonnet = cost_usd(&t, "claude-sonnet-5-5", &empty).unwrap();
+        assert!(
+            (sonnet - (0.10 * 2.0 + 10.0 * 10.0 / 1000.0 + 0.10)).abs() < 1e-9,
+            "{sonnet}"
+        );
+        let fable = cost_usd(&t, "claude-fable-5-2", &empty).unwrap();
+        assert!(
+            (fable - (0.10 * 8.0 + 10.0 * 40.0 / 1000.0 + 0.20)).abs() < 1e-9,
+            "{fable}"
+        );
+        // An unlisted model still never reads as free.
+        assert_eq!(cost_usd(&t, "claude-haiku-9-9", &empty), None);
+    }
+
+    #[test]
+    fn user_names_as_paths_reject_separators_and_relative_names() {
+        assert_eq!(safe_component("claude-opus-5-5"), Ok("claude-opus-5-5"));
+        assert_eq!(
+            safe_component("ollama:glm-5.3-flash"),
+            Ok("ollama:glm-5.3-flash")
+        );
+        assert!(safe_component("../victim").is_err());
+        assert!(safe_component("/victim").is_err());
+        assert!(safe_component("..").is_err());
+        assert!(safe_component(".").is_err());
+        assert!(safe_component("").is_err());
+        assert!(safe_component("a/b").is_err());
+        assert!(safe_component("a\\b").is_err());
     }
 }
