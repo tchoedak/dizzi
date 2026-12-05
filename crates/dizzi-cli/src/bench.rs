@@ -260,6 +260,9 @@ pub fn mine(b: &Bench, a: &MineArgs) -> Result<()> {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "repo".into())
     });
+    let name = record::safe_component(&name)
+        .map_err(|e| anyhow!("{e}"))?
+        .to_string();
     let clone = b.clone_dir(&name);
     if clone.exists() {
         git(&clone, &["fetch", "-q", "origin"])?;
@@ -380,7 +383,8 @@ fn changed(clone: &Path, base: &str, commit: &str) -> Result<Vec<Changed>> {
 
 /// The suite must fail at the task's start and pass at the commit twice.
 fn screen(b: &Bench, clone: &Path, t: &Task) -> Result<()> {
-    let dir = b.root.join("work").join(format!("screen-{}", t.id));
+    let task_id = record::safe_component(&t.id).map_err(|e| anyhow!("{e}"))?;
+    let dir = b.root.join("work").join(format!("screen-{task_id}"));
     let w = Workspace::start(clone, &dir, t)?;
     let before = suite(&w.dir, &t.test_cmd)?;
     if before.timed_out {
@@ -598,6 +602,10 @@ impl Shared {
 /// outermost so a budget stop leaves the arms balanced.
 pub fn run(b: &Bench, a: RunArgs) -> Result<()> {
     let mut a = a;
+    // The model names directories under the bench root before any task is
+    // loaded or any run starts, so a value with a path in it is refused
+    // here, not after runs may have already gone out.
+    record::safe_component(&a.model).map_err(|e| anyhow!("{e}"))?;
     let mut tasks = load_tasks(b, a.repo.as_deref())?;
     if !a.tasks.is_empty() {
         tasks.retain(|t| a.tasks.contains(&t.id));
@@ -786,13 +794,19 @@ pub fn run(b: &Bench, a: RunArgs) -> Result<()> {
 }
 
 fn run_one(b: &Bench, a: &RunArgs, t: &Task, arm: Arm, rep: u32) -> Result<RunRecord> {
-    let name = format!("{}-{}-{rep}", t.id, arm.as_str());
-    let out_dir = b.root.join("runs").join(format!("{}-{name}", a.model));
+    // Every name here is user input (a model, a repo, a task id): one with
+    // a separator or `..` would send `remove_dir_all` outside the bench
+    // root, so each is checked before it names a directory.
+    let model = record::safe_component(&a.model).map_err(|e| anyhow!("{e}"))?;
+    let repo = record::safe_component(&t.repo).map_err(|e| anyhow!("{e}"))?;
+    let task_id = record::safe_component(&t.id).map_err(|e| anyhow!("{e}"))?;
+    let name = format!("{}-{}-{rep}", task_id, arm.as_str());
+    let out_dir = b.root.join("runs").join(format!("{}-{name}", model));
     if out_dir.exists() {
         fs::remove_dir_all(&out_dir)?;
     }
     fs::create_dir_all(&out_dir)?;
-    let w = Workspace::start(&b.clone_dir(&t.repo), &b.root.join("work").join(&name), t)?;
+    let w = Workspace::start(&b.clone_dir(repo), &b.root.join("work").join(&name), t)?;
     let prompt = task::prompt(t);
     let mut rec = RunRecord {
         task: t.id.clone(),
@@ -814,9 +828,21 @@ fn run_one(b: &Bench, a: &RunArgs, t: &Task, arm: Arm, rep: u32) -> Result<RunRe
             let home = out_dir.join("home");
             fs::create_dir_all(&home)?;
             if let Some(chat) = &a.chat {
+                let chat_name = record::safe_component(&chat.name).map_err(|e| anyhow!("{e}"))?;
                 fs::write(home.join(providers::FILE), &chat.config_toml)?;
                 if let Some(k) = &chat.key {
-                    fs::write(home.join(format!("{}-key", chat.name)), format!("{k}\n"))?;
+                    // A credential in a run directory: only its owner may
+                    // read it, as providers.rs writes the real one.
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let path = home.join(format!("{}-key", chat_name));
+                    let mut f = OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(&path)?;
+                    f.write_all(format!("{k}\n").as_bytes())?;
+                    f.flush()?;
                 }
             }
             let mut c = Command::new(&a.dizzi_bin);
