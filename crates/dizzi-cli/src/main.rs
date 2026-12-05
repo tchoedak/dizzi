@@ -119,6 +119,10 @@ enum Cmd {
         /// ablation).
         #[arg(long)]
         no_gating: bool,
+        /// Drop the steps the live box prunes instead of printing them into
+        /// scrollback (the spill's ablation).
+        #[arg(long)]
+        no_spill: bool,
         /// Nap when the context reaches this many tokens: the model writes a
         /// checkpoint and the conversation starts over from it.
         #[arg(long, value_name = "TOKENS", default_value_t = dizzi_loop::nap::DEFAULT_NAP_AT)]
@@ -451,6 +455,7 @@ fn main() -> ExitCode {
             no_nap,
             no_web,
             no_mcp,
+            no_spill,
             plain,
             theme,
         } => run_agent(run::RunArgs {
@@ -467,6 +472,7 @@ fn main() -> ExitCode {
             nap_at: (!no_nap).then_some(nap_at),
             web: !no_web,
             mcp: !no_mcp,
+            spill: !no_spill,
             plain,
             theme,
         }),

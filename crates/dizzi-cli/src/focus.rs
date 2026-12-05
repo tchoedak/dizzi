@@ -493,8 +493,15 @@ fn tail_rows(rows: usize) -> (usize, usize) {
     ((rows / 4).clamp(3, 12), (rows / 8).clamp(2, 6))
 }
 
-/// The live box for `turn`, `width` columns wide at most and `rows` high.
-pub fn frame(turn: &Turn, live: &str, now: Instant, width: usize, rows: usize) -> Vec<Line> {
+/// The live box for `turn`, `width` columns wide at most and `rows` high,
+/// with the index of the step its window starts at (0 when none dropped).
+pub fn frame(
+    turn: &Turn,
+    live: &str,
+    now: Instant,
+    width: usize,
+    rows: usize,
+) -> (Vec<Line>, usize) {
     let box_w = width.saturating_sub(1).clamp(24, 110);
     let inner = box_w - 4;
     let mut tail: Vec<Line> = Vec::new();
@@ -548,6 +555,7 @@ pub fn frame(turn: &Turn, live: &str, now: Instant, width: usize, rows: usize) -
         shown
     };
     let hidden = turn.steps.len() - shown;
+    let first = turn.steps.len() - shown;
     if hidden > 0 {
         body.push(Line::new().push(Style::Faint, format!("… {hidden} earlier")));
     }
@@ -590,6 +598,39 @@ pub fn frame(turn: &Turn, live: &str, now: Instant, width: usize, rows: usize) -
         );
     }
     out.push(Line::new().push(Style::Faint, format!("╰{}╯", "─".repeat(box_w - 2))));
+    (out, first)
+}
+
+/// The lines to print once for steps `from..to` of `turn`, in the order
+/// they ran, fitted to `width` columns: what the box pruned, so scrollback
+/// keeps a turn's whole path. A still running step prints cut short, at
+/// its last duration. Notes are skipped; they print after the turn.
+pub fn spill_rows(turn: &Turn, from: usize, to: usize, width: usize, now: Instant) -> Vec<Line> {
+    let width = width.max(1);
+    let end = to.min(turn.steps.len());
+    let mut out = Vec::new();
+    for s in &turn.steps[from.min(end)..end] {
+        if s.mark == Mark::Note {
+            continue;
+        }
+        let l = match s.mark {
+            // The step left the box while still running (an interrupt): no
+            // spinner, its mark says it was cut short.
+            Mark::Running => {
+                let took = now.saturating_duration_since(s.started);
+                Line::new()
+                    .push(Style::Yellow, "!")
+                    .push(Style::Plain, " ")
+                    .push(Style::Plain, s.text.clone())
+                    .push(Style::Plain, "  ")
+                    .push(Style::Faint, duration(took))
+            }
+            _ => step_line(s, now, width),
+        };
+        // One row per spilled step: too long for the width is cut, not
+        // wrapped, so the count of steps and rows stays in step.
+        out.push(l.fit(width));
+    }
     out
 }
 
@@ -975,6 +1016,10 @@ struct Inner {
     turn: Option<Turn>,
     /// The width of each row drawn, to move back over them.
     drawn: Vec<usize>,
+    /// Steps of the turn printed below the last spill (its upper bound).
+    spilled_to: usize,
+    /// Whether pruned steps print at all (`--no-spill` turns it off).
+    spill_on: bool,
     live: Live,
     paint: Option<Palette>,
 }
@@ -1008,16 +1053,41 @@ impl Inner {
             return;
         };
         let (width, height) = size();
-        let lines = frame(
+        let (lines, first) = frame(
             turn,
             &self.live.text(),
             Instant::now(),
             width,
             box_rows(height),
         );
+        // Steps the box pruned print once, so scrollback keeps the turn's
+        // whole path; skipping it (`--no-spill`, the ablation) leaves the
+        // box as it was. The rows go between the blanked frame and the new
+        // one, in the same synchronized write: the erase puts the cursor at
+        // the old frame's top, the spill fills from there, and the frame
+        // draws below the spill. As the frame regrows it pushes the spilled
+        // rows up into scrollback; the frame's own erase never reaches them.
+        let spill: Vec<String> = if self.spill_on && first > self.spilled_to {
+            let to = first.max(self.spilled_to);
+            let rows = spill_rows(
+                turn,
+                self.spilled_to,
+                to,
+                width.saturating_sub(1),
+                Instant::now(),
+            );
+            self.spilled_to = to;
+            rows.iter().map(|l| l.render(self.paint)).collect()
+        } else {
+            Vec::new()
+        };
         // One write, inside synchronized output where the terminal has it.
         let mut s = String::from("\x1b[?2026h");
         self.erase(&mut s, width);
+        for l in &spill {
+            s.push_str(l);
+            s.push_str("\r\n");
+        }
         for l in &lines {
             s.push_str(&l.render(self.paint));
             s.push_str("\r\n");
@@ -1031,10 +1101,14 @@ impl Inner {
 }
 
 impl Focus {
-    pub fn new(live: Live, paint: Option<Palette>) -> Self {
+    /// A focus that prints its pruned steps unless `spill` is off
+    /// (`--no-spill`).
+    pub fn with_spill(live: Live, paint: Option<Palette>, spill: bool) -> Self {
         let f = Focus(Arc::new(Mutex::new(Inner {
             turn: None,
             drawn: Vec::new(),
+            spilled_to: 0,
+            spill_on: spill,
             live,
             paint,
         })));
@@ -1066,6 +1140,7 @@ impl Focus {
         if let Ok(mut i) = self.0.lock() {
             i.turn = Some(Turn::new(Instant::now()));
             i.drawn.clear();
+            i.spilled_to = 0;
             let mut out = io::stdout().lock();
             let _ = out.write_all(b"\x1b[?25l");
             drop(out);
@@ -1215,13 +1290,15 @@ mod tests {
         let t0 = Instant::now();
         let t = turn_at(t0);
         assert_eq!(t.calls(), 3);
-        let f = text(&frame(
+        let (fl, first) = frame(
             &t,
             "tests/test_orders.py ....\n\ncollecting 36 of 38\n",
             t0 + Duration::from_millis(3000),
             60,
             20,
-        ));
+        );
+        let f = text(&fl);
+        assert_eq!(first, 0);
         let want = [
             "╭─ [o_o] now ──────────────────────────── 3 steps · 3.0s ─╮",
             "│ » I'll read the file first.                             │",
@@ -1249,8 +1326,11 @@ mod tests {
         let t = turn_at(t0);
         let out: String = (0..40).map(|i| format!("line {i}\n")).collect();
         let now = t0 + Duration::from_millis(3000);
-        let short = text(&frame(&t, &out, now, 60, box_rows(24)));
-        let tall = text(&frame(&t, &out, now, 60, box_rows(60)));
+        let (fl_s, first_s) = frame(&t, &out, now, 60, box_rows(24));
+        let (fl_t, first_t) = frame(&t, &out, now, 60, box_rows(60));
+        let short = text(&fl_s);
+        let tall = text(&fl_t);
+        assert_eq!((first_s, first_t), (0, 0));
         let tail = |f: &[String]| f.iter().filter(|l| l.contains("line ")).count();
         assert_eq!((tail(&short), tail(&tall)), (4, 10));
         assert!(short.len() <= 22 && tall.len() <= 58);
@@ -1278,7 +1358,9 @@ mod tests {
             );
         }
         t.apply(Event::Text("Writing the answer now".into()), t0);
-        let f = text(&frame(&t, "", t0, 50, 10));
+        let (fl, first) = frame(&t, "", t0, 50, 10);
+        let f = text(&fl);
+        assert_eq!(first, 25, "the window names its first step");
         assert_eq!(f.len(), 10, "\n{}", f.join("\n"));
         assert!(f[1].contains("… 25 earlier"), "{}", f[1]);
         assert!(
@@ -1287,6 +1369,71 @@ mod tests {
             f[6]
         );
         assert!(f[7].contains("Writing the answer now"), "{}", f[7]);
+    }
+
+    #[test]
+    fn steps_the_box_prunes_spill_once_in_order() {
+        let t0 = Instant::now();
+        let mut t = Turn::new(t0);
+        for i in 0..30 {
+            t.apply(
+                Event::ToolStart {
+                    name: "read_file".into(),
+                    label: format!("f{i}.rs"),
+                },
+                t0,
+            );
+            t.apply(
+                Event::ToolEnd {
+                    ok: i % 2 == 0,
+                    summary: String::new(),
+                    error: Some("no such file".into()),
+                },
+                t0,
+            );
+            if i == 4 {
+                t.apply(Event::Note("dizzi gate: no check ran".into()), t0);
+            }
+        }
+        // The first 25 leave the box: 24 tool steps (one index is the
+        // note, which is not spilled; it prints after the turn anyway).
+        let rows = spill_rows(&t, 0, 25, 50, t0);
+        assert_eq!(rows.len(), 24, "one step in the range is a note");
+        let f = text(&rows);
+        assert!(f[0].contains("✓ read_file f0.rs"), "{}", f[0]);
+        assert!(f[1].contains("✗ read_file f1.rs"), "{}", f[1]);
+        assert!(f.last().unwrap().contains("f23"), "{}", f.last().unwrap());
+        assert!(rows.iter().all(|l| l.width() <= 50), "{:?}", f);
+        assert!(!f.iter().any(|l| l.contains("dizzi gate")));
+        // The next three spill the same way, and a range nothing left in is
+        // nothing to print.
+        let more = spill_rows(&t, 25, 28, 50, t0);
+        assert_eq!(more.len(), 3);
+        // Step index 25 is f24 (the note took one slot).
+        assert!(text(&more)[0].contains("f24"), "{}", text(&more)[0]);
+        assert_eq!(
+            spill_rows(&t, 25, 25, 50, t0),
+            Vec::<Line>::new(),
+            "nothing between equal bounds"
+        );
+    }
+
+    #[test]
+    fn a_still_running_step_spills_as_cut_short() {
+        let t0 = Instant::now();
+        let mut t = Turn::new(t0);
+        t.apply(
+            Event::ToolStart {
+                name: "bash".into(),
+                label: "sleep 30".into(),
+            },
+            t0,
+        );
+        let rows = spill_rows(&t, 0, 1, 50, t0 + Duration::from_millis(1500));
+        let f = text(&rows);
+        assert_eq!(f.len(), 1);
+        assert!(f[0].contains("! bash sleep 30"), "{}", f[0]);
+        assert!(f[0].contains("1.5s"), "{}", f[0]);
     }
 
     #[test]
@@ -1537,7 +1684,9 @@ mod tests {
         t.apply(Event::Text("Done.".into()), t0);
         t.apply(Event::Note("dizzi gate: no check ran".into()), t0);
         assert_eq!(t.notes, ["dizzi gate: no check ran"]);
-        let f = text(&frame(&t, "", t0, 60, 20));
+        let (fl, first) = frame(&t, "", t0, 60, 20);
+        let f = text(&fl);
+        assert_eq!(first, 0);
         assert!(f[1].contains("» Done."), "{}", f[1]);
         assert!(f[2].contains("! dizzi gate: no check ran"), "{}", f[2]);
         let s = summary_line(&Summary {
