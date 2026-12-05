@@ -488,6 +488,9 @@ fn bench_mines_screens_runs_scores_and_reports() {
         ),
     )
     .unwrap();
+    // The host's key lives in its own file (never the TOML), so the sweep
+    // seeds each run home with it.
+    fs::write(home.join("ollama-key"), "test-stub-key\n").unwrap();
     let out = dizzi(
         &home,
         &chat_url,
@@ -502,6 +505,28 @@ fn bench_mines_screens_runs_scores_and_reports() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // The run's seeded key is private, like the real key file: the run dir
+    // is other-readable where its key never is.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let run_home = home
+            .join("bench/runs")
+            .read_dir()
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("ollama:"))
+            })
+            .unwrap()
+            .join("home");
+        let mode = fs::metadata(run_home.join("ollama-key"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "the run's key file mode");
+    }
     let results2: Vec<Value> = fs::read_to_string(&results_path)
         .unwrap()
         .lines()
@@ -569,4 +594,33 @@ fn bench_mines_screens_runs_scores_and_reports() {
         md.contains("| no-gating | 1 | -100 pts | -0.004 $ |"),
         "{md}"
     );
+}
+
+#[test]
+fn a_model_or_task_name_with_a_path_in_it_is_refused_before_any_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    // An existing directory outside the bench root, so a traversal would
+    // delete it: the refusal, not the deletion, is what the test asks for.
+    let victim = tmp.path().join("victim");
+    fs::create_dir_all(&victim).unwrap();
+    let url = stub(vec![]);
+    let mut run_args: Vec<String> = ["bench", "run", "--arms", "full", "--repeats", "1"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    run_args.push("--no-sandbox".into());
+    // `--model ../../victim` is two dirs up of the bench root; the path
+    // form is refused before any run starts.
+    run_args.push("--model".into());
+    run_args.push("../victim".into());
+    let out = dizzi(&home, &url, &run_args, &[]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "the traversal ran: {err}");
+    assert!(
+        err.contains("holds a path separator") || err.contains("is a relative path name"),
+        "{err}"
+    );
+    assert!(victim.exists(), "the outside directory was removed");
 }

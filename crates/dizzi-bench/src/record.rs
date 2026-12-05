@@ -125,7 +125,10 @@ pub struct Price {
 }
 
 /// The cost of one run's tokens at list price; `None` when the model is not
-/// listed, so a run must never read as free.
+/// listed, so a run must never read as free. Anthropic's first-party models
+/// (the table `Usage::dollars` prices) are built in, so an API sweep has a
+/// budget before any `prices` entry; a Chat host's own table wins when it
+/// lists the same name.
 pub fn cost_usd(t: &Tokens, model: &str, prices: &BTreeMap<String, Price>) -> Option<f64> {
     let m = 1_000_000.0;
     match model {
@@ -134,6 +137,18 @@ pub fn cost_usd(t: &Tokens, model: &str, prices: &BTreeMap<String, Price>) -> Op
                 + t.output as f64 * 20.0 / m
                 + t.cache_read as f64 * 0.20 / m
                 + t.cache_write as f64 * 5.0 / m,
+        ),
+        "claude-sonnet-5-5" => Some(
+            t.input as f64 * 2.0 / m
+                + t.output as f64 * 10.0 / m
+                + t.cache_read as f64 * 0.10 / m
+                + t.cache_write as f64 * 2.5 / m,
+        ),
+        "claude-fable-5-2" => Some(
+            t.input as f64 * 8.0 / m
+                + t.output as f64 * 40.0 / m
+                + t.cache_read as f64 * 0.20 / m
+                + t.cache_write as f64 * 10.0 / m,
         ),
         _ => {
             let p = prices.get(model)?;
@@ -145,6 +160,24 @@ pub fn cost_usd(t: &Tokens, model: &str, prices: &BTreeMap<String, Price>) -> Op
             )
         }
     }
+}
+
+/// `name` as one safe path component under `~/.dizzi/bench/`: no
+/// separators, no `..`, not empty. Names the user controls (a model, a repo
+/// name, a task id) become directory names; one with `../` in it must fail
+/// loudly, never resolve outside the bench root.
+pub fn safe_component(name: &str) -> Result<&str, String> {
+    let bad = |why: &str| Err(format!("{name:?} {why}"));
+    if name.is_empty() {
+        return bad("is empty");
+    }
+    if name == "." || name == ".." {
+        return bad("is a relative path name");
+    }
+    if name.contains(['/', '\\', '\0']) {
+        return bad("holds a path separator");
+    }
+    Ok(name)
 }
 
 /// What a `dizzi run` transcript says a run used.
@@ -360,5 +393,44 @@ mod tests {
         );
         let cheap = cost_usd(&Tokens::default(), "listed", &prices).unwrap();
         assert_eq!(cheap, 0.0);
+    }
+
+    #[test]
+    fn first_party_anthropic_models_are_priced_without_a_table() {
+        let t = Tokens {
+            input: 100_000,
+            output: 10_000,
+            cache_read: 1_000_000,
+            cache_write: 0,
+        };
+        let empty = BTreeMap::new();
+        let sonnet = cost_usd(&t, "claude-sonnet-5-5", &empty).unwrap();
+        assert!(
+            (sonnet - (0.10 * 2.0 + 10.0 * 10.0 / 1000.0 + 0.10)).abs() < 1e-9,
+            "{sonnet}"
+        );
+        let fable = cost_usd(&t, "claude-fable-5-2", &empty).unwrap();
+        assert!(
+            (fable - (0.10 * 8.0 + 10.0 * 40.0 / 1000.0 + 0.20)).abs() < 1e-9,
+            "{fable}"
+        );
+        // An unlisted model still never reads as free.
+        assert_eq!(cost_usd(&t, "claude-haiku-9-9", &empty), None);
+    }
+
+    #[test]
+    fn user_names_as_paths_reject_separators_and_relative_names() {
+        assert_eq!(safe_component("claude-opus-5-5"), Ok("claude-opus-5-5"));
+        assert_eq!(
+            safe_component("ollama:glm-5.3-flash"),
+            Ok("ollama:glm-5.3-flash")
+        );
+        assert!(safe_component("../victim").is_err());
+        assert!(safe_component("/victim").is_err());
+        assert!(safe_component("..").is_err());
+        assert!(safe_component(".").is_err());
+        assert!(safe_component("").is_err());
+        assert!(safe_component("a/b").is_err());
+        assert!(safe_component("a\\b").is_err());
     }
 }
