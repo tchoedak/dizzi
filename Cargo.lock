@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "dizzi"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "anyhow",
  "clap",
@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "dizzi-bench"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "dizzi-contracts",
  "serde",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "dizzi-client"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "dizzi-contracts",
  "serde",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "dizzi-contracts"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "dizzi-episodes"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "dizzi-contracts",
  "regex",
@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "dizzi-intentions"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "dizzi-contracts",
  "dizzi-memory",
@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "dizzi-loop"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "anyhow",
  "base64",
@@ -293,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "dizzi-memory"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "dizzi-contracts",
  "dizzi-episodes",
@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "dizzi-review"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "dizzi-contracts",
  "dizzi-episodes",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "dizzid"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "anyhow",
  "dizzi-contracts",
