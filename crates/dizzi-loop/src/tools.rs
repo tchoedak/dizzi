@@ -706,6 +706,19 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_sandbox_lets_commands_write_only_inside_the_workspace() {
+        // A nested sandbox (as when dizzi itself runs these tests) forbids
+        // sandbox-exec. These tests need it runnable, so they skip here
+        // rather than fail on the environment.
+        let probe = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", "(version 1)(allow default)", "true"])
+            .output();
+        match probe {
+            Ok(o) if o.status.success() => {}
+            _ => {
+                eprintln!("skipped: /usr/bin/sandbox-exec cannot run in a nested sandbox");
+                return;
+            }
+        }
         let (_dir, w) = ws(true);
         let inside = w.run(
             "bash",
@@ -730,6 +743,19 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_sandbox_cannot_read_dizzi_credentials() {
+        // sandbox-exec is refused inside a nested sandbox (as when dizzi
+        // runs its own tests); these assertions need it runnable, so the
+        // test skips here rather than fail on the environment.
+        let probe = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", "(version 1)(allow default)", "true"])
+            .output();
+        match probe {
+            Ok(o) if o.status.success() => {}
+            _ => {
+                eprintln!("skipped: /usr/bin/sandbox-exec cannot run in a nested sandbox");
+                return;
+            }
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         // A dot in the path must not match any character.
