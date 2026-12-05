@@ -15,7 +15,56 @@ import tarfile
 import threading
 
 from dizzi_harbor import agent
-from dizzi_harbor.agent import RELEASES, cost_of, dizzi_model, fetch_release, release_url, usage_of
+from dizzi_harbor.agent import (
+    RELEASES,
+    cost_of,
+    dizzi_model,
+    fetch_release,
+    is_ollama_model,
+    ollama_providers_toml,
+    release_url,
+    usage_of,
+)
+
+
+class OllamaProvider(unittest.TestCase):
+    """A containerized dizzi reaches the host's Ollama daemon through
+    Docker's name for it, so `ollama/<model>` works there as it does on the
+    host (the daemon holds the cloud sign-in; the container needs no key)."""
+
+    def test_ollama_models_are_the_only_ones_with_a_toml(self):
+        self.assertTrue(is_ollama_model("ollama/glm-5.3-flash:cloud"))
+        self.assertTrue(is_ollama_model("ollama/qwen3:4b"))
+        self.assertFalse(is_ollama_model("anthropic/claude-opus-5-5"))
+        self.assertFalse(is_ollama_model("openai/gpt-6"))
+        self.assertFalse(is_ollama_model(None))
+
+    def test_the_toml_points_at_the_host_daemon_and_is_not_free(self):
+        self.assertEqual(
+            ollama_providers_toml(),
+            '[ollama]\nbase_url = "http://host.docker.internal:11434/v1"\n'
+            "free = false\nreasoning_effort = true\neffort_above_high = true\n",
+        )
+
+    def test_the_base_url_can_be_overridden(self):
+        import os
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {"DIZZI_OLLAMA_BASE_URL": "http://h:9944/v1"}):
+            self.assertIn('base_url = "http://h:9944/v1"', ollama_providers_toml())
+
+    def test_an_override_with_toml_syntax_stays_a_string(self):
+        import os
+        from unittest import mock
+        import tomllib
+
+        for hostile in (
+            'http://h"bad', "http://h\\bad", "http://h\nbad", "http://h\tbad",
+        ):
+            with mock.patch.dict(os.environ, {"DIZZI_OLLAMA_BASE_URL": hostile}):
+                toml_text = ollama_providers_toml()
+                parsed = tomllib.loads(toml_text)
+                self.assertEqual(parsed["ollama"]["base_url"], hostile, toml_text)
 
 
 class ModelNames(unittest.TestCase):

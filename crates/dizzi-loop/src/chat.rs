@@ -153,10 +153,9 @@ pub fn body(r: &Request, effort: Option<&str>) -> Result<Value> {
 /// has low, medium and high.
 pub fn effort(e: Effort) -> Result<&'static str> {
     match e {
-        Effort::Low | Effort::Medium | Effort::High => Ok(e.as_str()),
-        Effort::Xhigh | Effort::Max => {
-            bail!("Chat Completions has no effort above high, so {e} cannot be sent")
-        }
+        // OpenAI's Chat Completions names these; hosts behind it forward
+        // them or refuse per model (Ollama cloud forwards `max`).
+        Effort::Low | Effort::Medium | Effort::High | Effort::Xhigh | Effort::Max => Ok(e.as_str()),
     }
 }
 
@@ -365,6 +364,14 @@ impl Model for Chat {
 
     fn effort(&self, e: Effort) -> Result<Option<&'static str>> {
         if self.config.reasoning_effort {
+            if matches!(e, Effort::Xhigh | Effort::Max) && !self.config.effort_above_high {
+                bail!(
+                    "{} does not say it takes effort above high: set effort_above_high = true \
+                     under [{}] in ~/.dizzi/providers.toml, or run at high",
+                    self.name,
+                    self.name
+                );
+            }
             effort(e).map(Some)
         } else {
             Ok(None)
@@ -555,6 +562,23 @@ mod tests {
         assert_eq!(f["function"]["parameters"]["type"], "object");
         assert_eq!(body(&r, Some("low")).unwrap()["reasoning_effort"], "low");
         assert_eq!(effort(Effort::Medium).unwrap(), "medium");
-        assert!(effort(Effort::Max).is_err());
+        // Above high an OpenAI-shaped gateway refuses, so it stays refused
+        // unless the host opted into forwarding those levels.
+        // Pure `effort` now maps every level; the host gate above decides.
+        assert_eq!(effort(Effort::Max).unwrap(), "max");
+        let ollama = crate::providers::resolve(
+            "h",
+            Some(
+                &crate::providers::parse(
+                    "[h]\nbase_url = \"http://x/v1\"\nreasoning_effort = true\neffort_above_high = true\n",
+                )
+                .unwrap()["h"],
+            ),
+            None,
+        )
+        .unwrap();
+        let c = Chat::new("ollama", ollama);
+        assert_eq!(c.effort(Effort::Max).unwrap().unwrap(), "max");
+        assert_eq!(c.effort(Effort::Xhigh).unwrap().unwrap(), "xhigh");
     }
 }

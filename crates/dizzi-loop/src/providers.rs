@@ -41,6 +41,9 @@ const OPENAI_URL: &str = "https://api.openai.com/v1";
 pub struct Entry {
     pub base_url: Option<String>,
     pub reasoning_effort: Option<bool>,
+    /// Forward `xhigh` and `max` reasoning levels too. Off by default:
+    /// gateways refuse them.
+    pub effort_above_high: Option<bool>,
     /// Every model is free (a host on this machine).
     pub free: Option<bool>,
     #[serde(default)]
@@ -54,6 +57,10 @@ pub struct HostConfig {
     /// Send `--effort` as `reasoning_effort`. Off by default: hosts refuse
     /// it for models that do not think (Ollama returns 400).
     pub reasoning_effort: bool,
+    /// Forward `xhigh` and `max` too, which OpenAI-shaped gateways refuse
+    /// but Ollama cloud forwards. Off by default, so a gateway keeps its
+    /// fail-fast refusal instead of a 400 mid-run.
+    pub effort_above_high: bool,
     pub free: bool,
     pub prices: BTreeMap<String, Price>,
 }
@@ -97,6 +104,7 @@ pub fn resolve(name: &str, entry: Option<&Entry>, key: Option<String>) -> Result
         base_url,
         key,
         reasoning_effort: entry.reasoning_effort.unwrap_or(name == OPENAI),
+        effort_above_high: entry.effort_above_high.unwrap_or(false),
         free: entry.free.unwrap_or(name == OLLAMA),
         prices: entry.prices,
     })

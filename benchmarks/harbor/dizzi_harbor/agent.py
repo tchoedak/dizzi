@@ -140,6 +140,33 @@ def dizzi_model(harbor_model: str) -> str:
     return f"{provider}:{model}"
 
 
+def is_ollama_model(harbor_model: str | None) -> bool:
+    """A model served by the built-in ollama provider. Inside a container
+    `localhost` is the container, so its providers.toml must name the host's
+    daemon; a run on the host itself is unchanged."""
+    return harbor_model is not None and harbor_model.startswith("ollama/")
+
+
+def ollama_providers_toml() -> str:
+    """The providers.toml a container's dizzi home gets: the host's daemon
+    under Docker's name for it, not free (cloud models are billed through
+    it, so an estimate of $0 would lie)."""
+    base = os.environ.get("DIZZI_OLLAMA_BASE_URL") or "http://host.docker.internal:11434/v1"
+    # JSON escaping is TOML basic-string escaping for everything a URL can
+    # hold, so an override with TOML syntax in it stays a string. The host
+    # takes effort above high (the daemon forwards `max` to the cloud).
+    return (
+        '[ollama]\nbase_url = "%s"\nfree = false\nreasoning_effort = true\n'
+        "effort_above_high = true\n" % json.dumps(base, ensure_ascii=False)[1:-1]
+    )
+
+
+def providers_toml_name() -> str:
+    """dizzi-loop's providers file name, spelled once (the adapter imports
+    no Rust code; a drift here fails loudly in the run, not silently)."""
+    return "providers.toml"
+
+
 def usage_of(sessions: Path) -> dict[str, int]:
     """Token totals from dizzi's transcripts (Messages API usage fields)."""
     totals = {"input": 0, "cache_read": 0, "cache_write": 0, "output": 0}
@@ -219,6 +246,17 @@ class DizziAgent(BaseInstalledAgent):
 
     @override
     async def configure(self, environment: BaseEnvironment) -> None:
+        if is_ollama_model(self.model_name):
+            # The container's dizzi must not use its built-in localhost:11434,
+            # which inside the container is the container. The host's daemon
+            # holds the Ollama cloud sign-in and forwards `:cloud` models to
+            # it, so the container only needs the network path to it.
+            await self._upload_config_text(
+                environment,
+                content=ollama_providers_toml(),
+                remote_path=f"{DIZZI_HOME}/{providers_toml_name()}",
+                filename=providers_toml_name(),
+            )
         key = os.environ.get("OPENAI_API_KEY")
         if self.model_name and self.model_name.startswith("openai/") and key:
             await self._upload_config_text(
