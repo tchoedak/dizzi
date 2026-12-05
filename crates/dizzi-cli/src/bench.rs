@@ -6,7 +6,7 @@
 //! `bench/repos/<name>`, and every screen and run gets its own worktree of
 //! that clone.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
@@ -20,6 +20,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use dizzi_bench::record::{self, Arm, Outcome, RunRecord, Tokens};
 use dizzi_bench::report;
 use dizzi_bench::task::{self, Changed, Layout, Task};
+use dizzi_loop::api::{parse_model, Provider};
+use dizzi_loop::providers;
 
 /// Lines of a failed suite or run kept in a record.
 const DETAIL_LINES: usize = 15;
@@ -447,6 +449,11 @@ pub struct RunArgs {
     pub dizzi_bin: PathBuf,
     pub claude_bin: String,
     pub model: String,
+    /// List prices for Chat Completions models, which dizzi's built-in
+    /// Anthropic table does not cover; filled from the provider's entry.
+    pub prices: BTreeMap<String, record::Price>,
+    /// What a Chat Completions model needs in each run's fresh home.
+    pub chat: Option<ChatSeed>,
     /// Pass `--no-sandbox` to the dizzi run arms (required off macOS).
     pub no_sandbox: bool,
 }
@@ -458,6 +465,115 @@ struct Shared {
     in_flight: u32,
     api_done: u32,
     stopped: bool,
+}
+
+impl RunArgs {
+    fn provider_name(&self) -> String {
+        parse_model(&self.model)
+            .map(|(p, _)| p.name().to_string())
+            .unwrap_or_default()
+    }
+}
+
+/// What a Chat Completions model needs in each run's fresh home, taken from
+/// the real home: the host's entry and its key.
+pub struct ChatSeed {
+    name: String,
+    /// The `[name]` table as TOML, prices included.
+    config_toml: String,
+    /// Saved to `<name>-key` in the run home when the host needs one.
+    key: Option<String>,
+}
+
+/// Checks a non-Anthropic model before the first run starts, so a bench
+/// fails at the start instead of per run, and collects what each run's
+/// fresh home must hold (`a.chat`, from the real home, whose entry a fresh
+/// home would otherwise miss), and the model's list prices for the budget
+/// (`a.prices`).
+///
+/// Also checks the host answers, and, off the built-in ollama (whose model
+/// list holds only local pulls, not cloud models), that it serves the model.
+fn check_model(a: &mut RunArgs) -> Result<()> {
+    let (provider, model) = parse_model(&a.model)?;
+    let Provider::Chat(name) = provider else {
+        return Ok(());
+    };
+    let home = dizzi_contracts::paths::dizzi_home()?;
+    let c = providers::load(&home, &name).map_err(|e| anyhow!("{e}"))?;
+    a.prices = c
+        .prices
+        .iter()
+        .map(|(m, p)| {
+            (
+                m.clone(),
+                record::Price {
+                    input: p.input,
+                    output: p.output,
+                    cache_read: p.cache_read,
+                },
+            )
+        })
+        .collect();
+    let home = dizzi_contracts::paths::dizzi_home()?;
+    let c = providers::load(&home, &name).map_err(|e| anyhow!("{e}"))?;
+    a.prices = c
+        .prices
+        .iter()
+        .map(|(m, p)| {
+            (
+                m.clone(),
+                record::Price {
+                    input: p.input,
+                    output: p.output,
+                    cache_read: p.cache_read,
+                },
+            )
+        })
+        .collect();
+    let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    let mut toml = format!(
+        "[{}]\nbase_url = {}\nreasoning_effort = {}\nfree = {}\n",
+        name,
+        q(&c.base_url),
+        c.reasoning_effort,
+        c.free
+    );
+    for (m, p) in &c.prices {
+        // cache_read is optional in providers.toml: written only when set.
+        toml.push_str(&format!(
+            "[{name}.prices.{}]\ninput = {}\noutput = {}\n",
+            q(m),
+            p.input,
+            p.output
+        ));
+        if let Some(r) = p.cache_read {
+            toml.push_str(&format!("cache_read = {r}\n"));
+        }
+    }
+    a.chat = Some(ChatSeed {
+        name: name.to_string(),
+        config_toml: toml,
+        key: c.key.clone(),
+    });
+    // The host must answer, and, off the built-in ollama (whose model list
+    // holds only local pulls, not its cloud models), it must serve the
+    // model a cloud run will name.
+    let target = dizzi_loop::setup::Target::custom(&name, &c.base_url);
+    let models = providers::list_models(&target, c.key.as_deref()).map_err(|e| anyhow!("{e}"))?;
+    if name != providers::OLLAMA && models.iter().all(|m| *m != model) {
+        bail!(
+            "{} does not serve {:?}: its models are {}",
+            name,
+            model,
+            models
+                .iter()
+                .take(12)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    Ok(())
 }
 
 /// What an API run is expected to cost before any has finished.
@@ -478,9 +594,10 @@ impl Shared {
     }
 }
 
-/// Runs every (task, arm, repeat) not yet in `results.jsonl`, repeats
+/// Runs every (task, arm, repeat, model) not yet in `results.jsonl`, repeats
 /// outermost so a budget stop leaves the arms balanced.
 pub fn run(b: &Bench, a: RunArgs) -> Result<()> {
+    let mut a = a;
     let mut tasks = load_tasks(b, a.repo.as_deref())?;
     if !a.tasks.is_empty() {
         tasks.retain(|t| a.tasks.contains(&t.id));
@@ -489,18 +606,50 @@ pub fn run(b: &Bench, a: RunArgs) -> Result<()> {
         bail!("no tasks: run `dizzi bench mine` first");
     }
     let api_arms = a.arms.iter().any(|x| x.dizzi_flags().is_some());
-    if api_arms && std::env::var("ANTHROPIC_API_KEY").map_or(true, |k| k.trim().is_empty()) {
+    let anthropic = parse_model(&a.model)?.0 == Provider::Anthropic;
+    if api_arms
+        && anthropic
+        && std::env::var("ANTHROPIC_API_KEY").map_or(true, |k| k.trim().is_empty())
+    {
         bail!("ANTHROPIC_API_KEY is not set: the dizzi run arms call the Messages API");
     }
-    let done: HashSet<(String, Arm, u32)> = load_results(b)?
+    if api_arms && !anthropic {
+        // The budget is the only cap on cost, so the exact model this
+        // sweep names must have a list price, or it is refused at the
+        // start, never recorded as free mid-run.
+        check_model(&mut a).map_err(|e| {
+            anyhow!(
+                "the model {:?} cannot be billed for the bench budget: {e}\n\
+                 add an [{}] table with a prices entry for it to ~/.dizzi/{}, \
+                 or run with --max-cost 0 to run without a budget (every run then \
+                 starts unsupervised)",
+                a.model,
+                a.provider_name(),
+                providers::FILE
+            )
+        })?;
+        let (_, name) = parse_model(&a.model)?;
+        if dizzi_bench::record::cost_usd(&Tokens::default(), &name, &a.prices).is_none() {
+            bail!(
+                "the model {:?} has no list price for the bench budget: add a prices entry keyed \
+                 {:?} to [{}] in ~/.dizzi/{}, or run with --max-cost 0 to run without a budget \
+                 (every run then starts unsupervised)",
+                a.model,
+                name,
+                a.provider_name(),
+                providers::FILE
+            );
+        }
+    }
+    let done: HashSet<(String, Arm, u32, String)> = load_results(b)?
         .into_iter()
-        .map(|r| (r.task, r.arm, r.rep))
+        .map(|r| (r.task, r.arm, r.rep, r.model))
         .collect();
     let mut queue = Vec::new();
     for rep in 0..a.repeats {
         for t in &tasks {
             for arm in &a.arms {
-                if !done.contains(&(t.id.clone(), *arm, rep)) {
+                if !done.contains(&(t.id.clone(), *arm, rep, a.model.clone())) {
                     queue.push((t.clone(), *arm, rep));
                 }
             }
@@ -596,9 +745,27 @@ pub fn run(b: &Bench, a: RunArgs) -> Result<()> {
                     );
                     if arm.dizzi_flags().is_some() {
                         let mut s = shared.lock().expect("bench queue");
-                        s.spent += r.cost_usd.unwrap_or(0.0);
                         s.in_flight -= 1;
                         s.api_done += 1;
+                        // A run that billed requests but whose cost cannot
+                        // be read must not read as free: stop the sweep
+                        // rather than keep launching runs a budget can no
+                        // longer cover. A run that made no requests (an
+                        // error before the first call) owes nothing.
+                        let unbilled = r.requests == 0 && r.usage == Tokens::default();
+                        if r.cost_usd.is_none() && !unbilled {
+                            s.stopped = true;
+                            eprintln!(
+                                "{} {} #{}: its cost could not be read from the transcript; \
+                                 stopping the sweep, {} runs left unstarted",
+                                r.task,
+                                r.arm.as_str(),
+                                r.rep,
+                                s.queue.len()
+                            );
+                        } else {
+                            s.spent += r.cost_usd.unwrap_or(0.0);
+                        }
                     }
                     let _guard = results.lock().expect("results lock");
                     let mut f = OpenOptions::new()
@@ -620,7 +787,7 @@ pub fn run(b: &Bench, a: RunArgs) -> Result<()> {
 
 fn run_one(b: &Bench, a: &RunArgs, t: &Task, arm: Arm, rep: u32) -> Result<RunRecord> {
     let name = format!("{}-{}-{rep}", t.id, arm.as_str());
-    let out_dir = b.root.join("runs").join(&name);
+    let out_dir = b.root.join("runs").join(format!("{}-{name}", a.model));
     if out_dir.exists() {
         fs::remove_dir_all(&out_dir)?;
     }
@@ -646,6 +813,12 @@ fn run_one(b: &Bench, a: &RunArgs, t: &Task, arm: Arm, rep: u32) -> Result<RunRe
         Some(flags) => {
             let home = out_dir.join("home");
             fs::create_dir_all(&home)?;
+            if let Some(chat) = &a.chat {
+                fs::write(home.join(providers::FILE), &chat.config_toml)?;
+                if let Some(k) = &chat.key {
+                    fs::write(home.join(format!("{}-key", chat.name)), format!("{k}\n"))?;
+                }
+            }
             let mut c = Command::new(&a.dizzi_bin);
             c.args(["run", "-p", &prompt, "--model", &a.model])
                 .args(flags)
@@ -675,23 +848,15 @@ fn run_one(b: &Bench, a: &RunArgs, t: &Task, arm: Arm, rep: u32) -> Result<RunRe
             if let Some(tp) = transcripts.first() {
                 let m = record::transcript_metrics(&fs::read_to_string(tp)?)
                     .map_err(|e| anyhow!("{}: {e}", tp.display()))?;
-                let u = dizzi_loop::api::Usage {
-                    input: m.usage.input,
-                    output: m.usage.output,
-                    cache_read: m.usage.cache_read,
-                    cache_write: m.usage.cache_write,
-                    cache_write_1h: 0,
-                    web_searches: 0,
-                    unreported: false,
-                };
-                rec.cost_usd = u.dollars(m.model.as_deref().unwrap_or(&a.model));
                 rec.requests = m.requests;
                 rec.usage = m.usage;
                 rec.tool_raw = Some(m.tool_raw);
                 rec.tool_admitted = Some(m.tool_admitted);
-                if let Some(model) = m.model {
-                    rec.model = model;
-                }
+                // The dedupe keys on what this sweep asked for (a.model),
+                // not the host's shorter name for it. Prices are keyed by
+                // the provider's own model name, without its prefix.
+                let (_, pricing_model) = parse_model(&rec.model)?;
+                rec.cost_usd = dizzi_bench::record::cost_usd(&rec.usage, &pricing_model, &a.prices);
             }
             if !ran.timed_out && !matches!(ran.code, Some(0) | Some(3)) {
                 rec.outcome = Outcome::Error;

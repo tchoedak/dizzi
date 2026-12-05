@@ -25,6 +25,7 @@ mod transcript;
 mod tty;
 mod util;
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -860,6 +861,8 @@ fn run_bench(action: BenchCmd) -> Result<ExitCode> {
                     claude_bin: std::env::var("DIZZI_BENCH_CLAUDE")
                         .unwrap_or_else(|_| "claude".into()),
                     model,
+                    prices: BTreeMap::new(),
+                    chat: None,
                     no_sandbox,
                 },
             )?
