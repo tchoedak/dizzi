@@ -83,3 +83,18 @@ These check that the setup works; they are not scores. Claude Sonnet 5.5, medium
 | QnA, wp-calypso (TypeScript) | 1: 9 of 9 rubric items | 94.2k / 2.8k | $0.09 |
 
 Harbor's `oracle` agent scored 1 on `html-js-filter`, so that task's environment and verifier work here.
+
+## SWE-Atlas QnA, full run (2026-12-05/06)
+
+GLM-5.3-Flash through Ollama Cloud at max effort, all 124 tasks, graded by Scale's published judge (Claude Opus 4.5), one attempt per task. The Linux dizzi came from a local build (`benchmarks/build-linux.sh`) of the Ollama work; the adapter points a container's dizzi home at the host's Ollama daemon, `MODEL=ollama/glm-5.3-flash:cloud`. Six tasks were graded twice across the batches; where two grades differ, the later batch's grade stands, as the Opus run's documented reruns do.
+
+| | dizzi + GLM-5.3-Flash | dizzi + Opus 5.5 (above) |
+| --- | --- | --- |
+| Score | **58.9%** (73 of 124) | 66.9% (83 of 124) |
+| Input tokens / task, cache reads counted in | 10.40M (median 7.20M, max 38.46M) | 6.06M |
+| Output tokens / task | 55.0k | 96k |
+| Cost / task | on the Ollama Cloud session quota, not per task | $4.19 |
+
+Cache reads are why the input figure is large: every request re-reads the repository context that is already cached (about half of the 10.40M mean), and Ollama bills cache reads at a tenth of the input price. Token totals come from `benchmarks/summarize_qna_run.py` over the kept trials, which prints these numbers and is the table's source; the Ollama side was paid with the human's cloud session quota rather than measured per task, so no dollars per task on it.
+
+The run needed four batches: Ollama Cloud's session quota ran out partway through two stretches (43 tasks' worth of work the first time), and Harbor kept the graded transcripts of everything that ran. A rerun batch graded the tasks a quota kill had left without a grade. Two non-quota artifacts: one trial was OOM-killed in the container and rerun with `--override-memory-mb 12288` (it failed on merit the second time), and one task failed on `UnknownApiError` in the first batch only.
