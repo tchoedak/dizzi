@@ -99,6 +99,8 @@ Cache reads are why the input figure is large: every request re-reads the reposi
 
 The run needed four batches: Ollama Cloud's session quota ran out partway through two stretches (43 tasks' worth of work the first time), and Harbor kept the graded transcripts of everything that ran. A rerun batch graded the tasks a quota kill had left without a grade. Two non-quota artifacts: one trial was OOM-killed in the container and rerun with `--override-memory-mb 12288` (it failed on merit the second time), and one task failed on `UnknownApiError` in the first batch only.
 
+The score and token totals also land in committed CSVs, `benchmarks/data/tasks.csv` (one row per task: reward, tokens, requests, tool calls, wall time - the chartable dimensions, no transcripts) and `benchmarks/data/runs.csv` (one row per batch). Rebuild them with `benchmarks/build_data_tables.py` after any run.
+
 Against Artificial Analysis's published pairs on their version of the benchmark (3 attempts, their reworded rubric items and GPT-6 Luna judge - near, not identical, to this setup):
 
 | Pair | SWE-Atlas QnA | Input tokens/task | Output tokens/task |
