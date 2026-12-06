@@ -37,7 +37,10 @@ def grades(root):
             if r is None:
                 continue
             ar = tr.get("agent_result") or {}
-            real = bool(ar.get("n_input_tokens"))
+            # Real work means the trial both read the repository and
+            # generated an answer; a graded trial with input but no output
+            # is a partial (say, killed mid-turn), never completed work.
+            real = bool(ar.get("n_input_tokens")) and bool(ar.get("n_output_tokens"))
             rec = {
                 "reward": r,
                 "real": real,
