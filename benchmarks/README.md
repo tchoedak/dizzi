@@ -105,12 +105,12 @@ Against Artificial Analysis's published pairs on their version of the benchmark 
 
 | Pair | SWE-Atlas QnA | Input tokens/task | Output tokens/task |
 | --- | --- | --- | --- |
-| dizzi + GLM-5.3-Flash (this run, 1 attempt) | **58.9%** | 10.40M | 55.0k |
-| Claude Code + GLM-5.3-Flash (AA, best GLM-Flash pair) | 55.6% | 8.33M | 61k |
-| Codex + GLM-5.3-Flash (AA, worst GLM-Flash pair) | 46.5% | 6.22M | 26k |
-| Codex + GPT-6.1 Sol (AA, best GPT pair here) | 59.9% | 3.17M | 36k |
-| Claude Code + Claude Opus 5.5 (AA) | 65.9% | 14.84M | 215k |
-| dizzi + Claude Opus 5.5 (this run, above) | **66.9%** | 6.06M | 96k |
+| dizzi + GLM-5.3-Flash | **58.9%** | 10.40M | 55.0k |
+| Claude Code + GLM-5.3-Flash | 55.6% | 8.33M | 61k |
+| Codex + GLM-5.3-Flash | 46.5% | 6.22M | 26k |
+| Codex + GPT-6.1 Sol | 59.9% | 3.17M | 36k |
+| Claude Code + Claude Opus 5.5 | 65.9% | 14.84M | 215k |
+| dizzi + Claude Opus 5.5 | **66.9%** | 6.06M | 96k |
 
 ![SWE-Atlas QnA: dizzi runs against Artificial Analysis pairs](assets/qna-compare.svg)
 
