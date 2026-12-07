@@ -24,6 +24,7 @@ const SESSION_GOAL_CHARS: usize = 160;
 const CHECK_CHARS: usize = 80;
 const FILES_SHOWN: usize = 8;
 const BRANCH_CHARS: usize = 60;
+const BRANCH_FILE_CHARS: usize = 60;
 
 /// How the last check ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +181,13 @@ pub struct Git {
     pub changed: usize,
     pub untracked: usize,
     pub operation: Option<String>,
+    /// The first tracked change's file name (untracked files excluded).
+    pub first_changed: Option<String>,
+    /// Some tracked change is in the index / in the working tree.
+    pub staged: bool,
+    pub unstaged: bool,
+    /// Modified or added source paths, relative to the workspace.
+    pub changed_sources: Vec<String>,
 }
 
 impl Body {
@@ -274,11 +282,163 @@ pub fn parse_status(out: &str) -> Git {
             g.branch = b.to_string();
         } else if line.starts_with("??") {
             g.untracked += 1;
+            let path = status_path(&line[3..]);
+            record_changed(&mut g, "??", path);
         } else if !line.is_empty() {
             g.changed += 1;
+            if line.len() >= 3 {
+                let path = status_path(&line[3..]);
+                record_changed(&mut g, &line[..2], path);
+            }
         }
     }
     g
+}
+
+fn record_changed(g: &mut Git, xy: &str, path: String) {
+    if xy != "??" {
+        if g.first_changed.is_none() {
+            let name = Path::new(&path)
+                .file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new(&path))
+                .to_string_lossy()
+                .into_owned();
+            g.first_changed = Some(one_line(&name, BRANCH_FILE_CHARS));
+        }
+        let mut xy = xy.chars();
+        g.staged |= xy.next().is_some_and(|x| x != ' ');
+        g.unstaged |= xy.next().is_some_and(|y| y != ' ');
+    }
+    if !xy.contains('D') && is_source_path(&path) {
+        g.changed_sources.push(path);
+    }
+}
+
+fn is_source_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext,
+                "rs" | "c"
+                    | "h"
+                    | "cc"
+                    | "cpp"
+                    | "cxx"
+                    | "m"
+                    | "mm"
+                    | "py"
+                    | "js"
+                    | "jsx"
+                    | "ts"
+                    | "tsx"
+                    | "go"
+                    | "java"
+                    | "kt"
+                    | "swift"
+                    | "dart"
+                    | "lua"
+                    | "ex"
+                    | "exs"
+                    | "hs"
+                    | "clj"
+                    | "cljs"
+                    | "vue"
+                    | "svelte"
+                    | "rb"
+                    | "php"
+                    | "cs"
+                    | "scala"
+                    | "sh"
+            )
+        })
+}
+
+fn status_path(raw: &str) -> String {
+    if let Some((_, new)) = split_rename(raw) {
+        return if new.starts_with('"') {
+            unquote_git_path(new)
+        } else {
+            new.to_string()
+        };
+    }
+    if raw.starts_with('"') {
+        unquote_git_path(raw)
+    } else {
+        raw.to_string()
+    }
+}
+
+fn split_rename(path: &str) -> Option<(&str, &str)> {
+    let mut quoted = false;
+    let mut escaped = false;
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if quoted && b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            quoted = !quoted;
+        } else if !quoted && &bytes[i..i + 4] == b" -> " {
+            return Some((&path[..i], &path[i + 4..]));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn unquote_git_path(raw: &str) -> String {
+    let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return raw.to_string();
+    };
+    let mut out = Vec::new();
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            out.push(b'\\');
+            break;
+        }
+        match bytes[i] {
+            b't' => {
+                out.push(b'\t');
+                i += 1;
+            }
+            b'n' => {
+                out.push(b'\n');
+                i += 1;
+            }
+            b'r' => {
+                out.push(b'\r');
+                i += 1;
+            }
+            b'\\' | b'"' => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+            b'0'..=b'7' if i + 2 < bytes.len() => {
+                let digit = |b: u8| (b - b'0') as u16;
+                let value = digit(bytes[i]) * 64 + digit(bytes[i + 1]) * 8 + digit(bytes[i + 2]);
+                out.push(value as u8);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The header text, at most `MAX_CHARS`.
@@ -358,24 +518,41 @@ pub fn render(l: &Ledger, body: &Body) -> String {
         None => {}
     }
     lines.push(match &body.git {
-        Ok(g) => format!(
-            "git: {}{}{} · {} changed, {} untracked",
-            g.branch,
-            l.previous_git_branch
+        Ok(g) => {
+            let was = l
+                .previous_git_branch
                 .as_ref()
                 .filter(|previous| {
                     l.git_branch.as_deref() == Some(branch_name(&g.branch))
                         && previous.as_str() != branch_name(&g.branch)
                 })
                 .map(|previous| format!(" (was {})", one_line(previous, BRANCH_CHARS)))
-                .unwrap_or_default(),
-            g.operation
+                .unwrap_or_default();
+            let operation = g
+                .operation
                 .as_ref()
                 .map(|operation| format!(" ({operation})"))
-                .unwrap_or_default(),
-            g.changed,
-            g.untracked
-        ),
+                .unwrap_or_default();
+            let detail = match &g.first_changed {
+                Some(name) => {
+                    let more = match g.changed.saturating_sub(1) {
+                        0 => String::new(),
+                        n => format!(" +{n}"),
+                    };
+                    let state = match (g.staged, g.unstaged) {
+                        (true, false) => "staged",
+                        (false, true) => "unstaged",
+                        _ => "mixed",
+                    };
+                    format!(" ({name}{more}, {state})")
+                }
+                None => String::new(),
+            };
+            format!(
+                "git: {}{was}{operation} · {} changed{detail}, {} untracked",
+                g.branch, g.changed, g.untracked
+            )
+        }
         Err(e) => format!("git: unavailable ({e})"),
     });
     lines.push(format!(
@@ -424,7 +601,7 @@ mod tests {
                 branch: "main...origin/main".into(),
                 changed: 2,
                 untracked: 1,
-                operation: None,
+                ..Git::default()
             }),
             sandbox: true,
         }
@@ -484,6 +661,55 @@ mod tests {
         );
         assert!(h.ends_with("sandbox: on"), "{h}");
         assert!(!h.contains("session began with"), "{h}");
+    }
+
+    #[test]
+    fn git_header_names_the_first_changed_file_and_its_index_state() {
+        let g =
+            parse_status("## main\n?? notes.txt\n?? src/new.rs\n M src/focus.rs\nM  src/run.rs\n");
+        assert_eq!(g.first_changed.as_deref(), Some("focus.rs"));
+        assert!(g.staged && g.unstaged);
+        // An untracked source file is newer code the binary may lack.
+        assert_eq!(
+            g.changed_sources,
+            vec!["src/new.rs", "src/focus.rs", "src/run.rs"]
+        );
+        let h = render(
+            &Ledger::default(),
+            &Body {
+                git: Ok(g),
+                sandbox: false,
+            },
+        );
+        assert!(
+            h.contains("git: main · 2 changed (focus.rs +1, mixed), 2 untracked"),
+            "{h}"
+        );
+    }
+
+    #[test]
+    fn only_untracked_files_add_no_changed_detail() {
+        let g = parse_status("## main\n?? docs/mockups/\n?? tmp/\n");
+        assert_eq!(g.first_changed, None);
+        let h = render(
+            &Ledger::default(),
+            &Body {
+                git: Ok(g),
+                sandbox: false,
+            },
+        );
+        assert!(h.contains("git: main · 0 changed, 2 untracked"), "{h}");
+        let staged = parse_status("## main\nM  a.rs\nA  b.rs\n");
+        assert!(staged.staged && !staged.unstaged);
+    }
+
+    #[test]
+    fn git_status_paths_handle_quotes_and_renames() {
+        let g =
+            parse_status("## main\nR  \"old name.rs\" -> \"new name.rs\"\n M \"src/a\\tb.rs\"\n");
+        assert_eq!(g.first_changed.as_deref(), Some("new name.rs"));
+        assert!(g.staged && g.unstaged);
+        assert_eq!(g.changed_sources, vec!["new name.rs", "src/a\tb.rs"]);
     }
 
     #[test]
@@ -616,6 +842,31 @@ mod tests {
     }
 
     #[test]
+    fn the_git_line_shows_branch_history_operation_and_change_detail_together() {
+        let mut l = Ledger::default();
+        for branch in ["bench-multi-model", "bench-billing"] {
+            l.observe_git(&Ok(Git {
+                branch: branch.into(),
+                ..Git::default()
+            }));
+        }
+        let mut g =
+            parse_status("## bench-billing\n M src/focus.rs\n M src/run.rs\n M src/main.rs\n");
+        g.operation = Some("rebasing".into());
+        let h = render(
+            &l,
+            &Body {
+                git: Ok(g),
+                sandbox: true,
+            },
+        );
+        assert!(
+            h.contains("git: bench-billing (was bench-multi-model) (rebasing) · 3 changed (focus.rs +2, unstaged), 0 untracked"),
+            "{h}"
+        );
+    }
+
+    #[test]
     fn a_finished_rebase_does_not_read_as_a_rename_from_head() {
         let mut l = Ledger::default();
         for branch in ["feature", "HEAD (no branch)", "feature"] {
@@ -732,6 +983,10 @@ mod tests {
                 changed: 2,
                 untracked: 1,
                 operation: None,
+                first_changed: Some("a.rs".into()),
+                staged: true,
+                unstaged: true,
+                changed_sources: vec!["src/a.rs".into(), "src/b.rs".into()],
             }
         );
         let none = Body {
