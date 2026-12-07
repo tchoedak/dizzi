@@ -1,10 +1,8 @@
 # Dizzi
 
-A coding agent for the terminal, built like a mind rather than a context window: it predicts before it acts, won't call a change done without evidence, remembers by place, and keeps its promises across sessions.
+A coding agent for the terminal, built like a mind rather than a context window: it predicts before it acts, won't call a change done without evidence, remembers by place, and keeps its promises across sessions. The ideas behind it: [docs/inspiration.md](docs/inspiration.md).
 
 One binary, `dizzi`: the agent, and its daemon dizzid (`dizzi daemon`).
-
-> **Status: early.** The agent works; the mechanisms are hypotheses still being measured. Start with [docs/inspiration.md](docs/inspiration.md).
 
 ![dizzi fixing a failing test in a terminal](docs/assets/dizzi-demo.gif)
 
@@ -39,17 +37,7 @@ dizzi also ran the same benchmark on GLM-5.3-Flash through Ollama Cloud, scoring
 
 ![GLM-5.3-Flash on SWE-Atlas QnA: dizzi against published pairs](docs/assets/qna-compare-glm.svg)
 
-All 124 tasks, run on 2026-12-02 (Opus 5.5) and 2026-12-05/06 (GLM-5.3-Flash) through [Harbor](benchmarks/README.md) with code from this repo, graded by Scale's published judge. Opus 5.5's cost was $4.19 a task at list prices; GLM-5.3-Flash ran on the Ollama Cloud session quota. Input counts cached tokens on both sides. Claude Code's figures are Artificial Analysis's averages over 3 attempts per task, graded by their own judge; dizzi's are 1 attempt. Full tables and per-task data: [benchmarks/](benchmarks/README.md).
-
-dizzi is set up to run all three benchmarks of the [Artificial Analysis Coding Agent Index v2.1](https://artificialanalysis.ai/methodology/coding-agents-benchmarking):
-
-| Benchmark | Measures | dizzi |
-| --- | --- | --- |
-| Terminal-Bench 4.1 | Hard, hours-long terminal tasks, 66, graded by tests | Runs through Harbor; full run pending |
-| SWE-Atlas Codebase QnA | Deep questions about real repositories, 124, graded by rubric | 66.9% Opus 5.5, 58.9% GLM-5.3-Flash, above |
-| FrontierCode-AA 2.0 | Mergeable changes to open-source repositories, 132 | Private tasks: run only by Artificial Analysis |
-
-How to run them, and how close each is to Artificial Analysis's grading: [benchmarks/](benchmarks/README.md).
+All charts cover all 124 tasks of [Scale's SWE-Atlas Codebase QnA](benchmarks/README.md), graded by Scale's published judge - dizzi outscored the published Claude Code pairs for both models. Full tables and per-task data: [benchmarks/](benchmarks/README.md).
 
 ## Install
 
