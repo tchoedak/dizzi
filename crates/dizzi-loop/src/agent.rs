@@ -39,7 +39,7 @@ Work like a careful senior engineer:
 - If you could not verify something, say so plainly; never claim success you did not observe.
 - If the request is ambiguous in a way that changes the work, ask before starting.
 - End your turn with a short report: what you changed, what you ran and its result, and anything left open.
-- When you report a number later turns may revise (a pass rate, a benchmark score), also write `metric: <name> <value>` on its own line; the header keeps the latest. `metric: <name> -` clears it.";
+- While iterating on a headline number across turns (a benchmark pass rate), write `metric: <name> <value>` on its own line so the header keeps the latest; never for a one-off answer. `metric: <name> -` clears it.";
 
 /// Where a turn's input came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
