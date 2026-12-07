@@ -23,6 +23,7 @@ const GOAL_CHARS: usize = 300;
 const SESSION_GOAL_CHARS: usize = 160;
 const CHECK_CHARS: usize = 80;
 const FILES_SHOWN: usize = 8;
+const BRANCH_CHARS: usize = 60;
 
 /// How the last check ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +63,12 @@ pub struct Ledger {
     pub last_check: Option<Check>,
     /// Input tokens of the last request: the size of the context.
     pub context_tokens: u64,
+    /// Most recent branch observed by the loop, persisted in header entries.
+    #[serde(default)]
+    pub git_branch: Option<String>,
+    /// Branch before the most recent branch change observed this session.
+    #[serde(default)]
+    pub previous_git_branch: Option<String>,
 }
 
 impl Ledger {
@@ -84,6 +91,23 @@ impl Ledger {
 
     pub fn context(&mut self, tokens: u64) {
         self.context_tokens = tokens;
+    }
+
+    /// Keep branch transitions visible across requests and transcript resume.
+    pub fn observe_git(&mut self, git: &Result<Git, String>) {
+        let Ok(git) = git else { return };
+        let branch = branch_name(&git.branch);
+        // Mid-rebase or detached: not a branch the work moved to, so a
+        // finished rebase does not read as a rename from `HEAD`.
+        if branch.starts_with("HEAD") {
+            return;
+        }
+        if let Some(previous) = &self.git_branch {
+            if previous != branch {
+                self.previous_git_branch = Some(previous.clone());
+            }
+        }
+        self.git_branch = Some(branch.to_string());
     }
 
     /// One tool call, in Claude Code's name and input shape, as the loop
@@ -155,6 +179,7 @@ pub struct Git {
     pub branch: String,
     pub changed: usize,
     pub untracked: usize,
+    pub operation: Option<String>,
 }
 
 impl Body {
@@ -168,13 +193,77 @@ impl Body {
             .map_err(|e| format!("git failed to start: {e}"))
             .and_then(|o| {
                 if o.status.success() {
-                    Ok(parse_status(&String::from_utf8_lossy(&o.stdout)))
+                    let mut git = parse_status(&String::from_utf8_lossy(&o.stdout));
+                    git.operation = operation_state(root);
+                    Ok(git)
                 } else {
                     Err(one_line(&String::from_utf8_lossy(&o.stderr), 80))
                 }
             });
         Body { git, sandbox }
     }
+}
+
+/// The in-progress operation, if any. Unreadable metadata is shown on the
+/// git line; it does not hide the branch and counts git status gave.
+fn operation_state(root: &Path) -> Option<String> {
+    git_directory(root)
+        .and_then(|dir| git_operation(&dir))
+        .unwrap_or_else(|e| Some(format!("operation state unknown: {e}")))
+}
+
+/// Resolve the repository metadata directory without starting another git process.
+fn git_directory(root: &Path) -> Result<std::path::PathBuf, String> {
+    let dot_git = root.join(".git");
+    match std::fs::metadata(&dot_git) {
+        Ok(metadata) if metadata.is_dir() => Ok(dot_git),
+        Ok(_) => {
+            let contents = std::fs::read_to_string(&dot_git)
+                .map_err(|e| format!("could not read .git: {e}"))?;
+            let target = contents
+                .trim()
+                .strip_prefix("gitdir: ")
+                .ok_or_else(|| "invalid .git file".to_string())?;
+            let path = Path::new(target);
+            Ok(if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                root.join(path)
+            })
+        }
+        Err(e) => Err(format!("could not inspect .git: {e}")),
+    }
+}
+
+/// Git operation markers are in the per-worktree git dir, including for linked worktrees.
+fn git_operation(git_dir: &Path) -> Result<Option<String>, String> {
+    let entries = std::fs::read_dir(git_dir).map_err(|e| format!("could not read git dir: {e}"))?;
+    let mut rebasing = false;
+    let mut merging = false;
+    let mut cherry_picking = false;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("could not read git dir entry: {e}"))?;
+        match entry.file_name().to_str() {
+            Some("rebase-merge" | "rebase-apply") => rebasing = true,
+            Some("MERGE_HEAD") => merging = true,
+            Some("CHERRY_PICK_HEAD") => cherry_picking = true,
+            _ => {}
+        }
+    }
+    Ok(if rebasing {
+        Some("rebasing".into())
+    } else if merging {
+        Some("merging".into())
+    } else if cherry_picking {
+        Some("cherry-picking".into())
+    } else {
+        None
+    })
+}
+
+/// Drop tracking and ahead/behind text from `git status -b` before comparing names.
+fn branch_name(status: &str) -> &str {
+    status.split_once("...").map_or(status, |(name, _)| name)
 }
 
 /// `git status --porcelain=v1 -b` output.
@@ -270,8 +359,22 @@ pub fn render(l: &Ledger, body: &Body) -> String {
     }
     lines.push(match &body.git {
         Ok(g) => format!(
-            "git: {} · {} changed, {} untracked",
-            g.branch, g.changed, g.untracked
+            "git: {}{}{} · {} changed, {} untracked",
+            g.branch,
+            l.previous_git_branch
+                .as_ref()
+                .filter(|previous| {
+                    l.git_branch.as_deref() == Some(branch_name(&g.branch))
+                        && previous.as_str() != branch_name(&g.branch)
+                })
+                .map(|previous| format!(" (was {})", one_line(previous, BRANCH_CHARS)))
+                .unwrap_or_default(),
+            g.operation
+                .as_ref()
+                .map(|operation| format!(" ({operation})"))
+                .unwrap_or_default(),
+            g.changed,
+            g.untracked
         ),
         Err(e) => format!("git: unavailable ({e})"),
     });
@@ -321,6 +424,7 @@ mod tests {
                 branch: "main...origin/main".into(),
                 changed: 2,
                 untracked: 1,
+                operation: None,
             }),
             sandbox: true,
         }
@@ -457,6 +561,149 @@ mod tests {
     }
 
     #[test]
+    fn a_review_wake_keeps_the_latest_human_goal() {
+        let mut l = Ledger::default();
+        l.human_turn("first task");
+        l.human_turn("work on the benchmark results");
+        l.review_turn();
+        let h = render(&l, &body());
+        assert!(h.contains("goal: work on the benchmark results"), "{h}");
+        assert!(!h.contains("goal: answering a second model"), "{h}");
+    }
+
+    #[test]
+    fn branch_change_is_shown_and_survives_ledger_serialization() {
+        let mut l = Ledger::default();
+        l.observe_git(&Ok(Git {
+            branch: "bench-multi-model".into(),
+            ..Git::default()
+        }));
+        l.observe_git(&Ok(Git {
+            branch: "bench-billing".into(),
+            ..Git::default()
+        }));
+        let restored: Ledger = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
+        let b = Body {
+            git: Ok(Git {
+                branch: "bench-billing".into(),
+                ..Git::default()
+            }),
+            sandbox: false,
+        };
+        assert!(render(&restored, &b).contains("git: bench-billing (was bench-multi-model)"));
+        assert!(!render(&Ledger::default(), &b).contains("(was"));
+    }
+
+    #[test]
+    fn branch_tracking_changes_do_not_look_like_branch_renames() {
+        let mut l = Ledger::default();
+        l.observe_git(&Ok(Git {
+            branch: "main...origin/main [ahead 1]".into(),
+            ..Git::default()
+        }));
+        l.observe_git(&Ok(Git {
+            branch: "main...origin/main [ahead 2]".into(),
+            ..Git::default()
+        }));
+        let body = Body {
+            git: Ok(Git {
+                branch: "main...origin/main [ahead 2]".into(),
+                ..Git::default()
+            }),
+            sandbox: false,
+        };
+        assert!(!render(&l, &body).contains("(was"));
+    }
+
+    #[test]
+    fn a_finished_rebase_does_not_read_as_a_rename_from_head() {
+        let mut l = Ledger::default();
+        for branch in ["feature", "HEAD (no branch)", "feature"] {
+            l.observe_git(&Ok(Git {
+                branch: branch.into(),
+                ..Git::default()
+            }));
+        }
+        let b = Body {
+            git: Ok(Git {
+                branch: "feature".into(),
+                ..Git::default()
+            }),
+            sandbox: false,
+        };
+        assert!(!render(&l, &b).contains("(was"), "{}", render(&l, &b));
+    }
+
+    #[test]
+    fn unreadable_git_metadata_is_shown_not_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let op = operation_state(&dir.path().join("missing"));
+        assert!(
+            op.as_deref()
+                .is_some_and(|o| o.starts_with("operation state unknown: could not inspect .git")),
+            "{op:?}"
+        );
+        let b = Body {
+            git: Ok(Git {
+                branch: "trunk".into(),
+                changed: 1,
+                operation: op,
+                ..Git::default()
+            }),
+            sandbox: true,
+        };
+        let h = render(&Ledger::default(), &b);
+        assert!(h.contains("git: trunk (operation state unknown"), "{h}");
+        assert!(h.contains("1 changed"), "{h}");
+    }
+
+    #[test]
+    fn old_ledgers_load_without_git_branch_history() {
+        let l: Ledger = serde_json::from_str(
+            r#"{"session_goal":null,"goal":"keep working","reviewing":false,"turn":1,"step":0,"edited":[],"last_edit":null,"last_check":null,"context_tokens":0}"#,
+        )
+        .unwrap();
+        assert_eq!(l.goal.as_deref(), Some("keep working"));
+        assert!(l.git_branch.is_none());
+        assert!(l.previous_git_branch.is_none());
+    }
+
+    #[test]
+    fn git_operation_state_is_detected_from_git_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join(".git");
+        std::fs::create_dir(&git_dir).unwrap();
+        std::fs::create_dir(git_dir.join("rebase-merge")).unwrap();
+        assert_eq!(
+            git_operation(&git_dir).unwrap().as_deref(),
+            Some("rebasing")
+        );
+        std::fs::remove_dir_all(git_dir.join("rebase-merge")).unwrap();
+        std::fs::write(git_dir.join("MERGE_HEAD"), "").unwrap();
+        assert_eq!(git_operation(&git_dir).unwrap().as_deref(), Some("merging"));
+        std::fs::remove_file(git_dir.join("MERGE_HEAD")).unwrap();
+        std::fs::write(git_dir.join("CHERRY_PICK_HEAD"), "").unwrap();
+        assert_eq!(
+            git_operation(&git_dir).unwrap().as_deref(),
+            Some("cherry-picking")
+        );
+    }
+
+    #[test]
+    fn git_directory_follows_worktree_git_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("worktree");
+        let metadata = dir.path().join("metadata");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&metadata).unwrap();
+        std::fs::write(worktree.join(".git"), "gitdir: ../metadata\n").unwrap();
+        assert_eq!(
+            git_directory(&worktree).unwrap(),
+            worktree.join("../metadata")
+        );
+    }
+
+    #[test]
     fn the_header_is_hard_capped_and_long_items_are_cut() {
         let mut l = Ledger::default();
         l.human_turn(&"x".repeat(5000));
@@ -483,7 +730,8 @@ mod tests {
             Git {
                 branch: "main...origin/main [ahead 1]".into(),
                 changed: 2,
-                untracked: 1
+                untracked: 1,
+                operation: None,
             }
         );
         let none = Body {
@@ -513,5 +761,16 @@ mod tests {
         std::fs::write(dir.path().join("a.txt"), "a").unwrap();
         let g = Body::gather(dir.path(), true).git.unwrap();
         assert!(g.branch.contains("trunk") && g.untracked == 1, "{g:?}");
+        std::fs::create_dir(dir.path().join(".git/rebase-apply")).unwrap();
+        let g = Body::gather(dir.path(), true).git.unwrap();
+        assert_eq!(g.operation.as_deref(), Some("rebasing"));
+        let rendered = render(
+            &Ledger::default(),
+            &Body {
+                git: Ok(g),
+                sandbox: true,
+            },
+        );
+        assert!(rendered.contains("(rebasing)"), "{rendered}");
     }
 }
