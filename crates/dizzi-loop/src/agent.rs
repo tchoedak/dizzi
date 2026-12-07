@@ -38,7 +38,8 @@ Work like a careful senior engineer:
 - After changing code, run the checks that prove the change (tests, build, type check) and report what they showed.
 - If you could not verify something, say so plainly; never claim success you did not observe.
 - If the request is ambiguous in a way that changes the work, ask before starting.
-- End your turn with a short report: what you changed, what you ran and its result, and anything left open.";
+- End your turn with a short report: what you changed, what you ran and its result, and anything left open.
+- When you report a number later turns may revise (a pass rate, a benchmark score), also write `metric: <name> <value>` on its own line; the header keeps the latest. `metric: <name> -` clears it.";
 
 /// Where a turn's input came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -494,6 +495,7 @@ impl Agent {
                             )?;
                         }
                         _ => {
+                            self.ledger.record_metrics(&text);
                             return Ok(TurnEnd {
                                 text,
                                 prompt_id,
@@ -949,6 +951,36 @@ mod tests {
         let stops = harness.stops.lock().unwrap();
         assert_eq!(stops[0].last_message.as_deref(), Some("Wrote out.txt."));
         assert!(!stops[0].stop_hook_active);
+    }
+
+    #[test]
+    fn final_metric_claim_is_shown_in_the_next_turn_header() {
+        let model = Scripted::new(vec![
+            reply(
+                "end_turn",
+                json!([{"type": "text", "text": "Done.\nmetric: pass 73/124"}]),
+            ),
+            reply("end_turn", json!([{"type": "text", "text": "Continuing."}])),
+        ]);
+        let (dir, mut a) = agent(model.clone(), Arc::new(Recorder::default()));
+        a.turn("run the benchmark", Origin::Human).unwrap();
+        a.turn("continue", Origin::Human).unwrap();
+        let seen = model.seen.lock().unwrap();
+        let second_messages = seen[1]["messages"].as_array().unwrap();
+        assert!(second_messages.iter().any(|message| {
+            message["role"] == "system"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains("numbers: pass 73/124"))
+        }));
+        assert!(seen[0]["system"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("metric: <name> <value>"));
+        drop(seen);
+        let transcript = std::fs::read_to_string(a.transcript.path()).unwrap();
+        assert!(transcript.contains("\"metrics\":[{\"name\":\"pass\",\"value\":\"73/124\"}]"));
+        drop(dir);
     }
 
     #[test]

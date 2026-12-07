@@ -395,8 +395,8 @@ notes: Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns
 ## WorkspaceHeaderTransform [Transform]
 group: phase2
 purpose: Render the capped workspace header from what the loop observed (1.1, 1.4, 12.3).
-does: track edits and checks with the evidence gate's classifiers; judge piped checks by their output; read git status for body state: branch transitions, in-progress git operations, the first changed file and whether changes are staged
-in: Ledger (goal, turn, edits, last check, context size, prior branch) and Body (git status, git operation, sandbox)
+does: track edits and checks with the evidence gate's classifiers; record final `metric:` claims in the Ledger; judge piped checks by their output; read git status for body state: branch transitions, in-progress git operations, the first changed file and whether changes are staged
+in: Ledger (goal, turn, edits, last check, metric claims, context size, prior branch) and Body (git status, git operation, sandbox)
 out: header text, at most 1500 characters
 effects: Body::gather runs git status and reads repository metadata; the ledger and renderer are pure
 fails: git unavailable or metadata unreadable -> shown in the header, not hidden

@@ -195,6 +195,7 @@ Rendered fresh before every model request from what the loop observed, never acc
 | `edited this session` | Files changed through `write_file` and `edit_file`, newest first, 8 shown. |
 | `last check` | The last check command (a test, build, lint or type check, by the evidence gate's classifier), how it ended and how many requests ago. A piped check is judged by its output, as the gate does; if the output says neither, it is `unclear`. |
 | `evidence` | Whether the last code edit is covered by a passing check after it. Prose edits do not count, as in the gate. |
+| `numbers` | Up to three latest metric claims from final assistant text, newest first. Write `metric: <name> <value>` on its own line to set or replace one, or `metric: <name> -` to clear it. |
 | `git`, `sandbox` | Body state (12.3): branch and ahead/behind, the prior branch after a branch change, in-progress rebase/merge/cherry-pick state, changed and untracked counts, the first changed tracked file with a count of the rest and whether the tracked changes are staged, unstaged or mixed (`3 changed (focus.rs +2, unstaged)`), or why git could not say; the sandbox mode. |
 
 When bash directly runs an artifact under `target/debug` or `target/release`, dizzi compares its mtime with the source files already reported by the header's git status read.
@@ -210,6 +211,7 @@ The existing `--no-header` ablation also disables this check because it supplies
 - **A failed request.** A system message cannot be followed by a user message, so a header whose request failed is removed before the next prompt. No response was made with it in view, so nothing depends on it.
 - **The transcript** records each header as a `system` entry (`subtype: dizzi_header`), which no reader takes for a prompt.
 - **Ablation:** `dizzi run --no-header`.
+- In `dizzi run`, the model is told to add a `metric:` line for changing numbers. Claims are session-scoped and retained in the transcript ledger on resume.
 
 ### How it is judged
 
