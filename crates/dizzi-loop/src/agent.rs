@@ -360,6 +360,11 @@ impl Agent {
     /// end of the user message.
     fn push_header(&mut self, prompt_id: &str) -> Result<()> {
         let body = Body::gather(&self.workspace.root, self.workspace.sandbox);
+        self.workspace.changed_sources(
+            body.git
+                .as_ref()
+                .map_or(&[], |git| git.changed_sources.as_slice()),
+        );
         let text = header::render(&self.ledger, &body);
         self.history.header(&text)?;
         self.transcript.header(prompt_id, &text, &self.ledger)
@@ -526,6 +531,11 @@ impl Agent {
         let mut text = nap::checkpoint_request(context);
         if self.header {
             let body = Body::gather(&self.workspace.root, self.workspace.sandbox);
+            self.workspace.changed_sources(
+                body.git
+                    .as_ref()
+                    .map_or(&[], |git| git.changed_sources.as_slice()),
+            );
             text = format!("{}\n\n{text}", header::render(&self.ledger, &body));
         }
         self.history.header(&text)?;
@@ -701,7 +711,7 @@ impl Agent {
         });
         // The gate changes only the model's copy: dizzid and the header
         // saw the raw output above.
-        let content = if self.gating {
+        let mut content = if self.gating {
             let file = o.host_input["file_path"].as_str();
             let a = self
                 .gate
@@ -721,6 +731,16 @@ impl Agent {
         } else {
             o.content.clone()
         };
+        if name == "bash" {
+            if let Some(command) = input["command"].as_str() {
+                if let Some(note) = self.workspace.stale_build_note(command) {
+                    if !content.is_empty() && !content.ends_with('\n') {
+                        content.push('\n');
+                    }
+                    content.push_str(&note);
+                }
+            }
+        }
         (
             json!({"type": "tool_result", "tool_use_id": id, "content": content, "is_error": o.is_error}),
             note,

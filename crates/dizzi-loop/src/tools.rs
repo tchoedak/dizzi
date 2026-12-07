@@ -10,6 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+use std::time::SystemTime;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -102,6 +103,8 @@ pub struct Workspace {
     /// The session's MCP servers; their tools run here too, outside the
     /// sandbox. None unless set before the session starts.
     pub mcp: crate::mcp::Mcp,
+    /// Changed source paths from the header's existing git status read.
+    changed_sources: Vec<PathBuf>,
 }
 
 /// The tail of a running command's output.
@@ -208,7 +211,28 @@ impl Workspace {
             interrupt: Interrupt::default(),
             live: Live::default(),
             mcp: crate::mcp::Mcp::none(),
+            changed_sources: Vec::new(),
         })
+    }
+
+    pub(crate) fn changed_sources(&mut self, paths: &[String]) {
+        self.changed_sources = paths.iter().map(|p| self.root.join(p)).collect();
+    }
+
+    pub(crate) fn stale_build_note(&self, command: &str) -> Option<String> {
+        let artifact = command_artifact(command)?;
+        let artifact_mtime = fs::metadata(self.root.join(&artifact))
+            .and_then(|m| m.modified())
+            .ok();
+        let changed: Vec<_> = self
+            .changed_sources
+            .iter()
+            .map(|p| {
+                let time = fs::metadata(p).and_then(|m| m.modified()).ok();
+                (p.to_string_lossy().into_owned(), time)
+            })
+            .collect();
+        stale_artifact_note(command, &artifact, artifact_mtime, &changed)
     }
 
     /// Resolves a path the model gave, which must stay inside the root,
@@ -495,6 +519,67 @@ impl Workspace {
     }
 }
 
+fn command_artifact(command: &str) -> Option<String> {
+    command.split([';', '|', '&', '\n']).find_map(|segment| {
+        let segment = segment.trim_start();
+        let mut words = segment.split_whitespace();
+        let mut word = words.next()?;
+        while matches!(word, "exec" | "command") {
+            word = words.next()?;
+        }
+        let word = word.trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | ',' | '(' | ')'));
+        let normalized = word.strip_prefix("./").unwrap_or(word);
+        let parts: Vec<_> = normalized.split('/').collect();
+        if word.starts_with('/')
+            || !(parts.starts_with(&["target", "debug"])
+                || parts.starts_with(&["target", "release"]))
+            || parts.len() < 3
+        {
+            return None;
+        }
+        Some(parts.join("/"))
+    })
+}
+
+fn stale_artifact_note(
+    command: &str,
+    artifact: &str,
+    artifact_mtime: Option<SystemTime>,
+    changed: &[(String, Option<SystemTime>)],
+) -> Option<String> {
+    if !command_artifact(command).is_some_and(|found| found == artifact) {
+        return None;
+    }
+    let built = artifact_mtime?;
+    let stale: Vec<_> = changed
+        .iter()
+        .filter_map(|(path, modified)| {
+            modified.filter(|time| *time > built).map(|_| {
+                Path::new(path)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        })
+        .collect();
+    if stale.is_empty() {
+        return None;
+    }
+    let names = stale.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    let more = stale.len().saturating_sub(3);
+    Some(format!(
+        "[note: {artifact} is older than {} changed source file{} ({names}{})]",
+        stale.len(),
+        if stale.len() == 1 { "" } else { "s" },
+        if more > 0 {
+            format!(", +{more} more")
+        } else {
+            String::new()
+        }
+    ))
+}
+
 /// Seatbelt profile: everything allowed except writing files outside the
 /// workspace, temporary directories and tool caches.
 /// Where dizzi keeps its credentials (`<provider>-key`, MCP logins as
@@ -660,6 +745,54 @@ mod tests {
         assert!(
             slow.is_error && slow.content.contains("[killed after 1s]"),
             "{slow:?}"
+        );
+    }
+
+    #[test]
+    fn stale_build_note_requires_an_explicit_repo_artifact_and_older_mtime() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let built = UNIX_EPOCH + Duration::from_secs(10);
+        let changed = UNIX_EPOCH + Duration::from_secs(20);
+        let files = vec![
+            ("src/focus.rs".to_string(), Some(changed)),
+            ("src/deleted.rs".to_string(), None),
+        ];
+        assert_eq!(
+            stale_artifact_note(
+                "./target/debug/dizzi bench run",
+                "target/debug/dizzi",
+                Some(built),
+                &files
+            ),
+            Some(
+                "[note: target/debug/dizzi is older than 1 changed source file (focus.rs)]".into()
+            )
+        );
+        assert_eq!(
+            command_artifact("cd subdir && ./target/release/check"),
+            Some("target/release/check".into())
+        );
+        assert_eq!(
+            stale_artifact_note("cargo run", "target/debug/dizzi", Some(built), &files),
+            None
+        );
+        assert_eq!(
+            stale_artifact_note(
+                "echo target/debug/dizzi",
+                "target/debug/dizzi",
+                Some(built),
+                &files
+            ),
+            None
+        );
+        assert_eq!(
+            stale_artifact_note(
+                "target/debug/dizzi",
+                "target/debug/dizzi",
+                Some(changed),
+                &files
+            ),
+            None
         );
     }
 

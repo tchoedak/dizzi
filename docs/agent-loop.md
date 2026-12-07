@@ -195,7 +195,13 @@ Rendered fresh before every model request from what the loop observed, never acc
 | `edited this session` | Files changed through `write_file` and `edit_file`, newest first, 8 shown. |
 | `last check` | The last check command (a test, build, lint or type check, by the evidence gate's classifier), how it ended and how many requests ago. A piped check is judged by its output, as the gate does; if the output says neither, it is `unclear`. |
 | `evidence` | Whether the last code edit is covered by a passing check after it. Prose edits do not count, as in the gate. |
-| `git`, `sandbox` | Body state (12.3): branch and ahead/behind, changed and untracked counts, or why git could not say; the sandbox mode. |
+| `git`, `sandbox` | Body state (12.3): branch and ahead/behind, changed and untracked counts, the first changed tracked file with a count of the rest and whether the tracked changes are staged, unstaged or mixed (`3 changed (focus.rs +2, unstaged)`), or why git could not say; the sandbox mode. |
+
+When bash directly runs an artifact under `target/debug` or `target/release`, dizzi compares its mtime with the source files already reported by the header's git status read.
+If the artifact predates any of them, the model's tool result ends with a short note naming up to three files.
+The note is added after the gate, so dizzid, the evidence gate and the header still see the raw command output.
+`cargo run` is not checked because the binary it selects is implicit.
+The existing `--no-header` ablation also disables this check because it supplies the changed-file list.
 
 ### How it is sent
 

@@ -395,7 +395,7 @@ notes: Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns
 ## WorkspaceHeaderTransform [Transform]
 group: phase2
 purpose: Render the capped workspace header from what the loop observed (1.1, 1.4, 12.3).
-does: track edits and checks with the evidence gate's classifiers; judge piped checks by their output; read git status for body state
+does: track edits and checks with the evidence gate's classifiers; judge piped checks by their output; read git status for body state, the first changed filename and its staged state
 in: Ledger (goal, turn, edits, last check, context size) and Body (git status, sandbox)
 out: header text, at most 1500 characters
 effects: Body::gather runs git status; the ledger and renderer are pure
@@ -623,11 +623,11 @@ tests: crates/dizzi-cli/tests/intentions_e2e.rs
 ## LoopTools [Adapter]
 group: loop
 purpose: The own loop's tools: read, write and edit files inside the workspace, and run shell commands under Seatbelt (D6).
-does: refuse paths outside the workspace, symlinks included; edit only on exactly one match; kill a command at its timeout; keep the end of long output
+does: refuse paths outside the workspace, symlinks included; edit only on exactly one match; kill a command at its timeout; keep the end of long output; note when an explicitly run target/debug or target/release artifact predates changed source files
 never: write outside the workspace, temporary directories or tool caches when sandboxed; run bash unconfined off macOS unless --no-sandbox
 in: a tool name and its strict-schema input
 out: Outcome: result text, error flag, exit code, and the call in Claude Code's shape for episodes
-effects: filesystem inside the workspace; process spawn (sandbox-exec /bin/sh)
+effects: filesystem inside the workspace, including bounded mtime reads for git-reported changed source files when a local build artifact is run; process spawn (sandbox-exec /bin/sh)
 fails: any failure -> an error result the model sees
 paths: crates/dizzi-loop/src/tools.rs
 tests: crates/dizzi-loop/src/tools.rs
