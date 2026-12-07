@@ -374,6 +374,7 @@ impl Agent {
             Origin::Human => self.ledger.human_turn(input),
             Origin::Review => self.ledger.review_turn(),
         }
+        self.gate.begin_turn();
         match origin {
             Origin::Human => self.push_human(&prompt_id, input)?,
             Origin::Review => {
@@ -703,9 +704,33 @@ impl Agent {
         // saw the raw output above.
         let content = if self.gating {
             let file = o.host_input["file_path"].as_str();
-            let a = self
-                .gate
-                .admit(self.ledger.step, name, input, file, &o.content, o.is_error);
+            let result = if o.exit_code.is_some_and(|code| code != 0) {
+                crate::gating::CommandResult::Exit(o.exit_code.unwrap())
+            } else if o.timed_out {
+                crate::gating::CommandResult::TimedOut(
+                    input["timeout_secs"]
+                        .as_u64()
+                        .unwrap_or(crate::tools::DEFAULT_BASH_SECS)
+                        .clamp(1, crate::tools::MAX_BASH_SECS),
+                )
+            } else if o.interrupted {
+                crate::gating::CommandResult::Interrupted
+            } else if o.exit_code == Some(0) {
+                crate::gating::CommandResult::Success
+            } else {
+                crate::gating::CommandResult::Other
+            };
+            let a = self.gate.admit_command(
+                self.ledger.step,
+                name,
+                input,
+                file,
+                &o.content,
+                crate::gating::CommandOutcome {
+                    is_error: o.is_error,
+                    result,
+                },
+            );
             if let Some(rule) = a.rule {
                 if let Err(e) = self.transcript.gated(
                     prompt_id,
@@ -1124,6 +1149,38 @@ mod tests {
         assert!(
             t.contains("\"subtype\":\"dizzi_gated\"") && t.contains("\"rule\":\"repeat-read\"")
         );
+    }
+
+    #[test]
+    fn no_gating_disables_repeated_failure_nudges() {
+        let bash = |id: &str| {
+            reply(
+                "tool_use",
+                json!([{"type": "tool_use", "id": id, "name": "bash",
+                "input": {"command": "exit 1", "timeout_secs": null, "full_output": null}}]),
+            )
+        };
+        let model = Scripted::new(vec![
+            bash("b1"),
+            bash("b2"),
+            reply("end_turn", json!([{"type": "text", "text": "Stopped."}])),
+        ]);
+        let (_d, mut a) = agent(model.clone(), Arc::new(Recorder::default()));
+        a.gating = false;
+        a.turn("run the failing command twice", Origin::Human)
+            .unwrap();
+        let seen = model.seen.lock().unwrap();
+        let messages = seen[1]["messages"].as_array().unwrap();
+        let prior_result = messages
+            .iter()
+            .flat_map(|message| message["content"].as_array().into_iter().flatten())
+            .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == "b1")
+            .unwrap();
+        assert_eq!(prior_result["content"], "[exit 1]");
+        assert!(!prior_result["content"]
+            .as_str()
+            .unwrap()
+            .contains("already failed"));
     }
 
     #[test]

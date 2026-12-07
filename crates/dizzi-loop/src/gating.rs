@@ -50,6 +50,40 @@ pub enum Rule {
     JsonFold,
 }
 
+/// The bash result class used for same-turn repetition nudges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CommandResult {
+    Exit(i32),
+    TimedOut(u64),
+    Interrupted,
+    Success,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FailureClass {
+    Exit(i32),
+    Timeout,
+    Interrupted,
+}
+
+impl CommandResult {
+    fn failure_class(self) -> Option<FailureClass> {
+        match self {
+            Self::Exit(code) if code != 0 => Some(FailureClass::Exit(code)),
+            Self::TimedOut(_) => Some(FailureClass::Timeout),
+            Self::Interrupted => Some(FailureClass::Interrupted),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandOutcome {
+    pub is_error: bool,
+    pub result: CommandResult,
+}
+
 impl Rule {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -99,10 +133,68 @@ pub struct OutputGate {
     /// Fingerprint -> the first successful call that showed this large output.
     outputs: HashMap<u64, SeenOutput>,
     output_order: VecDeque<u64>,
+    /// (normalized command shape, failure class) -> failures this human turn.
+    failures: HashMap<(u64, FailureClass), usize>,
     pub stats: GateStats,
 }
 
 impl OutputGate {
+    /// Start a human turn; command failure repetition does not cross this boundary.
+    pub fn begin_turn(&mut self) {
+        self.failures.clear();
+    }
+
+    /// Gates a result and adds a nudge when this command shape failed the same
+    /// way earlier in the current turn.
+    pub fn admit_command(
+        &mut self,
+        step: u32,
+        name: &str,
+        input: &Value,
+        file: Option<&str>,
+        content: &str,
+        outcome: CommandOutcome,
+    ) -> Admitted {
+        let CommandOutcome { is_error, result } = outcome;
+        let mut admitted = self.admit(step, name, input, file, content, is_error);
+        if matches!(name, "write_file" | "edit_file") && !is_error {
+            // A rerun after an edit is iteration, not repetition; a time
+            // limit does not care about edits, so timeouts are kept.
+            self.failures
+                .retain(|(_, class), _| !matches!(class, FailureClass::Exit(_)));
+        }
+        if name != "bash" {
+            return admitted;
+        }
+        let Some(class) = result.failure_class() else {
+            return admitted;
+        };
+        let command = input["command"].as_str().unwrap_or_default();
+        if class == FailureClass::Exit(1) && answers_by_exit_status(command) {
+            return admitted;
+        }
+        let shape = command_shape(command);
+        let key = (hash(&shape), class);
+        let count = self.failures.entry(key).or_default();
+        *count += 1;
+        if *count < 2 {
+            return admitted;
+        }
+        let note = match result {
+            CommandResult::Exit(code) => format!("exit {code}"),
+            CommandResult::TimedOut(secs) => format!("killed by the {secs}s limit"),
+            CommandResult::Interrupted => "interrupted".to_string(),
+            _ => unreachable!(),
+        };
+        let prefix = format!(
+            "[this command shape already failed this turn: {} times, {}]\n",
+            count, note
+        );
+        admitted.content.insert_str(0, &prefix);
+        self.stats.admitted += prefix.chars().count() as u64;
+        admitted
+    }
+
     /// Gates one call's output. `name` and `input` are the model's call;
     /// `file` is the resolved path for file tools.
     pub fn admit(
@@ -430,6 +522,133 @@ fn fold_object_arrays(value: &mut Value, folded_count: &mut usize) {
     }
 }
 
+/// Programs whose exit 1 is an answer (no match, files differ, false), not
+/// a failure: repeating them with new arguments is exploration.
+fn answers_by_exit_status(command: &str) -> bool {
+    command
+        .split(['|', ';', '&'])
+        .filter_map(|segment| segment.split_whitespace().next())
+        .map(|p| p.rsplit('/').next().unwrap_or(p))
+        .any(|p| {
+            matches!(
+                p,
+                "grep"
+                    | "egrep"
+                    | "fgrep"
+                    | "rg"
+                    | "ag"
+                    | "ack"
+                    | "diff"
+                    | "cmp"
+                    | "test"
+                    | "["
+                    | "pgrep"
+            )
+        })
+}
+
+/// Keep command identity and subcommands while normalizing values such as
+/// paths, numbers, and quoted strings. Shell operators retain command order.
+fn command_shape(command: &str) -> String {
+    let mut segments = Vec::<(String, Vec<String>)>::new();
+    let mut segment = Vec::new();
+    let mut token = String::new();
+    let mut quote = None;
+    let mut operator = String::new();
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+                segment.push("<quoted>".into());
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                if !token.is_empty() {
+                    segment.push(std::mem::take(&mut token));
+                }
+                quote = Some(ch);
+            }
+            '&' if chars.peek() == Some(&'&') => {
+                chars.next();
+                if !token.is_empty() {
+                    segment.push(std::mem::take(&mut token));
+                }
+                if !segment.is_empty() {
+                    segments.push((std::mem::take(&mut operator), std::mem::take(&mut segment)));
+                }
+                operator = "&&".into();
+            }
+            '|' | ';' => {
+                let op = if ch == '|' && chars.peek() == Some(&'|') {
+                    chars.next();
+                    "||"
+                } else if ch == '|' {
+                    "|"
+                } else {
+                    ";"
+                };
+                if !token.is_empty() {
+                    segment.push(std::mem::take(&mut token));
+                }
+                if !segment.is_empty() {
+                    segments.push((std::mem::take(&mut operator), std::mem::take(&mut segment)));
+                }
+                operator = op.into();
+            }
+            c if c.is_whitespace() => {
+                if !token.is_empty() {
+                    segment.push(std::mem::take(&mut token));
+                }
+            }
+            _ => token.push(ch),
+        }
+    }
+    if !token.is_empty() {
+        segment.push(token);
+    }
+    if !segment.is_empty() {
+        segments.push((operator, segment));
+    }
+
+    segments
+        .into_iter()
+        .map(|(operator, tokens)| {
+            let Some(program) = tokens.first() else {
+                return String::new();
+            };
+            let program = std::path::Path::new(program)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(program);
+            let mut out = vec![program.to_string()];
+            let subcommand = matches!(
+                program,
+                "cargo" | "git" | "npm" | "npx" | "pnpm" | "yarn" | "docker" | "kubectl" | "dizzi"
+            );
+            let mut kept_subcommand = false;
+            for arg in tokens.iter().skip(1) {
+                if subcommand && !kept_subcommand && !arg.starts_with('-') && !arg.starts_with('<')
+                {
+                    out.push(arg.clone());
+                    kept_subcommand = true;
+                } else if arg.starts_with('-') {
+                    out.push(match arg.split_once('=') {
+                        Some((flag, _)) => format!("{flag}=<arg>"),
+                        None => arg.clone(),
+                    });
+                } else {
+                    out.push("<arg>".into());
+                }
+            }
+            format!("{operator} {}", out.join(" ")).trim().to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(" && ")
+}
+
 fn pass(content: &str) -> Admitted {
     Admitted {
         content: content.to_string(),
@@ -590,6 +809,232 @@ mod tests {
 
     fn bash(command: &str) -> Value {
         json!({"command": command, "timeout_secs": null, "full_output": null})
+    }
+
+    fn command_outcome(is_error: bool, result: CommandResult) -> CommandOutcome {
+        CommandOutcome { is_error, result }
+    }
+
+    #[test]
+    fn an_edit_between_failing_runs_is_iteration_but_a_timeout_still_counts() {
+        let mut g = OutputGate::default();
+        let fail = |g: &mut OutputGate, step, cmd: &str, r| {
+            g.admit_command(
+                step,
+                "bash",
+                &bash(cmd),
+                None,
+                "x",
+                command_outcome(true, r),
+            )
+            .content
+        };
+        fail(&mut g, 1, "cargo test -p a", CommandResult::Exit(101));
+        fail(
+            &mut g,
+            2,
+            "sleep 590 && ./sweep.sh",
+            CommandResult::TimedOut(600),
+        );
+        let edit = json!({"path": "src/lib.rs", "old_string": "a", "new_string": "b"});
+        g.admit_command(
+            3,
+            "edit_file",
+            &edit,
+            None,
+            "edited",
+            command_outcome(false, CommandResult::Other),
+        );
+        assert_eq!(
+            fail(&mut g, 4, "cargo test -p a", CommandResult::Exit(101)),
+            "x"
+        );
+        assert!(fail(
+            &mut g,
+            5,
+            "sleep 591 && ./sweep.sh",
+            CommandResult::TimedOut(600)
+        )
+        .starts_with("[this command shape already failed this turn: 2 times"));
+    }
+
+    #[test]
+    fn a_search_that_finds_nothing_is_not_a_failure() {
+        let mut g = OutputGate::default();
+        for (step, cmd) in [
+            (1, "rg foo src"),
+            (2, "rg bar src"),
+            (3, "grep -rn baz . | head"),
+        ] {
+            let a = g.admit_command(
+                step,
+                "bash",
+                &bash(cmd),
+                None,
+                "[exit 1]",
+                command_outcome(true, CommandResult::Exit(1)),
+            );
+            assert_eq!(a.content, "[exit 1]", "{cmd}");
+        }
+        // A real error from the same tool still counts.
+        g.admit_command(
+            4,
+            "bash",
+            &bash("rg [ src"),
+            None,
+            "e",
+            command_outcome(true, CommandResult::Exit(2)),
+        );
+        let a = g.admit_command(
+            5,
+            "bash",
+            &bash("rg ( src"),
+            None,
+            "e",
+            command_outcome(true, CommandResult::Exit(2)),
+        );
+        assert!(
+            a.content.starts_with("[this command shape already failed"),
+            "{}",
+            a.content
+        );
+    }
+
+    #[test]
+    fn repeated_failed_command_shapes_nudge_even_when_full_output_is_requested() {
+        let mut g = OutputGate::default();
+        let first = g.admit_command(
+            1,
+            "bash",
+            &bash("sleep 590 && cargo bench target-a"),
+            None,
+            "partial output",
+            command_outcome(true, CommandResult::TimedOut(600)),
+        );
+        assert_eq!(first.content, "partial output");
+        let mut full = bash("sleep 591 && cargo bench target-b");
+        full["full_output"] = json!(true);
+        let second = g.admit_command(
+            2,
+            "bash",
+            &full,
+            None,
+            "partial output",
+            command_outcome(true, CommandResult::TimedOut(600)),
+        );
+        assert!(second.content.starts_with(
+            "[this command shape already failed this turn: 2 times, killed by the 600s limit]\n"
+        ));
+        assert!(second.content.ends_with("partial output"));
+
+        let distinct = g.admit_command(
+            3,
+            "bash",
+            &bash("cargo build target-b"),
+            None,
+            "another failure",
+            command_outcome(true, CommandResult::TimedOut(600)),
+        );
+        assert_eq!(distinct.content, "another failure");
+    }
+
+    #[test]
+    fn command_shape_buckets_values_but_preserves_program_and_subcommand() {
+        assert_eq!(
+            command_shape("sleep 590 && cargo bench target-a"),
+            command_shape("sleep 591 && cargo bench target-b")
+        );
+        assert_eq!(
+            command_shape("cargo bench --timeout=590 target-a"),
+            command_shape("cargo bench --timeout=591 target-b")
+        );
+        assert_ne!(command_shape("cargo test"), command_shape("cargo build"));
+        assert_ne!(
+            command_shape("cargo test -p dizzi"),
+            command_shape("cargo build -p dizzi")
+        );
+        assert_ne!(
+            command_shape("cargo test"),
+            command_shape("cargo test --release")
+        );
+        assert_eq!(
+            command_shape("cargo test /tmp/work/file.rs"),
+            command_shape("cargo test /tmp/other/file.rs")
+        );
+        assert_ne!(
+            command_shape("cargo test && grep fail log.txt"),
+            command_shape("cargo test || grep fail log.txt")
+        );
+    }
+
+    #[test]
+    fn only_the_same_failure_class_repeats_within_a_turn() {
+        let mut g = OutputGate::default();
+        g.admit_command(
+            1,
+            "bash",
+            &bash("cargo test"),
+            None,
+            "failed",
+            command_outcome(true, CommandResult::Exit(101)),
+        );
+        let timeout = g.admit_command(
+            2,
+            "bash",
+            &bash("cargo test"),
+            None,
+            "failed",
+            command_outcome(true, CommandResult::TimedOut(600)),
+        );
+        assert_eq!(timeout.content, "failed");
+        let same_exit = g.admit_command(
+            3,
+            "bash",
+            &bash("cargo test"),
+            None,
+            "again",
+            command_outcome(true, CommandResult::Exit(101)),
+        );
+        assert!(same_exit
+            .content
+            .starts_with("[this command shape already failed this turn: 2 times, exit 101]\n"));
+
+        g.begin_turn();
+        let next_turn = g.admit_command(
+            4,
+            "bash",
+            &bash("cargo test"),
+            None,
+            "again",
+            command_outcome(true, CommandResult::Exit(101)),
+        );
+        assert_eq!(next_turn.content, "again");
+        let success = g.admit_command(
+            5,
+            "bash",
+            &bash("cargo test"),
+            None,
+            "ok",
+            command_outcome(false, CommandResult::Success),
+        );
+        assert_eq!(success.content, "ok");
+
+        let mut timeouts = OutputGate::default();
+        for timeout in [300, 600] {
+            let result = timeouts.admit_command(
+                timeout as u32,
+                "bash",
+                &bash("cargo bench target-a"),
+                None,
+                "timed out",
+                command_outcome(true, CommandResult::TimedOut(timeout)),
+            );
+            if timeout == 600 {
+                assert!(result.content.starts_with(
+                    "[this command shape already failed this turn: 2 times, killed by the 600s limit]\n"
+                ));
+            }
+        }
     }
 
     fn test_output(results: &[(&str, &str)], secs: &str, summary: &str) -> String {

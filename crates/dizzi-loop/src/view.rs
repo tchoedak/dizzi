@@ -177,6 +177,8 @@ mod tests {
             content: content.into(),
             is_error,
             exit_code,
+            timed_out: false,
+            interrupted: false,
             host_tool: String::new(),
             host_input: json!({}),
         }

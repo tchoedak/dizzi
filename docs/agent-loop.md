@@ -227,6 +227,7 @@ Tool output is the bulk of a coding session's context: a test suite rerun after 
 | Repeat read | `read_file` of the same file and range whose content is unchanged since an earlier read this session | A pointer: unchanged since the read N requests ago, still above. |
 | Repeat run | `bash` with the same command as an earlier call | The lines that are new since that run, with runs of unchanged lines folded to a count, and always its last 3 lines (the summary and `[exit N]`). If nothing is new, it says the output is the same, with the last lines. |
 | Repeat output | Successful `bash` output over 1,000 characters whose cleaned content matches a recent successful output from a different command | A reference to the earlier command, plus the first and last 3 lines. Failed calls are never collapsed by this rule. |
+| Repeated failure | A normalized `bash` command shape failed earlier in the same human turn with the same exit code, timeout, or interrupt | One line before the result says how many times that shape has failed and the failure class. The result body is unchanged. |
 | Flood | Any `bash` output with 5 or more consecutive lines that differ only in numbers (progress, chunk counters, parameterized test names) | The first two and last line of each run, with a count. |
 | JSON shape | A successful `bash` output of at least 4,000 characters that parses as JSON with an array of at least 4 objects sharing one key set, or as JSON-lines whose rows all share one key set | The first object of each such array plus a count marker; JSON-lines keep the first row plus a count. Top-level scalar fields remain. The note says the other values are not shown. |
 
@@ -237,6 +238,7 @@ Tool output is the bulk of a coding session's context: a test suite rerun after 
 - **Never worth a note.** A gated version must save at least 200 characters, or the raw output passes.
 - **Every gated output says how to see all of it:** `full_output: true` on the call, a field on `read_file` and `bash`.
 - **Only the model's copy changes.** dizzid's episodes, the evidence gate, predictions and the workspace header see the raw output.
+- **Failure nudges are turn-scoped.** A successful file edit resets the exit-code counts (a rerun after an edit is iteration), but not timeouts, which edits do not change. Exit 1 from programs that answer by exit status (`grep`, `rg`, `diff`, `test` and the like) is not a failure. Nudges apply with `full_output: true`, and `--no-gating` disables them with the rest of the output gate.
 - **Recorded:** each gated call is a `system` entry in the transcript (`subtype: dizzi_gated`, with the rule and raw and admitted sizes). After a turn the CLI prints the session's admitted share: `[tool output: X of Y chars admitted (Z% held back), N calls gated]`.
 - **Ablation:** `dizzi run --no-gating`.
 
