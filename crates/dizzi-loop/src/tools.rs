@@ -140,6 +140,10 @@ pub struct Outcome {
     pub content: String,
     pub is_error: bool,
     pub exit_code: Option<i32>,
+    /// True when bash reached its configured deadline.
+    pub timed_out: bool,
+    /// True when the human interrupted bash.
+    pub interrupted: bool,
     /// Claude Code's name and input shape for the call.
     pub host_tool: String,
     pub host_input: Value,
@@ -260,6 +264,8 @@ impl Workspace {
                 content: format!("not run: {why}"),
                 is_error: true,
                 exit_code: None,
+                timed_out: false,
+                interrupted: false,
                 host_tool: name.to_string(),
                 host_input: input.clone(),
             };
@@ -275,6 +281,8 @@ impl Workspace {
                 content: format!("unknown tool {other}"),
                 is_error: true,
                 exit_code: None,
+                timed_out: false,
+                interrupted: false,
                 host_tool: other.to_string(),
                 host_input: input.clone(),
             },
@@ -290,6 +298,8 @@ impl Workspace {
             content,
             is_error,
             exit_code: None,
+            timed_out: false,
+            interrupted: false,
             host_tool: tool.to_string(),
             host_input: json!({"file_path": path.display().to_string()}),
         }
@@ -370,6 +380,8 @@ impl Workspace {
             content: e,
             is_error: true,
             exit_code: None,
+            timed_out: false,
+            interrupted: false,
             host_tool: "Bash".into(),
             host_input: host_input.clone(),
         };
@@ -474,6 +486,8 @@ impl Workspace {
                 },
                 is_error: true,
                 exit_code: None,
+                timed_out: !interrupted,
+                interrupted,
                 host_tool: "Bash".into(),
                 host_input,
             },
@@ -487,6 +501,8 @@ impl Workspace {
                     ),
                     is_error: code != Some(0),
                     exit_code: code,
+                    timed_out: false,
+                    interrupted: false,
                     host_tool: "Bash".into(),
                     host_input,
                 }
@@ -661,6 +677,7 @@ mod tests {
             slow.is_error && slow.content.contains("[killed after 1s]"),
             "{slow:?}"
         );
+        assert!(slow.timed_out && !slow.interrupted, "{slow:?}");
     }
 
     #[test]
@@ -700,6 +717,7 @@ mod tests {
             &json!({"command": "sleep 30 & exit 0", "timeout_secs": null}),
         );
         assert!(r.content.contains("the human interrupted"), "{r:?}");
+        assert!(r.interrupted && !r.timed_out, "{r:?}");
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 

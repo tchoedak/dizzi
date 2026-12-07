@@ -414,7 +414,7 @@ out: Admitted: the model's copy and the rule that changed it
 effects: none: pure, with session memory of what was shown
 paths: crates/dizzi-loop/src/gating.rs
 tests: crates/dizzi-loop/src/gating.rs; crates/dizzi-loop/src/agent.rs
-notes: Built 2026-11-25 (docs/agent-loop.md section 6). Not yet: stack traces collapsed to novel frames. Ablation: dizzi run --no-gating; per call full_output: true.
+notes: Built 2026-11-25 (docs/agent-loop.md section 6). Same-turn repeated bash failure shapes get a model-only nudge, including with full_output: true. Not yet: stack traces collapsed to novel frames. Ablation: dizzi run --no-gating; per call full_output: true.
 
 ## TraceViewerEntry [Entry] (proposed)
 group: feedback
