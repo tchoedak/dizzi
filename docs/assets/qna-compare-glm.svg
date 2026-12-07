@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="860" height="360" viewBox="0 0 860 360">
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="316" viewBox="0 0 860 316">
 <rect width="100%" height="100%" fill="white"/>
-<text x="20" y="30" font-family="Helvetica,Arial" font-size="17" font-weight="bold" fill="#111">SWE-Atlas Codebase QnA - dizzi runs against Artificial Analysis pairs</text>
+<text x="20" y="30" font-family="Helvetica,Arial" font-size="17" font-weight="bold" fill="#111">GLM-5.3-Flash - dizzi against published pairs (SWE-Atlas Codebase QnA)</text>
 <text x="20" y="50" font-family="Helvetica,Arial" font-size="11.5" fill="#777">AA numbers: 3 attempts, AA-variant dataset/judge. Ours: 1 attempt, Scale dataset/judge. Bar = score, right label = input tokens/task.</text>
 <rect x="230" y="60" width="471" height="26" fill="#1c7ff8" rx="3"/>
 <text x="236" y="78" font-family="Helvetica,Arial" font-size="13.5" font-weight="600" fill="#fff">58.9%</text>
@@ -14,16 +14,12 @@
 <text x="236" y="166" font-family="Helvetica,Arial" font-size="13.5" font-weight="600" fill="#fff">46.5%</text>
 <text x="224" y="166" text-anchor="end" font-family="Helvetica,Arial" font-size="12.5" fill="#333">Codex + GLM-5.3-Flash</text>
 <text x="610" y="166" font-family="Helvetica,Arial" font-size="11.5" fill="#666">6.2M in/task</text>
-<rect x="230" y="192" width="479" height="26" fill="#e8c96a" rx="3"/>
-<text x="236" y="210" font-family="Helvetica,Arial" font-size="13.5" font-weight="600" fill="#fff">59.9%</text>
-<text x="224" y="210" text-anchor="end" font-family="Helvetica,Arial" font-size="12.5" fill="#333">Codex + GPT-6.1 Sol</text>
-<text x="717" y="210" font-family="Helvetica,Arial" font-size="11.5" fill="#666">3.2M in/task</text>
-<rect x="230" y="236" width="527" height="26" fill="#dda66b" rx="3"/>
-<text x="236" y="254" font-family="Helvetica,Arial" font-size="13.5" font-weight="600" fill="#fff">65.9%</text>
-<text x="224" y="254" text-anchor="end" font-family="Helvetica,Arial" font-size="12.5" fill="#333">Claude Code + Claude Opus 5.5</text>
-<text x="765" y="254" font-family="Helvetica,Arial" font-size="11.5" fill="#666">14.8M in/task</text>
-<rect x="230" y="280" width="535" height="26" fill="#1c7ff8" rx="3"/>
-<text x="236" y="298" font-family="Helvetica,Arial" font-size="13.5" font-weight="600" fill="#fff">66.9%</text>
-<text x="224" y="298" text-anchor="end" font-family="Helvetica,Arial" font-size="12.5" fill="#333">dizzi + Claude Opus 5.5</text>
-<text x="773" y="298" font-family="Helvetica,Arial" font-size="11.5" fill="#666">6.1M in/task</text>
+<rect x="230" y="192" width="452" height="26" fill="#c9d1d9" rx="3"/>
+<text x="236" y="210" font-family="Helvetica,Arial" font-size="13.5" font-weight="600" fill="#fff">56.5%</text>
+<text x="224" y="210" text-anchor="end" font-family="Helvetica,Arial" font-size="12.5" fill="#333">Grok Build + GLM-5.3-Flash</text>
+<text x="690" y="210" font-family="Helvetica,Arial" font-size="11.5" fill="#666">5.5M in/task</text>
+<rect x="230" y="236" width="447" height="26" fill="#c9d1d9" rx="3"/>
+<text x="236" y="254" font-family="Helvetica,Arial" font-size="13.5" font-weight="600" fill="#fff">55.9%</text>
+<text x="224" y="254" text-anchor="end" font-family="Helvetica,Arial" font-size="12.5" fill="#333">Kimi Code CLI + GLM-5.3-Flash</text>
+<text x="685" y="254" font-family="Helvetica,Arial" font-size="11.5" fill="#666">7.6M in/task</text>
 </svg>

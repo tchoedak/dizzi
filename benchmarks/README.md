@@ -108,10 +108,14 @@ Against Artificial Analysis's published pairs on their version of the benchmark 
 | dizzi + GLM-5.3-Flash | **58.9%** | 10.40M | 55.0k |
 | Claude Code + GLM-5.3-Flash | 55.6% | 8.33M | 61k |
 | Codex + GLM-5.3-Flash | 46.5% | 6.22M | 26k |
+| Grok Build + GLM-5.3-Flash | 56.5% | 5.50M | 50k |
+| Kimi Code CLI + GLM-5.3-Flash | 55.9% | 7.60M | 59k |
 | Codex + GPT-6.1 Sol | 59.9% | 3.17M | 36k |
 | Claude Code + Claude Opus 5.5 | 65.9% | 14.84M | 215k |
 | dizzi + Claude Opus 5.5 | **66.9%** | 6.06M | 96k |
 
-![SWE-Atlas QnA: dizzi runs against Artificial Analysis pairs](assets/qna-compare.svg)
+![GLM-5.3-Flash on SWE-Atlas QnA: dizzi against published pairs](assets/qna-compare-glm.svg)
 
-Read across it: dizzi's GLM run sits ~3 points and ~2.5M input tokens above the best AA pair for the same model; the Opus comparison is the interesting one - dizzi scores higher than AA's Opus pair at under half the input tokens per task, on a different judge and attempt count, so the honest claim is the direction, not the margin. The chart is `benchmarks/chart_qna_compare.py`'s output; AA's page is the source of its five published numbers.
+![Claude Opus 5.5 on SWE-Atlas QnA: dizzi against published pairs](assets/qna-compare-opus.svg)
+
+Read across them: dizzi's GLM run sits ~3 points and ~2.5M input tokens above the best published pair for the same model; the Opus comparison is the interesting one - dizzi scores higher than AA's Opus pair at under half the input tokens per task, on a different judge and attempt count, so the honest claim is the direction, not the margin. The charts are `benchmarks/chart_qna_compare.py`'s output; AA's page is the source of the published numbers in them.
