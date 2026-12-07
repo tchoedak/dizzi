@@ -395,14 +395,14 @@ notes: Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns
 ## WorkspaceHeaderTransform [Transform]
 group: phase2
 purpose: Render the capped workspace header from what the loop observed (1.1, 1.4, 12.3).
-does: track edits and checks with the evidence gate's classifiers; judge piped checks by their output; read git status for body state
-in: Ledger (goal, turn, edits, last check, context size) and Body (git status, sandbox)
+does: track edits and checks with the evidence gate's classifiers; judge piped checks by their output; read git status for body state and show branch transitions and in-progress git operations
+in: Ledger (goal, turn, edits, last check, context size, prior branch) and Body (git status, git operation, sandbox)
 out: header text, at most 1500 characters
-effects: Body::gather runs git status; the ledger and renderer are pure
-fails: git unavailable -> shown in the header, not hidden
+effects: Body::gather runs git status and reads repository metadata; the ledger and renderer are pure
+fails: git unavailable or metadata unreadable -> shown in the header, not hidden
 paths: crates/dizzi-loop/src/header.rs
 tests: crates/dizzi-loop/src/header.rs; crates/dizzi-loop/src/agent.rs; crates/dizzi-cli/tests/run_e2e.rs
-notes: Built 2026-11-25 without pruning (docs/agent-loop.md section 5): sent as a turn-scoped system message so only the newest copy renders. Ablation: dizzi run --no-header.
+notes: Built 2026-11-25 without pruning (docs/agent-loop.md section 5): sent as a turn-scoped system message so only the newest copy renders. The ledger preserves the prior branch across transcript resume. Ablation: dizzi run --no-header.
 
 ## OutputGatePolicy [Policy]
 group: phase2

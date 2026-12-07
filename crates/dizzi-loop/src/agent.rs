@@ -360,6 +360,7 @@ impl Agent {
     /// end of the user message.
     fn push_header(&mut self, prompt_id: &str) -> Result<()> {
         let body = Body::gather(&self.workspace.root, self.workspace.sandbox);
+        self.ledger.observe_git(&body.git);
         let text = header::render(&self.ledger, &body);
         self.history.header(&text)?;
         self.transcript.header(prompt_id, &text, &self.ledger)
@@ -526,6 +527,7 @@ impl Agent {
         let mut text = nap::checkpoint_request(context);
         if self.header {
             let body = Body::gather(&self.workspace.root, self.workspace.sandbox);
+            self.ledger.observe_git(&body.git);
             text = format!("{}\n\n{text}", header::render(&self.ledger, &body));
         }
         self.history.header(&text)?;
