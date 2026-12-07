@@ -69,6 +69,8 @@ cargo install --git https://github.com/tchoedak/dizzi --locked dizzi
 
 Or download an archive for your platform from [the latest release](https://github.com/tchoedak/dizzi/releases/latest) and put `dizzi` on your `PATH`. The Linux binaries are static, so they run on Alpine and other musl distros too.
 
+**Upgrading:** `brew update && brew upgrade dizzi` (Homebrew checks the tap for new versions only about once a day on its own), `npm install -g dizzi@latest`, or rerun the install script. The next dizzi command or hook replaces a running daemon from an older release.
+
 ## Quick start
 
 ```sh

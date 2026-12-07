@@ -86,7 +86,7 @@
         "does": [
           "render compact output",
           "require interactive human confirmation for protection-lowering commands (6.6)",
-          "start dizzid (`dizzi daemon`) when its socket is unreachable, unless DIZZI_AUTOSTART=off; `dizzi status` never starts it"
+          "start dizzid (`dizzi daemon`) when its socket is unreachable, unless DIZZI_AUTOSTART=off, and replace one from an older release, unless DIZZI_DAEMON_REPLACE=off; `dizzi status` never starts it"
         ],
         "never": [
           "write stores directly"

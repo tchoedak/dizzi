@@ -1,0 +1,84 @@
+# Releases whatever version main carries, once ci passes on it.
+#
+# A release is: merge a pull request that bumps `version` in Cargo.toml
+# (scripts/release.sh opens one). When ci passes on that commit, this
+# starts release.yml with the tag, and the release creates the tag. There
+# is no tag to push by hand. A version that already has a release, or a
+# release already running, is left alone, so every other push is a no-op.
+name: auto-release
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  # Retry by hand (Actions tab) after fixing whatever stopped a release.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require a passing ci run on main's head
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          EVENT: ${{ github.event.workflow_run.event }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          if [ "$EVENT" != push ]; then
+            echo "ci ran for a $EVENT event, not a push to main; nothing to release"
+            echo "SKIP=1" >> "$GITHUB_ENV"; exit 0
+          fi
+          if [ "$CONCLUSION" != success ]; then
+            echo "::error::ci on main ended '$CONCLUSION' for $RUN_SHA, so nothing was released. Rerun ci; a pass releases it."
+            exit 1
+          fi
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [ "$head" != "$RUN_SHA" ]; then
+            echo "main moved on to $head; ci on that commit decides the release"
+            echo "SKIP=1" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/checkout@v6
+        if: env.SKIP != '1'
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Start the release if this version has none
+        if: env.SKIP != '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          if [ -z "$version" ]; then
+            echo "::error::no version under [workspace.package] in Cargo.toml"; exit 1
+          fi
+          tag="v$version"
+          # A release run in flight may be this version's (its GitHub
+          # release appears only at the end) or a dry run. Wait it out,
+          # then decide from what exists.
+          for _ in $(seq 120); do
+            running=$(gh run list --workflow release.yml --event workflow_dispatch \
+              --json status --jq '[.[] | select(.status != "completed")] | length')
+            [ "$running" = 0 ] && break
+            echo "a release run is in progress; waiting"; sleep 30
+          done
+          if [ "$running" != 0 ]; then
+            echo "::error::a release run is still going after an hour; rerun auto-release when it ends"; exit 1
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag is already released; nothing to do"; exit 0
+          fi
+          gh workflow run release.yml --ref main -f tag="$tag"
+          echo "started the $tag release: https://github.com/$GITHUB_REPOSITORY/actions/workflows/release.yml" | tee -a "$GITHUB_STEP_SUMMARY"

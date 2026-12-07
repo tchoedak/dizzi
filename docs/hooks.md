@@ -8,7 +8,7 @@ Install dizzi:
 curl -LsSf https://github.com/tchoedak/dizzi/releases/latest/download/dizzi-installer.sh | sh
 ```
 
-The first hook or command that needs dizzid starts it (`dizzi daemon`, logging to `~/.dizzi/dizzid.log`); `dizzi status` shows whether it runs and what its configuration leaves off. `DIZZI_AUTOSTART=off` turns that off, and then you start it yourself with `dizzi daemon &`.
+The first hook or command that needs dizzid starts it (`dizzi daemon`, logging to `~/.dizzi/dizzid.log`); `dizzi status` shows whether it runs and what its configuration leaves off. `DIZZI_AUTOSTART=off` turns that off, and then you start it yourself with `dizzi daemon &`. After an upgrade, the first hook or command finds the dizzid from the older release still running, stops it and starts its own, noting `replacing dizzid <old> (pid <n>) with <new>` in the log; a newer or unrecognized version is left alone. `DIZZI_DAEMON_REPLACE=off` keeps the old one.
 
 ## The feedback loop
 
