@@ -22,7 +22,7 @@ use crate::mcp::Mcp;
 use crate::nap;
 use crate::resume::Resumed;
 use crate::sse::Shown;
-use crate::tools::{definitions, Workspace};
+use crate::tools::{check_processes, definitions, Workspace};
 use crate::transcript::Transcript;
 use crate::view::{self, Event, View};
 
@@ -359,10 +359,28 @@ impl Agent {
     /// earlier ones stay in place at no cost; elsewhere a text block at the
     /// end of the user message.
     fn push_header(&mut self, prompt_id: &str) -> Result<()> {
+        self.refresh_background();
         let body = Body::gather(&self.workspace.root, self.workspace.sandbox);
         let text = header::render(&self.ledger, &body);
         self.history.header(&text)?;
-        self.transcript.header(prompt_id, &text, &self.ledger)
+        self.transcript.header(prompt_id, &text, &self.ledger)?;
+        self.ledger.background_rendered();
+        Ok(())
+    }
+
+    fn refresh_background(&mut self) {
+        let pids: Vec<u32> = self
+            .ledger
+            .background
+            .iter()
+            .filter(|job| job.alive)
+            .map(|job| job.pid)
+            .collect();
+        if pids.is_empty() {
+            self.ledger.refresh_background(Ok(Vec::new()));
+            return;
+        }
+        self.ledger.refresh_background(check_processes(&pids));
     }
 
     /// Runs one turn to its end.
@@ -525,11 +543,13 @@ impl Agent {
         self.ledger.request();
         let mut text = nap::checkpoint_request(context);
         if self.header {
+            self.refresh_background();
             let body = Body::gather(&self.workspace.root, self.workspace.sandbox);
             text = format!("{}\n\n{text}", header::render(&self.ledger, &body));
         }
         self.history.header(&text)?;
         self.transcript.header(prompt_id, &text, &self.ledger)?;
+        self.ledger.background_rendered();
         if self.workspace.interrupt.raised() {
             return Ok(false);
         }
@@ -658,6 +678,16 @@ impl Agent {
         });
         let started = std::time::Instant::now();
         let o = self.workspace.run(name, input);
+        if !o.background.is_empty() {
+            self.ledger.background_started(&o.background);
+            for process in &o.background {
+                if let Err(e) = self.transcript.background(prompt_id, process) {
+                    self.say(&format!(
+                        "dizzi: could not record a background process: {e:#}"
+                    ));
+                }
+            }
+        }
         self.view.show(Event::ToolEnd {
             ok: !o.is_error,
             summary: view::summary(name, input, &o),

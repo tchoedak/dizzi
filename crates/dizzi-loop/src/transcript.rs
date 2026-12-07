@@ -132,6 +132,18 @@ impl Transcript {
         )
     }
 
+    /// A child process still running after its bash call returned.
+    pub fn background(
+        &mut self,
+        prompt_id: &str,
+        process: &crate::tools::BackgroundProcess,
+    ) -> Result<()> {
+        self.write(
+            json!({"type": "system", "subtype": "dizzi_background", "isMeta": true,
+            "promptId": prompt_id, "pid": process.pid, "command": process.command}),
+        )
+    }
+
     /// One Messages API response, with the fields Claude Code records: the
     /// model that actually answered (a refusal fallback may change it), the
     /// stop reason and the usage, so a report can price the session.
@@ -213,5 +225,24 @@ mod tests {
         assert_eq!(lines[2]["isMeta"], true);
         let mode = fs::metadata(t.path()).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn a_background_process_is_a_system_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = Transcript::create(dir.path(), "s1").unwrap();
+        t.background(
+            "p1",
+            &crate::tools::BackgroundProcess {
+                pid: 1234,
+                command: "sweep.sh".into(),
+            },
+        )
+        .unwrap();
+        let line: Value = serde_json::from_str(&fs::read_to_string(t.path()).unwrap()).unwrap();
+        assert_eq!(line["type"], "system");
+        assert_eq!(line["subtype"], "dizzi_background");
+        assert_eq!(line["pid"], 1234);
+        assert_eq!(line["command"], "sweep.sh");
     }
 }

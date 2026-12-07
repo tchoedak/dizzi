@@ -378,7 +378,7 @@ paths: crates/dizzi-contracts/src/lib.rs
 ## AgentLoopOrchestrator [Orchestrator]
 group: phase2
 purpose: Phase 2 own agent loop: rebuild workspace each turn, run frame and fine models (1.x, 11.x).
-does: render WorkspaceHeader; gate tool output; call frame and fine models; send HostEvents to dizzid; keep the history through History (pure), the same path resume replays; nap near the context window: a checkpoint, then a fresh conversation (13.3, nap.rs pure); emit what a turn shows as View events; at a terminal a live box that collapses to one line with the mascot's face (focus.rs pure frame)
+does: render WorkspaceHeader; record background processes reported by LoopTools; gate tool output; call frame and fine models; send HostEvents to dizzid; keep the history through History (pure), the same path resume replays; nap near the context window: a checkpoint, then a fresh conversation (13.3, nap.rs pure); emit what a turn shows as View events; at a terminal a live box that collapses to one line with the mascot's face (focus.rs pure frame)
 paths: crates/dizzi-loop/src/agent.rs; crates/dizzi-cli/src/run.rs; crates/dizzi-loop/src/history.rs; crates/dizzi-loop/src/resume.rs; crates/dizzi-loop/src/interrupt.rs; crates/dizzi-loop/src/nap.rs; crates/dizzi-cli/src/editor.rs; crates/dizzi-cli/src/prompt.rs; crates/dizzi-loop/src/instructions.rs; crates/dizzi-loop/src/view.rs; crates/dizzi-cli/src/focus.rs; crates/dizzi-cli/src/mascot.rs; crates/dizzi-cli/src/tty.rs; crates/dizzi-cli/src/markdown.rs; crates/dizzi-cli/src/theme.rs
 notes: Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns, tool dispatch, gate continuations, the background review; the workspace header and the output gate added 2026-11-25; streaming 2026-11-29; resume (dizzi run --resume, the history replayed from the transcript byte for byte) 2026-11-30; Ctrl-C interrupts (the request on its own thread, the command's process group killed) 2026-11-30; naps at 800k tokens of context (--nap-at, --no-nap) 2026-11-30; a raw-mode line editor for the prompt at a terminal (multi-line pastes, no line limit, history) 2026-11-30; the API's server-side web search and fetch (--no-web), with pause_turn resumed 2026-11-30; the human's own instructions (~/.dizzi/AGENTS.md, else Claude Code's user CLAUDE.md) with nested includes 2026-11-30. The turn as View events, drawn at a terminal as a live box that collapses to one line with the mascot's face ([^_^] verified, [°_°] unverified, [x_x] stopped), --plain for lines 2026-12-01. Answers render their inline markdown at a color terminal (bold, highlighted code, URLs as OSC 8 hyperlinks; markdown.rs pure) and /clear starts a new session in place (Agent::restart) 2026-12-02; block markdown (ATX and setext headings, `~~~` and longer fences, rules, quotes, task boxes, GFM tables, footnotes) and CommonMark emphasis pairing (italic, strikethrough, escapes) 2026-12-02; color themes (ink, nightlight, daybreak; --theme, DIZZI_THEME; theme.rs pure), the prompt's status row with breathing z's (mascot::breath pure) and its two-column, space-wrapped message layout 2026-12-02.
 -> calls WorkspaceHeaderTransform (Ledger -> header)
@@ -395,11 +395,11 @@ notes: Built 2026-11-24 as the Phase 2 tracer bullet (docs/agent-loop.md): turns
 ## WorkspaceHeaderTransform [Transform]
 group: phase2
 purpose: Render the capped workspace header from what the loop observed (1.1, 1.4, 12.3).
-does: track edits and checks with the evidence gate's classifiers; judge piped checks by their output; read git status for body state
+does: track edits and checks with the evidence gate's classifiers; judge piped checks by their output; read git status and check recorded background PIDs for body state
 in: Ledger (goal, turn, edits, last check, context size) and Body (git status, sandbox)
 out: header text, at most 1500 characters
-effects: Body::gather runs git status; the ledger and renderer are pure
-fails: git unavailable -> shown in the header, not hidden
+effects: Body::gather runs git status; liveness checks run one ps query when tracked jobs are alive; the renderer is pure
+fails: git unavailable or a background liveness check error -> shown in the header, not hidden
 paths: crates/dizzi-loop/src/header.rs
 tests: crates/dizzi-loop/src/header.rs; crates/dizzi-loop/src/agent.rs; crates/dizzi-cli/tests/run_e2e.rs
 notes: Built 2026-11-25 without pruning (docs/agent-loop.md section 5): sent as a turn-scoped system message so only the newest copy renders. Ablation: dizzi run --no-header.
@@ -623,22 +623,22 @@ tests: crates/dizzi-cli/tests/intentions_e2e.rs
 ## LoopTools [Adapter]
 group: loop
 purpose: The own loop's tools: read, write and edit files inside the workspace, and run shell commands under Seatbelt (D6).
-does: refuse paths outside the workspace, symlinks included; edit only on exactly one match; kill a command at its timeout; keep the end of long output
+does: refuse paths outside the workspace, symlinks included; edit only on exactly one match; distinguish tool-call timeouts; inspect the command's process group after normal shell exit and report survivors; keep the end of long output
 never: write outside the workspace, temporary directories or tool caches when sandboxed; run bash unconfined off macOS unless --no-sandbox
 in: a tool name and its strict-schema input
 out: Outcome: result text, error flag, exit code, and the call in Claude Code's shape for episodes
-effects: filesystem inside the workspace; process spawn (sandbox-exec /bin/sh)
+effects: filesystem inside the workspace; process spawn (sandbox-exec /bin/sh); process-group probe and ps listing after normal shell exit
 fails: any failure -> an error result the model sees
 paths: crates/dizzi-loop/src/tools.rs
 tests: crates/dizzi-loop/src/tools.rs
-notes: MCP tools (mcp__<server>__<tool>) dispatch through Workspace::run to McpClientAdapter since 2026-12-02; the sandbox also denies reading ~/.dizzi/mcp.toml, which can hold tokens.
+notes: MCP tools (mcp__<server>__<tool>) dispatch through Workspace::run to McpClientAdapter since 2026-12-02; process signaling can be denied by the sandbox and is reported visibly; the sandbox also denies reading ~/.dizzi/mcp.toml, which can hold tokens.
 -> calls McpClientAdapter (mcp__ tool call)
 
 ## TranscriptSink [Sink]
 group: loop
 purpose: The own loop's session as Claude Code-shaped JSONL, so dizzid's transcript readers work unchanged.
 owns: ~/.dizzi/sessions/<session>.jsonl (0600)
-does: human prompts as string user entries; injected text as isMeta entries; RFC 3339 UTC timestamps dizzid parses
+does: human prompts as string user entries; injected text as isMeta entries; background PID and command system entries; RFC 3339 UTC timestamps dizzid parses
 effects: append to a file
 fails: write error -> the turn fails loudly
 paths: crates/dizzi-loop/src/transcript.rs

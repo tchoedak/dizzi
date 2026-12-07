@@ -196,6 +196,14 @@ Rendered fresh before every model request from what the loop observed, never acc
 | `last check` | The last check command (a test, build, lint or type check, by the evidence gate's classifier), how it ended and how many requests ago. A piped check is judged by its output, as the gate does; if the output says neither, it is `unclear`. |
 | `evidence` | Whether the last code edit is covered by a passing check after it. Prose edits do not count, as in the gate. |
 | `git`, `sandbox` | Body state (12.3): branch and ahead/behind, changed and untracked counts, or why git could not say; the sandbox mode. |
+| `background` | Processes still in the command's process group after a normal shell exit, rechecked before each request with one `ps` query while tracked jobs are alive; an exited process is shown once. |
+
+Bash timeouts say that this tool call's limit was reached and the process group was killed, distinct from a human interrupt or a command exit.
+After a normal return, dizzi checks the command's process group outside the shell and records surviving PIDs in the tool result and transcript.
+Before each request, one `ps -o pid= -p ...` call checks recorded PIDs while any are believed alive.
+PID reuse can make an exited process appear alive.
+If process inspection fails, the header says so instead of guessing.
+The header line is covered by `dizzi run --no-header`.
 
 ### How it is sent
 
