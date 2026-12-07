@@ -451,11 +451,12 @@ mod tests {
         assert!(list_models(&ollama, None)
             .unwrap_err()
             .contains("ollama pull"));
-        // A port nothing listens on.
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/v1", free.local_addr().unwrap());
-        drop(free);
-        let e = list_models(&Target::custom("h", &url), None).unwrap_err();
+        // A port nothing listens on. Not a freed ephemeral port: tests
+        // running in parallel bind ephemeral ports for their own servers and
+        // can take it before this connects. Port 1 is privileged and never
+        // handed out by a bind to port 0.
+        let url = "http://127.0.0.1:1/v1";
+        let e = list_models(&Target::custom("h", url), None).unwrap_err();
         assert!(e.starts_with("nothing answers at 127.0.0.1:"), "{e}");
     }
 
