@@ -407,7 +407,7 @@ notes: Built 2026-11-25 without pruning (docs/agent-loop.md section 5): sent as 
 ## OutputGatePolicy [Policy]
 group: phase2
 purpose: Decide what of each tool output enters the conversation (8.2 sensory gating, 8.3 habituation).
-does: unchanged reread -> pointer to the earlier read; rerun -> only lines changed from the previous run, plus its last lines; flood of near-identical lines -> first and last; strip terminal control
+does: unchanged reread -> pointer to the earlier read; rerun -> only lines changed from the previous run, plus its last lines; repeated large successful command output -> fingerprint reference with its first and last lines; flood of near-identical lines -> first and last; strip terminal control
 never: gate what dizzid, the evidence gate or the header see; fold anything the model has not been shown (the history is never pruned)
 in: the call, its resolved file, its raw output
 out: Admitted: the model's copy and the rule that changed it

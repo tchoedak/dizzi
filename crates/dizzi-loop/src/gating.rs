@@ -16,7 +16,7 @@
 //! passes it through whole. Ablation: `dizzi run --no-gating`.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 
@@ -30,6 +30,10 @@ pub const MIN_SAVING: usize = 200;
 pub const FLOOD_RUN: usize = 5;
 /// A rerun's last lines, always shown: its summary and exit status.
 pub const KEEP_LAST: usize = 3;
+/// Successful command outputs larger than this may be referenced by fingerprint.
+pub const REPEAT_OUTPUT_MIN_CHARS: usize = 1_000;
+const REPEAT_OUTPUT_HISTORY: usize = 32;
+const REPEAT_OUTPUT_LABEL_CHARS: usize = 120;
 
 const FULL: &str = "pass full_output: true to see all of it";
 
@@ -37,6 +41,7 @@ const FULL: &str = "pass full_output: true to see all of it";
 pub enum Rule {
     RepeatRead,
     RepeatRun,
+    RepeatOutput,
     Flood,
 }
 
@@ -45,6 +50,7 @@ impl Rule {
         match self {
             Rule::RepeatRead => "repeat-read",
             Rule::RepeatRun => "repeat-run",
+            Rule::RepeatOutput => "repeat-output",
             Rule::Flood => "flood",
         }
     }
@@ -70,12 +76,23 @@ pub struct GateStats {
 /// A read: the file, its offset and its limit.
 type ReadKey = (String, Option<u64>, Option<u64>);
 
+#[derive(Debug, Clone)]
+struct SeenOutput {
+    command_hash: u64,
+    command: String,
+    step: u32,
+    chars: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct OutputGate {
     /// (file, offset, limit) -> (content hash, request it was shown at).
     reads: HashMap<ReadKey, (u64, u32)>,
     /// command -> (its cleaned output, request it ran at).
     runs: HashMap<String, (String, u32)>,
+    /// Fingerprint -> the first successful call that showed this large output.
+    outputs: HashMap<u64, SeenOutput>,
+    output_order: VecDeque<u64>,
     pub stats: GateStats,
 }
 
@@ -94,7 +111,7 @@ impl OutputGate {
         let full = input["full_output"].as_bool() == Some(true);
         let a = match name {
             "read_file" if !is_error => self.read(step, input, file, content, full),
-            "bash" => self.run(step, input, content, full),
+            "bash" => self.run(step, input, content, full, is_error),
             _ => pass(content),
         };
         self.stats.raw += content.chars().count() as u64;
@@ -134,11 +151,21 @@ impl OutputGate {
         }
     }
 
-    fn run(&mut self, step: u32, input: &Value, content: &str, full: bool) -> Admitted {
+    fn run(
+        &mut self,
+        step: u32,
+        input: &Value,
+        content: &str,
+        full: bool,
+        is_error: bool,
+    ) -> Admitted {
         let command = input["command"].as_str().unwrap_or_default().to_string();
         let cleaned = collapse_floods(&strip_terminal(content));
-        let previous = self.runs.insert(command, (cleaned.clone(), step));
+        let previous = self.runs.insert(command.clone(), (cleaned.clone(), step));
         if full {
+            if !is_error {
+                self.remember_output(&command, step, &cleaned);
+            }
             return pass(content);
         }
         if let Some((before, at)) = previous {
@@ -149,11 +176,110 @@ impl OutputGate {
                 }
             }
         }
+        if !is_error {
+            if let Some(a) = self.repeat_output(step, &command, content, &cleaned) {
+                return a;
+            }
+            // Fingerprinted by its cleaned content, so an output whose floods
+            // were folded still matches a later identical one.
+            self.remember_output(&command, step, &cleaned);
+        }
         if cleaned != content {
             return worth(content, cleaned, Rule::Flood);
         }
         pass(content)
     }
+
+    fn repeat_output(
+        &mut self,
+        step: u32,
+        command: &str,
+        content: &str,
+        cleaned: &str,
+    ) -> Option<Admitted> {
+        let chars = cleaned.chars().count();
+        if chars < REPEAT_OUTPUT_MIN_CHARS {
+            return None;
+        }
+        let fingerprint = hash(cleaned);
+        if let Some(previous) = self.outputs.get(&fingerprint) {
+            if previous.command_hash != hash(command) {
+                let gated = format!(
+                    "[output identical to `{}` {} ({} chars); first and last 3 lines below; {FULL}]\n{}",
+                    previous.command,
+                    ago(step, previous.step),
+                    format_chars(previous.chars),
+                    first_and_last_lines(cleaned, KEEP_LAST),
+                );
+                let admitted = worth(content, gated, Rule::RepeatOutput);
+                if admitted.rule.is_some() {
+                    return Some(admitted);
+                }
+            }
+        }
+        None
+    }
+
+    fn remember_output(&mut self, command: &str, step: u32, content: &str) {
+        let chars = content.chars().count();
+        if chars < REPEAT_OUTPUT_MIN_CHARS {
+            return;
+        }
+        let fingerprint = hash(content);
+        if self.outputs.contains_key(&fingerprint) {
+            return;
+        }
+        self.outputs.insert(
+            fingerprint,
+            SeenOutput {
+                command_hash: hash(command),
+                command: compact_label(command),
+                step,
+                chars,
+            },
+        );
+        self.output_order.push_back(fingerprint);
+        while self.output_order.len() > REPEAT_OUTPUT_HISTORY {
+            if let Some(oldest) = self.output_order.pop_front() {
+                self.outputs.remove(&oldest);
+            }
+        }
+    }
+}
+
+fn format_chars(chars: usize) -> String {
+    if chars >= 1_000 {
+        format!("{:.1}k", chars as f64 / 1_000.0)
+    } else {
+        chars.to_string()
+    }
+}
+
+fn compact_label(command: &str) -> String {
+    let one_line = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= REPEAT_OUTPUT_LABEL_CHARS {
+        return one_line;
+    }
+    let mut short: String = one_line
+        .chars()
+        .take(REPEAT_OUTPUT_LABEL_CHARS - 1)
+        .collect();
+    short.push('…');
+    short
+}
+
+fn first_and_last_lines(output: &str, keep: usize) -> String {
+    let lines: Vec<_> = output.lines().collect();
+    if lines.len() <= keep * 2 {
+        return lines.join("\n");
+    }
+    lines
+        .iter()
+        .take(keep)
+        .chain(lines.iter().skip(lines.len() - keep))
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn pass(content: &str) -> Admitted {
@@ -466,14 +592,124 @@ mod tests {
             a.content
         );
         assert_eq!(a.content.lines().count(), 1 + KEEP_LAST);
-        // Another command is not a rerun; full_output passes whole.
+        // Another command with the same large output gets a fingerprint reference.
         assert_eq!(
             g.admit(3, "bash", &bash("cargo test -p x"), None, &out, false)
                 .rule,
-            None
+            Some(Rule::RepeatOutput)
         );
         let full = json!({"command": "cargo test", "timeout_secs": null, "full_output": true});
         assert_eq!(g.admit(4, "bash", &full, None, &out, false).content, out);
+    }
+
+    #[test]
+    fn identical_large_output_from_a_different_command_points_back_to_prior_call() {
+        let mut g = OutputGate::default();
+        let out = format!(
+            "{}\n[exit 0]",
+            (0..100)
+                .map(|i| format!("record {} {}", letters(i), "x".repeat(30)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let first = g.admit(4, "bash", &bash("cargo test | grep a"), None, &out, false);
+        assert_eq!(first.rule, None);
+
+        let same = g.admit(7, "bash", &bash("cargo test | grep b"), None, &out, false);
+        assert_eq!(same.rule, Some(Rule::RepeatOutput), "{}", same.content);
+        assert!(
+            same.content.contains("cargo test | grep a"),
+            "{}",
+            same.content
+        );
+        assert!(same.content.contains("3 requests ago"), "{}", same.content);
+        assert!(
+            same.content.contains("first and last 3 lines"),
+            "{}",
+            same.content
+        );
+        assert!(
+            same.content.contains("pass full_output"),
+            "{}",
+            same.content
+        );
+        assert!(
+            same.content.contains("record aa") && same.content.contains("record dv"),
+            "{}",
+            same.content
+        );
+        assert_eq!(same.content.lines().count(), 1 + 6);
+    }
+
+    #[test]
+    fn repeat_output_does_not_hide_failures_small_or_distinct_outputs() {
+        let mut g = OutputGate::default();
+        let out = format!(
+            "{}\n[exit 0]",
+            (0..100)
+                .map(|i| format!("record {} {}", letters(i), "x".repeat(30)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        g.admit(1, "bash", &bash("cmd a"), None, &out, false);
+
+        let failed = out.clone();
+        assert_eq!(
+            g.admit(2, "bash", &bash("cmd b"), None, &failed, true).rule,
+            None
+        );
+        assert_eq!(
+            g.admit(3, "bash", &bash("cmd c"), None, "short", false)
+                .rule,
+            None
+        );
+        let distinct = out.replace("record ay", "changed ay");
+        assert_eq!(
+            g.admit(4, "bash", &bash("cmd d"), None, &distinct, false)
+                .rule,
+            None
+        );
+
+        let full = json!({"command": "cmd e", "timeout_secs": null, "full_output": true});
+        assert_eq!(g.admit(5, "bash", &full, None, &out, false).content, out);
+    }
+
+    #[test]
+    fn a_flooded_output_is_fingerprinted_by_its_cleaned_content() {
+        let mut g = OutputGate::default();
+        let out = format!(
+            "{}\n{}\n[exit 0]",
+            (0..400)
+                .map(|i| format!("chunk {i} of 400 written"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            (0..60)
+                .map(|i| format!("record {} {}", letters(i), "x".repeat(30)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert_eq!(
+            g.admit(1, "bash", &bash("make a"), None, &out, false).rule,
+            Some(Rule::Flood)
+        );
+        let again = g.admit(2, "bash", &bash("make b"), None, &out, false);
+        assert_eq!(again.rule, Some(Rule::RepeatOutput), "{}", again.content);
+        assert!(again.content.contains("`make a`"), "{}", again.content);
+    }
+
+    #[test]
+    fn exact_command_rerun_keeps_repeat_run_precedence() {
+        let mut g = OutputGate::default();
+        let out = format!(
+            "{}\n[exit 0]",
+            (0..100)
+                .map(|i| format!("record {} {}", letters(i), "x".repeat(30)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        g.admit(1, "bash", &bash("same command"), None, &out, false);
+        let a = g.admit(2, "bash", &bash("same command"), None, &out, false);
+        assert_eq!(a.rule, Some(Rule::RepeatRun), "{}", a.content);
     }
 
     #[test]
