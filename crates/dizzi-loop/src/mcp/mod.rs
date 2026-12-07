@@ -226,6 +226,9 @@ impl Mcp {
             content,
             is_error,
             exit_code: None,
+            timed_out: false,
+            interrupted: false,
+            background: Vec::new(),
             host_tool: name.to_string(),
             host_input: input.clone(),
         };

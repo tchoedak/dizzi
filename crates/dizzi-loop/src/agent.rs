@@ -22,7 +22,7 @@ use crate::mcp::Mcp;
 use crate::nap;
 use crate::resume::Resumed;
 use crate::sse::Shown;
-use crate::tools::{definitions, Workspace};
+use crate::tools::{check_processes, definitions, Workspace};
 use crate::transcript::Transcript;
 use crate::view::{self, Event, View};
 
@@ -38,7 +38,8 @@ Work like a careful senior engineer:
 - After changing code, run the checks that prove the change (tests, build, type check) and report what they showed.
 - If you could not verify something, say so plainly; never claim success you did not observe.
 - If the request is ambiguous in a way that changes the work, ask before starting.
-- End your turn with a short report: what you changed, what you ran and its result, and anything left open.";
+- End your turn with a short report: what you changed, what you ran and its result, and anything left open.
+- While iterating on a headline number across turns (a benchmark pass rate), write `metric: <name> <value>` on its own line so the header keeps the latest; never for a one-off answer. `metric: <name> -` clears it.";
 
 /// Where a turn's input came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -359,10 +360,34 @@ impl Agent {
     /// earlier ones stay in place at no cost; elsewhere a text block at the
     /// end of the user message.
     fn push_header(&mut self, prompt_id: &str) -> Result<()> {
+        self.refresh_background();
         let body = Body::gather(&self.workspace.root, self.workspace.sandbox);
+        self.ledger.observe_git(&body.git);
+        self.workspace.changed_sources(
+            body.git
+                .as_ref()
+                .map_or(&[], |git| git.changed_sources.as_slice()),
+        );
         let text = header::render(&self.ledger, &body);
         self.history.header(&text)?;
-        self.transcript.header(prompt_id, &text, &self.ledger)
+        self.transcript.header(prompt_id, &text, &self.ledger)?;
+        self.ledger.background_rendered();
+        Ok(())
+    }
+
+    fn refresh_background(&mut self) {
+        let pids: Vec<u32> = self
+            .ledger
+            .background
+            .iter()
+            .filter(|job| job.alive)
+            .map(|job| job.pid)
+            .collect();
+        if pids.is_empty() {
+            self.ledger.refresh_background(Ok(Vec::new()));
+            return;
+        }
+        self.ledger.refresh_background(check_processes(&pids));
     }
 
     /// Runs one turn to its end.
@@ -374,6 +399,7 @@ impl Agent {
             Origin::Human => self.ledger.human_turn(input),
             Origin::Review => self.ledger.review_turn(),
         }
+        self.gate.begin_turn();
         match origin {
             Origin::Human => self.push_human(&prompt_id, input)?,
             Origin::Review => {
@@ -487,6 +513,7 @@ impl Agent {
                             )?;
                         }
                         _ => {
+                            self.ledger.record_metrics(&text);
                             return Ok(TurnEnd {
                                 text,
                                 prompt_id,
@@ -525,11 +552,19 @@ impl Agent {
         self.ledger.request();
         let mut text = nap::checkpoint_request(context);
         if self.header {
+            self.refresh_background();
             let body = Body::gather(&self.workspace.root, self.workspace.sandbox);
+            self.ledger.observe_git(&body.git);
+            self.workspace.changed_sources(
+                body.git
+                    .as_ref()
+                    .map_or(&[], |git| git.changed_sources.as_slice()),
+            );
             text = format!("{}\n\n{text}", header::render(&self.ledger, &body));
         }
         self.history.header(&text)?;
         self.transcript.header(prompt_id, &text, &self.ledger)?;
+        self.ledger.background_rendered();
         if self.workspace.interrupt.raised() {
             return Ok(false);
         }
@@ -658,6 +693,16 @@ impl Agent {
         });
         let started = std::time::Instant::now();
         let o = self.workspace.run(name, input);
+        if !o.background.is_empty() {
+            self.ledger.background_started(&o.background);
+            for process in &o.background {
+                if let Err(e) = self.transcript.background(prompt_id, process) {
+                    self.say(&format!(
+                        "dizzi: could not record a background process: {e:#}"
+                    ));
+                }
+            }
+        }
         self.view.show(Event::ToolEnd {
             ok: !o.is_error,
             summary: view::summary(name, input, &o),
@@ -701,11 +746,35 @@ impl Agent {
         });
         // The gate changes only the model's copy: dizzid and the header
         // saw the raw output above.
-        let content = if self.gating {
+        let mut content = if self.gating {
             let file = o.host_input["file_path"].as_str();
-            let a = self
-                .gate
-                .admit(self.ledger.step, name, input, file, &o.content, o.is_error);
+            let result = if o.exit_code.is_some_and(|code| code != 0) {
+                crate::gating::CommandResult::Exit(o.exit_code.unwrap())
+            } else if o.timed_out {
+                crate::gating::CommandResult::TimedOut(
+                    input["timeout_secs"]
+                        .as_u64()
+                        .unwrap_or(crate::tools::DEFAULT_BASH_SECS)
+                        .clamp(1, crate::tools::MAX_BASH_SECS),
+                )
+            } else if o.interrupted {
+                crate::gating::CommandResult::Interrupted
+            } else if o.exit_code == Some(0) {
+                crate::gating::CommandResult::Success
+            } else {
+                crate::gating::CommandResult::Other
+            };
+            let a = self.gate.admit_command(
+                self.ledger.step,
+                name,
+                input,
+                file,
+                &o.content,
+                crate::gating::CommandOutcome {
+                    is_error: o.is_error,
+                    result,
+                },
+            );
             if let Some(rule) = a.rule {
                 if let Err(e) = self.transcript.gated(
                     prompt_id,
@@ -721,6 +790,16 @@ impl Agent {
         } else {
             o.content.clone()
         };
+        if name == "bash" {
+            if let Some(command) = input["command"].as_str() {
+                if let Some(note) = self.workspace.stale_build_note(command) {
+                    if !content.is_empty() && !content.ends_with('\n') {
+                        content.push('\n');
+                    }
+                    content.push_str(&note);
+                }
+            }
+        }
         (
             json!({"type": "tool_result", "tool_use_id": id, "content": content, "is_error": o.is_error}),
             note,
@@ -902,6 +981,36 @@ mod tests {
         let stops = harness.stops.lock().unwrap();
         assert_eq!(stops[0].last_message.as_deref(), Some("Wrote out.txt."));
         assert!(!stops[0].stop_hook_active);
+    }
+
+    #[test]
+    fn final_metric_claim_is_shown_in_the_next_turn_header() {
+        let model = Scripted::new(vec![
+            reply(
+                "end_turn",
+                json!([{"type": "text", "text": "Done.\nmetric: pass 73/124"}]),
+            ),
+            reply("end_turn", json!([{"type": "text", "text": "Continuing."}])),
+        ]);
+        let (dir, mut a) = agent(model.clone(), Arc::new(Recorder::default()));
+        a.turn("run the benchmark", Origin::Human).unwrap();
+        a.turn("continue", Origin::Human).unwrap();
+        let seen = model.seen.lock().unwrap();
+        let second_messages = seen[1]["messages"].as_array().unwrap();
+        assert!(second_messages.iter().any(|message| {
+            message["role"] == "system"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains("numbers: pass 73/124"))
+        }));
+        assert!(seen[0]["system"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("metric: <name> <value>"));
+        drop(seen);
+        let transcript = std::fs::read_to_string(a.transcript.path()).unwrap();
+        assert!(transcript.contains("\"metrics\":[{\"name\":\"pass\",\"value\":\"73/124\"}]"));
+        drop(dir);
     }
 
     #[test]
@@ -1124,6 +1233,38 @@ mod tests {
         assert!(
             t.contains("\"subtype\":\"dizzi_gated\"") && t.contains("\"rule\":\"repeat-read\"")
         );
+    }
+
+    #[test]
+    fn no_gating_disables_repeated_failure_nudges() {
+        let bash = |id: &str| {
+            reply(
+                "tool_use",
+                json!([{"type": "tool_use", "id": id, "name": "bash",
+                "input": {"command": "exit 1", "timeout_secs": null, "full_output": null}}]),
+            )
+        };
+        let model = Scripted::new(vec![
+            bash("b1"),
+            bash("b2"),
+            reply("end_turn", json!([{"type": "text", "text": "Stopped."}])),
+        ]);
+        let (_d, mut a) = agent(model.clone(), Arc::new(Recorder::default()));
+        a.gating = false;
+        a.turn("run the failing command twice", Origin::Human)
+            .unwrap();
+        let seen = model.seen.lock().unwrap();
+        let messages = seen[1]["messages"].as_array().unwrap();
+        let prior_result = messages
+            .iter()
+            .flat_map(|message| message["content"].as_array().into_iter().flatten())
+            .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == "b1")
+            .unwrap();
+        assert_eq!(prior_result["content"], "[exit 1]");
+        assert!(!prior_result["content"]
+            .as_str()
+            .unwrap()
+            .contains("already failed"));
     }
 
     #[test]

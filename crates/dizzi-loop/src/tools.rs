@@ -10,6 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+use std::time::SystemTime;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -102,6 +103,8 @@ pub struct Workspace {
     /// The session's MCP servers; their tools run here too, outside the
     /// sandbox. None unless set before the session starts.
     pub mcp: crate::mcp::Mcp,
+    /// Changed source paths from the header's existing git status read.
+    changed_sources: Vec<PathBuf>,
 }
 
 /// The tail of a running command's output.
@@ -140,9 +143,21 @@ pub struct Outcome {
     pub content: String,
     pub is_error: bool,
     pub exit_code: Option<i32>,
+    /// True only when this tool's own time limit stopped the process group.
+    pub timed_out: bool,
+    /// True when the human interrupted bash.
+    pub interrupted: bool,
+    /// Processes left alive in the command's process group after normal exit.
+    pub background: Vec<BackgroundProcess>,
     /// Claude Code's name and input shape for the call.
     pub host_tool: String,
     pub host_input: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BackgroundProcess {
+    pub pid: u32,
+    pub command: String,
 }
 
 /// Credentials `dizzi run` reads at startup and its tools never need. They
@@ -208,7 +223,28 @@ impl Workspace {
             interrupt: Interrupt::default(),
             live: Live::default(),
             mcp: crate::mcp::Mcp::none(),
+            changed_sources: Vec::new(),
         })
+    }
+
+    pub(crate) fn changed_sources(&mut self, paths: &[String]) {
+        self.changed_sources = paths.iter().map(|p| self.root.join(p)).collect();
+    }
+
+    pub(crate) fn stale_build_note(&self, command: &str) -> Option<String> {
+        let artifact = command_artifact(command)?;
+        let artifact_mtime = fs::metadata(self.root.join(&artifact))
+            .and_then(|m| m.modified())
+            .ok();
+        let changed: Vec<_> = self
+            .changed_sources
+            .iter()
+            .map(|p| {
+                let time = fs::metadata(p).and_then(|m| m.modified()).ok();
+                (p.to_string_lossy().into_owned(), time)
+            })
+            .collect();
+        stale_artifact_note(command, &artifact, artifact_mtime, &changed)
     }
 
     /// Resolves a path the model gave, which must stay inside the root,
@@ -260,6 +296,9 @@ impl Workspace {
                 content: format!("not run: {why}"),
                 is_error: true,
                 exit_code: None,
+                timed_out: false,
+                interrupted: false,
+                background: Vec::new(),
                 host_tool: name.to_string(),
                 host_input: input.clone(),
             };
@@ -275,6 +314,9 @@ impl Workspace {
                 content: format!("unknown tool {other}"),
                 is_error: true,
                 exit_code: None,
+                timed_out: false,
+                interrupted: false,
+                background: Vec::new(),
                 host_tool: other.to_string(),
                 host_input: input.clone(),
             },
@@ -290,6 +332,9 @@ impl Workspace {
             content,
             is_error,
             exit_code: None,
+            timed_out: false,
+            interrupted: false,
+            background: Vec::new(),
             host_tool: tool.to_string(),
             host_input: json!({"file_path": path.display().to_string()}),
         }
@@ -370,6 +415,9 @@ impl Workspace {
             content: e,
             is_error: true,
             exit_code: None,
+            timed_out: false,
+            interrupted: false,
+            background: Vec::new(),
             host_tool: "Bash".into(),
             host_input: host_input.clone(),
         };
@@ -435,13 +483,18 @@ impl Workspace {
                 }
             }
             if out.is_none() {
+                // Returns as soon as the output closes, so the 50ms is only
+                // how often the timeout and the interrupt are checked.
                 match output.recv_timeout(Duration::from_millis(50)) {
                     Ok(b) => out = Some(b),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => out = Some(Vec::new()),
                 }
             } else {
-                thread::sleep(Duration::from_millis(50));
+                // Output closed before the shell exited (it redirected its
+                // own output, or is about to be reaped): poll the status
+                // often enough to return promptly, without spinning.
+                thread::sleep(Duration::from_millis(2));
             }
             match killed {
                 // A process that left the group can keep the pipe open; its
@@ -464,35 +517,219 @@ impl Workspace {
         }
         let out = String::from_utf8_lossy(&out.unwrap_or_default()).into_owned();
         let interrupted = killed.is_some_and(|(i, _)| i);
+        let timed_out = killed.is_some_and(|(i, _)| !i);
         let status = if killed.is_some() { None } else { status };
         match status {
             None => Outcome {
                 content: if interrupted {
                     format!("{}\n[killed: the human interrupted the turn]", tail(&out))
                 } else {
-                    format!("{}\n[killed after {secs}s]", tail(&out))
+                    format!("{}\n[stopped: this tool call's {secs}s limit was reached; the command and everything it started were killed]", tail(&out))
                 },
                 is_error: true,
                 exit_code: None,
+                timed_out,
+                interrupted,
+                background: Vec::new(),
                 host_tool: "Bash".into(),
                 host_input,
             },
             Some(st) => {
                 let code = st.code();
+                let mut content = format!(
+                    "{}[exit {}]",
+                    tail(&out),
+                    code.map_or("signal".to_string(), |c| c.to_string())
+                );
+                let (background, check_error) = match background_processes(child.id()) {
+                    Ok(processes) => (processes, None),
+                    Err(e) => (Vec::new(), Some(e)),
+                };
+                if !background.is_empty() {
+                    let list = background
+                        .iter()
+                        .map(|p| format!("pid {} ({})", p.pid, p.command))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    content = format!("{}\n[still running in the background: {list}]", content);
+                }
+                if let Some(error) = check_error {
+                    content = format!(
+                        "{}\n[could not check background processes: {error}]",
+                        content
+                    );
+                }
                 Outcome {
-                    content: format!(
-                        "{}[exit {}]",
-                        tail(&out),
-                        code.map_or("signal".to_string(), |c| c.to_string())
-                    ),
+                    content,
                     is_error: code != Some(0),
                     exit_code: code,
+                    timed_out: false,
+                    interrupted: false,
+                    background,
                     host_tool: "Bash".into(),
                     host_input,
                 }
             }
         }
     }
+}
+
+fn command_artifact(command: &str) -> Option<String> {
+    command.split([';', '|', '&', '\n']).find_map(|segment| {
+        let segment = segment.trim_start();
+        let mut words = segment.split_whitespace();
+        let mut word = words.next()?;
+        while matches!(word, "exec" | "command") {
+            word = words.next()?;
+        }
+        let word = word.trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | ',' | '(' | ')'));
+        let normalized = word.strip_prefix("./").unwrap_or(word);
+        let parts: Vec<_> = normalized.split('/').collect();
+        if word.starts_with('/')
+            || !(parts.starts_with(&["target", "debug"])
+                || parts.starts_with(&["target", "release"]))
+            || parts.len() < 3
+        {
+            return None;
+        }
+        Some(parts.join("/"))
+    })
+}
+
+fn stale_artifact_note(
+    command: &str,
+    artifact: &str,
+    artifact_mtime: Option<SystemTime>,
+    changed: &[(String, Option<SystemTime>)],
+) -> Option<String> {
+    if !command_artifact(command).is_some_and(|found| found == artifact) {
+        return None;
+    }
+    let built = artifact_mtime?;
+    let stale: Vec<_> = changed
+        .iter()
+        .filter_map(|(path, modified)| {
+            modified.filter(|time| *time > built).map(|_| {
+                Path::new(path)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        })
+        .collect();
+    if stale.is_empty() {
+        return None;
+    }
+    let names = stale.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    let more = stale.len().saturating_sub(3);
+    Some(format!(
+        "[note: {artifact} is older than {} changed source file{} ({names}{})]",
+        stale.len(),
+        if stale.len() == 1 { "" } else { "s" },
+        if more > 0 {
+            format!(", +{more} more")
+        } else {
+            String::new()
+        }
+    ))
+}
+
+/// Inspect the command's process group after its shell exits. The shell was
+/// created with process_group(0), so its PID is also the process group ID.
+fn background_processes(pgid: u32) -> Result<Vec<BackgroundProcess>, String> {
+    let group = format!("-{pgid}");
+    let probe = Command::new("/bin/kill")
+        .args(["-0", "--", &group])
+        .output()
+        .map_err(|e| format!("could not run /bin/kill: {e}"))?;
+    if !probe.status.success() {
+        let detail = String::from_utf8_lossy(&probe.stderr)
+            .trim()
+            .to_ascii_lowercase();
+        if detail.contains("no such process") || detail.contains("not found") {
+            return Ok(Vec::new());
+        }
+        return Err(format!(
+            "/bin/kill -0 failed: {}",
+            diagnostic(&probe.stderr)
+        ));
+    }
+    let output = Command::new("/bin/ps")
+        .args(["-A", "-o", "pid=,pgid=,command="])
+        .output()
+        .map_err(|e| format!("could not run /bin/ps: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("/bin/ps failed: {}", diagnostic(&output.stderr)));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(text
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?.parse::<u32>().ok()?;
+            let process_group = fields.next()?.parse::<u32>().ok()?;
+            if process_group != pgid {
+                return None;
+            }
+            let command = fields.collect::<Vec<_>>().join(" ");
+            (!command.is_empty()).then_some(BackgroundProcess { pid, command })
+        })
+        .collect())
+}
+
+fn diagnostic(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        "no diagnostic returned".into()
+    } else {
+        line.chars().take(160).collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessState {
+    Alive,
+    Exited,
+    Unknown,
+}
+
+/// Check known PIDs once per header when there are tracked background jobs.
+/// PID reuse can make an exited job appear alive if its PID is recycled.
+pub fn check_processes(pids: &[u32]) -> Result<Vec<(u32, ProcessState)>, String> {
+    if pids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let output = Command::new("/bin/ps")
+        .args(["-o", "pid=", "-p", &list])
+        .output()
+        .map_err(|e| format!("could not run /bin/ps: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("/bin/ps failed: {}", diagnostic(&output.stderr)));
+    }
+    let alive: std::collections::HashSet<u32> = String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .filter_map(|pid| pid.parse().ok())
+        .collect();
+    Ok(pids
+        .iter()
+        .map(|pid| {
+            (
+                *pid,
+                if alive.contains(pid) {
+                    ProcessState::Alive
+                } else {
+                    ProcessState::Exited
+                },
+            )
+        })
+        .collect())
 }
 
 /// Seatbelt profile: everything allowed except writing files outside the
@@ -579,6 +816,7 @@ fn tail(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn ws(sandbox: bool) -> (tempfile::TempDir, Workspace) {
         let dir = tempfile::tempdir().unwrap();
@@ -658,9 +896,143 @@ mod tests {
         assert_eq!((bad.exit_code, bad.is_error), (Some(3), true));
         let slow = w.run("bash", &json!({"command": "sleep 5", "timeout_secs": 1}));
         assert!(
-            slow.is_error && slow.content.contains("[killed after 1s]"),
+            slow.is_error
+                && slow.timed_out
+                && slow.content.contains("[stopped: this tool call's 1s limit was reached; the command and everything it started were killed]"),
             "{slow:?}"
         );
+        assert!(slow.timed_out && !slow.interrupted, "{slow:?}");
+    }
+
+    #[test]
+    fn stale_build_note_requires_an_explicit_repo_artifact_and_older_mtime() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let built = UNIX_EPOCH + Duration::from_secs(10);
+        let changed = UNIX_EPOCH + Duration::from_secs(20);
+        let files = vec![
+            ("src/focus.rs".to_string(), Some(changed)),
+            ("src/deleted.rs".to_string(), None),
+        ];
+        assert_eq!(
+            stale_artifact_note(
+                "./target/debug/dizzi bench run",
+                "target/debug/dizzi",
+                Some(built),
+                &files
+            ),
+            Some(
+                "[note: target/debug/dizzi is older than 1 changed source file (focus.rs)]".into()
+            )
+        );
+        assert_eq!(
+            command_artifact("cd subdir && ./target/release/check"),
+            Some("target/release/check".into())
+        );
+        assert_eq!(
+            stale_artifact_note("cargo run", "target/debug/dizzi", Some(built), &files),
+            None
+        );
+        assert_eq!(
+            stale_artifact_note(
+                "echo target/debug/dizzi",
+                "target/debug/dizzi",
+                Some(built),
+                &files
+            ),
+            None
+        );
+        assert_eq!(
+            stale_artifact_note(
+                "target/debug/dizzi",
+                "target/debug/dizzi",
+                Some(changed),
+                &files
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_detached_child_is_reported_with_its_pid_and_command() {
+        let (_d, w) = ws(false);
+        let r = w.run(
+            "bash",
+            &json!({"command": "sleep 30 >/dev/null 2>&1 &", "timeout_secs": 3}),
+        );
+        assert!(!r.is_error, "{r:?}");
+        assert_eq!(r.background.len(), 1, "{r:?}");
+        assert!(r.background[0].pid > 0);
+        assert!(r.background[0].command.contains("sleep 30"), "{r:?}");
+        assert!(
+            r.content.contains(&format!(
+                "[still running in the background: pid {} (",
+                r.background[0].pid
+            )),
+            "{r:?}"
+        );
+        let killed = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("kill -TERM \"$1\"")
+            .arg("dizzi-test")
+            .arg(r.background[0].pid.to_string())
+            .status()
+            .unwrap();
+        assert!(killed.success(), "failed to clean up the test child");
+    }
+
+    #[test]
+    fn a_launcher_child_is_found_without_writing_diagnostics_to_redirected_stdout() {
+        let (_d, w) = ws(false);
+        let launcher = w.root.join("start-sweep.sh");
+        fs::write(&launcher, "#!/bin/sh\nnohup sleep 30 > sweep.log 2>&1 &\n").unwrap();
+        let mut permissions = fs::metadata(&launcher).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&launcher, permissions).unwrap();
+        let r = w.run(
+            "bash",
+            &json!({"command": "exec > run.log 2>&1; ./start-sweep.sh", "timeout_secs": 3}),
+        );
+        assert!(!r.background.is_empty(), "launcher child was missed: {r:?}");
+        assert!(
+            r.content.contains("[still running in the background:"),
+            "{r:?}"
+        );
+        let log = fs::read_to_string(w.root.join("run.log")).unwrap();
+        assert!(
+            log.is_empty(),
+            "internal diagnostics entered run.log: {log:?}"
+        );
+        for process in &r.background {
+            let _ = Command::new("/bin/kill")
+                .arg(process.pid.to_string())
+                .status();
+        }
+    }
+
+    #[test]
+    fn an_exit_trap_or_exec_command_does_not_add_a_false_check_failure() {
+        let (_d, w) = ws(false);
+        for command in ["exec true", "trap 'echo user trap' EXIT; true"] {
+            let r = w.run("bash", &json!({"command": command, "timeout_secs": 3}));
+            assert_eq!(r.exit_code, Some(0), "{r:?}");
+            assert!(r.background.is_empty(), "{r:?}");
+            assert!(
+                !r.content.contains("could not check background processes"),
+                "{r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn process_liveness_uses_one_ps_pid_query() {
+        let own = std::process::id();
+        let mut exited = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let exited_pid = exited.id();
+        exited.kill().unwrap();
+        exited.wait().unwrap();
+        let states = check_processes(&[own, exited_pid]).unwrap();
+        assert_eq!(states[0], (own, ProcessState::Alive), "{states:?}");
+        assert_eq!(states[1], (exited_pid, ProcessState::Exited), "{states:?}");
     }
 
     #[test]
@@ -671,7 +1043,10 @@ mod tests {
             "bash",
             &json!({"command": "(sleep 2; touch late.txt) & sleep 30", "timeout_secs": 1}),
         );
-        assert!(r.content.contains("[killed after 1s]"), "{r:?}");
+        assert!(
+            r.timed_out && r.content.contains("this tool call's 1s limit was reached"),
+            "{r:?}"
+        );
         // The background child held the output pipe; it died with the group.
         assert!(started.elapsed() < Duration::from_millis(1900));
         thread::sleep(Duration::from_millis(1500));
@@ -686,7 +1061,10 @@ mod tests {
             "bash",
             &json!({"command": "sleep 30 & exit 0", "timeout_secs": 1}),
         );
-        assert!(r.content.contains("[killed after 1s]"), "{r:?}");
+        assert!(
+            r.timed_out && r.content.contains("this tool call's 1s limit was reached"),
+            "{r:?}"
+        );
         assert!(started.elapsed() < Duration::from_secs(3));
 
         let i = w.interrupt.clone();
@@ -700,6 +1078,7 @@ mod tests {
             &json!({"command": "sleep 30 & exit 0", "timeout_secs": null}),
         );
         assert!(r.content.contains("the human interrupted"), "{r:?}");
+        assert!(r.interrupted && !r.timed_out, "{r:?}");
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 

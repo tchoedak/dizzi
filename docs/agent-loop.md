@@ -185,7 +185,7 @@ Decided 2026-11-25: the header is added **without pruning**. Old tool output sta
 
 ### What it says
 
-Rendered fresh before every model request from what the loop observed, never accumulated, and hard-capped at 1500 characters (1.4); long items are cut, never allowed to grow it.
+Rendered fresh before every model request from what the loop observed, never accumulated, and hard-capped at 1500 characters (1.4); long items are cut, never allowed to grow it. When the lines together run over, the prose lines give first (`edited this session`, `session began with`, `goal`, `numbers`, each keeping at least 60 characters), so the state lines the model has nowhere else (`last check`, `evidence`, `git`, `sandbox`, `background`) stay whole.
 
 | Line | From |
 |---|---|
@@ -195,7 +195,22 @@ Rendered fresh before every model request from what the loop observed, never acc
 | `edited this session` | Files changed through `write_file` and `edit_file`, newest first, 8 shown. |
 | `last check` | The last check command (a test, build, lint or type check, by the evidence gate's classifier), how it ended and how many requests ago. A piped check is judged by its output, as the gate does; if the output says neither, it is `unclear`. |
 | `evidence` | Whether the last code edit is covered by a passing check after it. Prose edits do not count, as in the gate. |
-| `git`, `sandbox` | Body state (12.3): branch and ahead/behind, changed and untracked counts, or why git could not say; the sandbox mode. |
+| `numbers` | Up to three latest metric claims from final assistant text, newest first. Write `metric: <name> <value>` on its own line to set or replace one, or `metric: <name> -` to clear it. |
+| `git`, `sandbox` | Body state (12.3): branch and ahead/behind, the prior branch after a branch change, in-progress rebase/merge/cherry-pick state, changed and untracked counts, the first changed tracked file with a count of the rest and whether the tracked changes are staged, unstaged or mixed (`3 changed (focus.rs +2, unstaged)`), or why git could not say; the sandbox mode. |
+| `background` | Processes still in the command's process group after a normal shell exit, rechecked before each request with one `ps` query while tracked jobs are alive; an exited process is shown once. |
+
+When bash directly runs an artifact under `target/debug` or `target/release`, dizzi compares its mtime with the source files already reported by the header's git status read.
+If the artifact predates any of them, the model's tool result ends with a short note naming up to three files.
+The note is added after the gate, so dizzid, the evidence gate and the header still see the raw command output.
+`cargo run` is not checked because the binary it selects is implicit.
+The existing `--no-header` ablation also disables this check because it supplies the changed-file list.
+
+Bash timeouts say that this tool call's limit was reached and the process group was killed, distinct from a human interrupt or a command exit.
+After a normal return, dizzi checks the command's process group outside the shell and records surviving PIDs in the tool result and transcript.
+Before each request, one `ps -o pid= -p ...` call checks recorded PIDs while any are believed alive.
+PID reuse can make an exited process appear alive.
+If process inspection fails, the header says so instead of guessing.
+The header line is covered by `dizzi run --no-header`.
 
 ### How it is sent
 
@@ -204,6 +219,7 @@ Rendered fresh before every model request from what the loop observed, never acc
 - **A failed request.** A system message cannot be followed by a user message, so a header whose request failed is removed before the next prompt. No response was made with it in view, so nothing depends on it.
 - **The transcript** records each header as a `system` entry (`subtype: dizzi_header`), which no reader takes for a prompt.
 - **Ablation:** `dizzi run --no-header`.
+- In `dizzi run`, the model is told to add a `metric:` line for changing numbers. Claims are session-scoped and retained in the transcript ledger on resume.
 
 ### How it is judged
 
@@ -226,13 +242,19 @@ Tool output is the bulk of a coding session's context: a test suite rerun after 
 |---|---|---|
 | Repeat read | `read_file` of the same file and range whose content is unchanged since an earlier read this session | A pointer: unchanged since the read N requests ago, still above. |
 | Repeat run | `bash` with the same command as an earlier call | The lines that are new since that run, with runs of unchanged lines folded to a count, and always its last 3 lines (the summary and `[exit N]`). If nothing is new, it says the output is the same, with the last lines. |
+| Repeat output | Successful `bash` output over 1,000 characters whose cleaned content matches a recent successful output from a different command | A reference to the earlier command, plus the first and last 3 lines. Failed calls are never collapsed by this rule. |
+| Repeated failure | A normalized `bash` command shape failed earlier in the same human turn with the same exit code, timeout, or interrupt | One line before the result says how many times that shape has failed and the failure class. The result body is unchanged. |
 | Flood | Any `bash` output with 5 or more consecutive lines that differ only in numbers (progress, chunk counters, parameterized test names) | The first two and last line of each run, with a count. |
+| JSON shape | A successful `bash` output of at least 4,000 characters that parses as JSON with an array of at least 4 objects sharing one key set, or as JSON-lines whose rows all share one key set | The first object of each such array plus a count marker; JSON-lines keep the first row plus a count. Top-level scalar fields remain. The note says the other values are not shown. |
 
 - **What counts as unchanged in a rerun.** Lines are compared with what changes on every run masked: durations, long numbers (timestamps, pids), hex ids (build hashes), temporary directory names and UUIDs. Small numbers stay meaningful, so a changed count or line number is news. Lines are matched as a multiset, so interleaved parallel output still matches.
 - **Terminal control** (ANSI escapes, `\r` redraws) is stripped from `bash` output.
+- **Repeat output memory** keeps fingerprints for at most 32 large successful outputs, with a short command label, request number and character count. The bash tool merges stderr into stdout, so a failed call passes whole and is never fingerprinted.
+- **The JSON fold is the one rule that hides values the model has not seen.** Entries with the same keys can still differ in value (one failed trial among 900), so the note says so and points to `jq` or `full_output: true`. Nonzero exits and tool errors are never folded. `read_file` output is numbered lines, not JSON, so the rule does not apply to it; a fold skips the flood scan, which is what keeps a 400KB document under a millisecond.
 - **Never worth a note.** A gated version must save at least 200 characters, or the raw output passes.
 - **Every gated output says how to see all of it:** `full_output: true` on the call, a field on `read_file` and `bash`.
 - **Only the model's copy changes.** dizzid's episodes, the evidence gate, predictions and the workspace header see the raw output.
+- **Failure nudges are turn-scoped.** A successful file edit resets the exit-code counts (a rerun after an edit is iteration), but not timeouts, which edits do not change. Exit 1 from programs that answer by exit status (`grep`, `rg`, `diff`, `test` and the like) is not a failure. Nudges apply with `full_output: true`, and `--no-gating` disables them with the rest of the output gate.
 - **Recorded:** each gated call is a `system` entry in the transcript (`subtype: dizzi_gated`, with the rule and raw and admitted sizes). After a turn the CLI prints the session's admitted share: `[tool output: X of Y chars admitted (Z% held back), N calls gated]`.
 - **Ablation:** `dizzi run --no-gating`.
 
