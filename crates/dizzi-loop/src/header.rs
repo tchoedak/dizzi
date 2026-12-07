@@ -765,7 +765,40 @@ pub fn render(l: &Ledger, body: &Body) -> String {
     } else if let Some(e) = &l.background_error {
         lines.push(format!("background: unavailable ({})", one_line(e, 120)));
     }
+    fit(&mut lines, MAX_CHARS);
     cap(lines.join("\n"), MAX_CHARS)
+}
+
+/// Lines that can give up characters when the header is over its cap, in
+/// the order they give: prose the model already has in the conversation,
+/// before the state lines (check, evidence, git, sandbox, background) that
+/// it has nowhere else.
+const ELASTIC: [&str; 4] = [
+    "edited this session",
+    "session began with:",
+    "goal:",
+    "numbers:",
+];
+/// What an elastic line keeps at least, so it still says what it is.
+const ELASTIC_MIN: usize = 60;
+
+fn fit(lines: &mut [String], max: usize) {
+    let total = |ls: &[String]| {
+        ls.iter().map(|l| l.chars().count()).sum::<usize>() + ls.len().saturating_sub(1)
+    };
+    for prefix in ELASTIC {
+        let over = total(lines).saturating_sub(max);
+        if over == 0 {
+            return;
+        }
+        if let Some(line) = lines.iter_mut().find(|l| l.starts_with(prefix)) {
+            let n = line.chars().count();
+            let keep = n.saturating_sub(over + 1).max(ELASTIC_MIN.min(n));
+            if keep < n {
+                *line = line.chars().take(keep).collect::<String>() + "…";
+            }
+        }
+    }
 }
 
 fn tokens(n: u64) -> String {
@@ -1107,6 +1140,65 @@ mod tests {
             h.contains("git: bench-billing (was bench-multi-model) (rebasing) · 3 changed (focus.rs +2, unstaged), 0 untracked"),
             "{h}"
         );
+    }
+
+    #[test]
+    fn an_overfull_header_trims_prose_lines_and_keeps_the_state_lines() {
+        let mut l = Ledger::default();
+        l.human_turn(&"s".repeat(400));
+        l.human_turn(&"g".repeat(400));
+        for i in 0..3 {
+            l.record_metrics(&format!(
+                "metric: {}{i} {}\n",
+                "n".repeat(22),
+                "v".repeat(60)
+            ));
+        }
+        for i in 0..20 {
+            l.edited.push(format!(
+                "crates/dizzi-loop/src/some/deeper/path/file_{i}.rs"
+            ));
+        }
+        l.last_check = Some(Check {
+            command: one_line(&"cargo test ".repeat(20), CHECK_CHARS),
+            result: CheckResult::Unclear,
+            step: 0,
+        });
+        l.last_edit = Some(1);
+        l.reviewing = true;
+        l.background = (0..12)
+            .map(|i| BackgroundJob {
+                pid: 4_000_000_000 + i,
+                command: "x".into(),
+                alive: i < 10,
+                known: true,
+                reported: false,
+            })
+            .collect();
+        let branch = format!("{}...origin/{} [ahead 12]", "c".repeat(80), "c".repeat(80));
+        let mut g = parse_status(&format!(
+            "## {branch}\n M {}.rs\n M b.rs\n",
+            "f".repeat(200)
+        ));
+        g.operation = Some("cherry-picking".into());
+        let h = render(
+            &l,
+            &Body {
+                git: Ok(g),
+                sandbox: false,
+            },
+        );
+        assert!(h.chars().count() <= MAX_CHARS, "{}", h.chars().count());
+        for line in [
+            "evidence:",
+            "git: ccc",
+            "(cherry-picking)",
+            "sandbox: OFF",
+            "background: 10 alive",
+        ] {
+            assert!(h.contains(line), "missing {line}:\n{h}");
+        }
+        assert!(h.contains("goal: ggg"), "{h}");
     }
 
     #[test]

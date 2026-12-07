@@ -185,7 +185,7 @@ Decided 2026-11-25: the header is added **without pruning**. Old tool output sta
 
 ### What it says
 
-Rendered fresh before every model request from what the loop observed, never accumulated, and hard-capped at 1500 characters (1.4); long items are cut, never allowed to grow it.
+Rendered fresh before every model request from what the loop observed, never accumulated, and hard-capped at 1500 characters (1.4); long items are cut, never allowed to grow it. When the lines together run over, the prose lines give first (`edited this session`, `session began with`, `goal`, `numbers`, each keeping at least 60 characters), so the state lines the model has nowhere else (`last check`, `evidence`, `git`, `sandbox`, `background`) stay whole.
 
 | Line | From |
 |---|---|
