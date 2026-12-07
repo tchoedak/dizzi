@@ -407,14 +407,14 @@ notes: Built 2026-11-25 without pruning (docs/agent-loop.md section 5): sent as 
 ## OutputGatePolicy [Policy]
 group: phase2
 purpose: Decide what of each tool output enters the conversation (8.2 sensory gating, 8.3 habituation).
-does: unchanged reread -> pointer to the earlier read; rerun -> only lines changed from the previous run, plus its last lines; repeated large successful command output -> fingerprint reference with its first and last lines; flood of near-identical lines -> first and last; strip terminal control
-never: gate what dizzid, the evidence gate or the header see; fold anything the model has not been shown (the history is never pruned)
+does: unchanged reread -> pointer to the earlier read; rerun -> only lines changed from the previous run, plus its last lines; repeated large successful command output -> fingerprint reference with its first and last lines; large successful JSON output -> same-key array entries folded to the first; flood of near-identical lines -> first and last; strip terminal control
+never: gate what dizzid, the evidence gate or the header see; fold anything the model has not been shown (the history is never pruned), except the JSON fold, which says so and names how to see the rest
 in: the call, its resolved file, its raw output
 out: Admitted: the model's copy and the rule that changed it
 effects: none: pure, with session memory of what was shown
 paths: crates/dizzi-loop/src/gating.rs
 tests: crates/dizzi-loop/src/gating.rs; crates/dizzi-loop/src/agent.rs
-notes: Built 2026-11-25 (docs/agent-loop.md section 6). Not yet: stack traces collapsed to novel frames. Ablation: dizzi run --no-gating; per call full_output: true.
+notes: Built 2026-11-25 (docs/agent-loop.md section 6); the JSON fold (large successful bash JSON or JSON-lines: same-key array entries fold to the first, the note says their values are not shown). Not yet: stack traces collapsed to novel frames. Ablation: dizzi run --no-gating; per call full_output: true.
 
 ## TraceViewerEntry [Entry] (proposed)
 group: feedback

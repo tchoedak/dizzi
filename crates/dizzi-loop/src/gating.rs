@@ -34,6 +34,10 @@ pub const KEEP_LAST: usize = 3;
 pub const REPEAT_OUTPUT_MIN_CHARS: usize = 1_000;
 const REPEAT_OUTPUT_HISTORY: usize = 32;
 const REPEAT_OUTPUT_LABEL_CHARS: usize = 120;
+/// JSON output must be substantial before parsing and reshaping it is useful.
+pub const JSON_FOLD_MIN_CHARS: usize = 4_000;
+/// At least this many similarly shaped objects are needed before folding.
+pub const JSON_FOLD_MIN_ENTRIES: usize = 4;
 
 const FULL: &str = "pass full_output: true to see all of it";
 
@@ -43,6 +47,7 @@ pub enum Rule {
     RepeatRun,
     RepeatOutput,
     Flood,
+    JsonFold,
 }
 
 impl Rule {
@@ -52,6 +57,7 @@ impl Rule {
             Rule::RepeatRun => "repeat-run",
             Rule::RepeatOutput => "repeat-output",
             Rule::Flood => "flood",
+            Rule::JsonFold => "json-fold",
         }
     }
 }
@@ -160,7 +166,19 @@ impl OutputGate {
         is_error: bool,
     ) -> Admitted {
         let command = input["command"].as_str().unwrap_or_default().to_string();
-        let cleaned = collapse_floods(&strip_terminal(content));
+        let stripped = strip_terminal(content);
+        // A document the JSON fold reshapes skips the flood scan: the two
+        // together cost more than the gate's budget on a 400KB output, and
+        // a parsed JSON document has no floods worth folding.
+        let folded = if is_error || full {
+            None
+        } else {
+            fold_json_output(&stripped)
+        };
+        let cleaned = match folded {
+            Some(_) => stripped,
+            None => collapse_floods(&stripped),
+        };
         let previous = self.runs.insert(command.clone(), (cleaned.clone(), step));
         if full {
             if !is_error {
@@ -184,8 +202,17 @@ impl OutputGate {
             // were folded still matches a later identical one.
             self.remember_output(&command, step, &cleaned);
         }
+        if let Some(f) = folded {
+            let a = worth(content, f, Rule::JsonFold);
+            if a.rule.is_some() {
+                return a;
+            }
+        }
         if cleaned != content {
-            return worth(content, cleaned, Rule::Flood);
+            let a = worth(content, cleaned, Rule::Flood);
+            if a.rule.is_some() {
+                return a;
+            }
         }
         pass(content)
     }
@@ -280,6 +307,127 @@ fn first_and_last_lines(output: &str, keep: usize) -> String {
         .copied()
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn is_large_json_candidate(content: &str) -> bool {
+    content.len() >= JSON_FOLD_MIN_CHARS
+        && matches!(
+            content.trim_start().as_bytes().first(),
+            Some(b'{') | Some(b'[')
+        )
+}
+
+/// Fold large JSON documents and JSON-lines without hiding their first record
+/// or the shape of repeated array entries. JSONL keeps its first row and count.
+fn fold_json_output(content: &str) -> Option<String> {
+    if !is_large_json_candidate(content) {
+        return None;
+    }
+
+    let (body, trailer) = split_exit_trailer(content);
+    if trailer.as_deref().is_some_and(|t| t != "[exit 0]") {
+        return None;
+    }
+    let body_trimmed = body.trim();
+    if let Ok(mut value) = serde_json::from_str::<Value>(body_trimmed) {
+        let mut folded_count = 0;
+        fold_object_arrays(&mut value, &mut folded_count);
+        if folded_count == 0 {
+            return None;
+        }
+        let pretty = serde_json::to_string_pretty(&value).ok()?;
+        let mut result = format!(
+            "[JSON folded: {folded_count} array entries not shown; each has the same keys as the entry kept before it, but its values may differ; project with jq or pass full_output: true]\n{pretty}"
+        );
+        if let Some(t) = trailer {
+            result.push('\n');
+            result.push_str(&t);
+        }
+        return Some(result);
+    }
+
+    let non_empty: Vec<&str> = body
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if non_empty.len() < JSON_FOLD_MIN_ENTRIES {
+        return None;
+    }
+    // Do not treat a pretty-printed document as JSONL: every non-empty line
+    // must parse on its own as an object with the first row's keys.
+    let mut keys: Option<Vec<String>> = None;
+    for line in &non_empty {
+        let Value::Object(row) = serde_json::from_str::<Value>(line).ok()? else {
+            return None;
+        };
+        let mut row_keys: Vec<String> = row.keys().cloned().collect();
+        row_keys.sort();
+        match &keys {
+            None => keys = Some(row_keys),
+            Some(k) if *k == row_keys => {}
+            Some(_) => return None,
+        }
+    }
+    let mut result = format!(
+        "[JSON folded: {} JSON lines with the same keys; showing the first, the other values not shown; project with jq or pass full_output: true]\n{}\n[... {} more lines with the same keys]",
+        non_empty.len(),
+        non_empty[0],
+        non_empty.len() - 1
+    );
+    if let Some(t) = trailer {
+        result.push('\n');
+        result.push_str(&t);
+    }
+    Some(result)
+}
+
+fn split_exit_trailer(content: &str) -> (&str, Option<String>) {
+    let trimmed = content.trim_end_matches(['\n', '\r']);
+    let Some((body, last)) = trimmed.rsplit_once('\n') else {
+        return (content, None);
+    };
+    if last.starts_with("[exit ") && last.ends_with(']') {
+        let code = &last[6..last.len() - 1];
+        if !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit()) {
+            return (body, Some(last.to_string()));
+        }
+    }
+    (content, None)
+}
+
+fn fold_object_arrays(value: &mut Value, folded_count: &mut usize) {
+    match value {
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                fold_object_arrays(item, folded_count);
+            }
+            if items.len() < JSON_FOLD_MIN_ENTRIES {
+                return;
+            }
+            let Some(Value::Object(first)) = items.first() else {
+                return;
+            };
+            let keys: Vec<&str> = first.keys().map(String::as_str).collect();
+            if items.iter().all(|item| {
+                item.as_object().is_some_and(|object| {
+                    object.len() == keys.len() && keys.iter().all(|key| object.contains_key(*key))
+                })
+            }) {
+                let removed = items.len() - 1;
+                *folded_count += removed;
+                let marker =
+                    format!("[... {removed} more entries with the same keys, values not shown]");
+                items.truncate(1);
+                items.push(Value::String(marker));
+            }
+        }
+        Value::Object(object) => {
+            for item in object.values_mut() {
+                fold_object_arrays(item, folded_count);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn pass(content: &str) -> Admitted {
@@ -800,6 +948,152 @@ mod tests {
         assert_eq!(
             strip_terminal("\x1b[32mok\x1b[0m\n10%\r50%\r100%\nend\r\n"),
             "ok\n100%\nend\n"
+        );
+    }
+
+    #[test]
+    fn large_json_folds_repeated_object_shapes_and_keeps_scalars() {
+        let input_json = json!({
+            "model_name": "test-model",
+            "trials": (0..80).map(|i| json!({
+                "trial_id": i,
+                "result": {"status": "passed", "score": 0.95},
+                "agent_result": "x".repeat(80),
+            })).collect::<Vec<_>>(),
+        });
+        let raw = serde_json::to_string_pretty(&input_json).unwrap();
+        assert!(raw.len() > JSON_FOLD_MIN_CHARS);
+        let mut gate = OutputGate::default();
+        let admitted = gate.admit(1, "bash", &bash("cat lock.json"), None, &raw, false);
+        assert_eq!(admitted.rule, Some(Rule::JsonFold), "{}", admitted.content);
+        let json_start = admitted.content.find('\n').unwrap() + 1;
+        let folded: Value = serde_json::from_str(&admitted.content[json_start..]).unwrap();
+        assert_eq!(folded["model_name"], "test-model");
+        assert_eq!(folded["trials"][0]["trial_id"], 0);
+        assert_eq!(folded["trials"].as_array().unwrap().len(), 2);
+        assert!(folded["trials"][1]
+            .as_str()
+            .unwrap()
+            .contains("79 more entries with the same keys, values not shown"));
+        assert!(admitted.content.contains("values may differ"));
+        assert!(admitted.content.len() < raw.len());
+        // read_file shows numbered lines, which are not JSON: it passes.
+        let input = json!({"path": "lock.json", "full_output": null});
+        let numbered: String = raw
+            .lines()
+            .enumerate()
+            .map(|(i, l)| format!("{:>6}\t{l}\n", i + 1))
+            .collect();
+        assert_eq!(
+            gate.admit(
+                2,
+                "read_file",
+                &input,
+                Some("/tmp/lock.json"),
+                &numbered,
+                false
+            )
+            .rule,
+            None
+        );
+        let mut bash_gate = OutputGate::default();
+        let with_exit = format!("{raw}\n[exit 0]");
+        let bash_admitted =
+            bash_gate.admit(1, "bash", &bash("cat lock.json"), None, &with_exit, false);
+        assert_eq!(bash_admitted.rule, Some(Rule::JsonFold));
+        assert!(bash_admitted.content.ends_with("[exit 0]"));
+    }
+
+    #[test]
+    fn large_json_lines_keep_first_record_and_count_the_rest() {
+        let raw = (0..100)
+            .map(|i| serde_json::to_string(&json!({"id": i, "payload": "x".repeat(80)})).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut gate = OutputGate::default();
+        let admitted = gate.admit(1, "bash", &bash("cat results.jsonl"), None, &raw, false);
+        assert_eq!(admitted.rule, Some(Rule::JsonFold), "{}", admitted.content);
+        assert!(admitted
+            .content
+            .contains("100 JSON lines with the same keys; showing the first"));
+        assert!(admitted.content.contains("\"id\":0"));
+        assert!(admitted.content.len() < raw.len());
+    }
+
+    #[test]
+    fn a_large_bracketed_log_is_not_json_and_still_collapses_its_floods() {
+        let log = (0..400)
+            .map(|i| format!("[12:00:{:02}] chunk {i} of 400 written", i % 60))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut gate = OutputGate::default();
+        let a = gate.admit(1, "bash", &bash("./sweep.sh"), None, &log, false);
+        assert_eq!(a.rule, Some(Rule::Flood), "{}", a.content);
+    }
+
+    #[test]
+    fn json_lines_with_different_keys_do_not_fold() {
+        let raw = (0..100)
+            .map(|i| {
+                let row = if i == 57 {
+                    json!({"id": i, "error": "x".repeat(80)})
+                } else {
+                    json!({"id": i, "payload": "x".repeat(80)})
+                };
+                serde_json::to_string(&row).unwrap()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut gate = OutputGate::default();
+        let a = gate.admit(1, "bash", &bash("cat results.jsonl"), None, &raw, false);
+        assert_ne!(a.rule, Some(Rule::JsonFold), "{}", a.content);
+        assert!(a.content.contains("\"id\":57"), "{}", a.content);
+    }
+
+    #[test]
+    fn json_fold_skips_small_failed_distinct_and_full_outputs() {
+        let raw = serde_json::to_string(&json!({"items": (0..80).map(|i| json!({"id": i, "value": "x".repeat(80)})).collect::<Vec<_>>()})).unwrap();
+        let mut gate = OutputGate::default();
+        let full = json!({"command": "cat results.json", "full_output": true});
+        assert_eq!(gate.admit(1, "bash", &full, None, &raw, false).rule, None);
+        assert_eq!(
+            gate.admit(2, "bash", &bash("cat results.json"), None, &raw, true)
+                .rule,
+            None
+        );
+        let distinct = serde_json::to_string(&json!({"items": (0..80).map(|i| {
+            if i % 2 == 0 { json!({"id": i, "value": "x".repeat(80)}) }
+            else { json!({"id": i, "value": "x".repeat(80), "extra": true}) }
+        }).collect::<Vec<_>>()}))
+        .unwrap();
+        assert_eq!(
+            gate.admit(
+                3,
+                "bash",
+                &bash("cat distinct.json"),
+                None,
+                &distinct,
+                false
+            )
+            .rule,
+            None
+        );
+        assert_eq!(
+            gate.admit(4, "bash", &bash("echo"), None, "{\"a\":1}", false)
+                .rule,
+            None
+        );
+        assert_eq!(
+            gate.admit(
+                5,
+                "bash",
+                &bash("cat failed.json"),
+                None,
+                &format!("{raw}\n[exit 1]"),
+                false
+            )
+            .rule,
+            None
         );
     }
 }
