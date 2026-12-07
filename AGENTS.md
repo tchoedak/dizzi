@@ -28,7 +28,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-- `crates/dizzi-cli/tests/*_e2e.rs` start a real dizzid (`dizzi daemon`) and bind a Unix socket. Sandboxes that forbid binding sockets fail them with `Operation not permitted`; that is the sandbox, not a regression. In that case run `cargo test --workspace --lib --bins` plus `cargo test -p dizzi-cli --test hook`, and say in your report that the e2e tests could not run.
+- `crates/dizzi-cli/tests/*_e2e.rs` start a real dizzid (`dizzi daemon`) and bind a Unix socket. Sandboxes that forbid binding sockets fail them with `Operation not permitted`; that is the sandbox, not a regression. In that case run `cargo test --workspace --lib --bins` plus `cargo test -p dizzi --test hook` (the `dizzi-cli` crate's package is named `dizzi`), and say in your report that the e2e tests could not run.
 - Cargo may be offline in sandboxes (`CARGO_NET_OFFLINE=true`). Do not add dependencies there; if a change needs one, say so in your report instead.
 
 ## Rules
