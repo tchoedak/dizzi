@@ -28,6 +28,7 @@ const BRANCH_FILE_CHARS: usize = 60;
 const METRICS_SHOWN: usize = 3;
 const METRIC_NAME_CHARS: usize = 24;
 const METRIC_VALUE_CHARS: usize = 40;
+const BACKGROUND_PIDS_SHOWN: usize = 8;
 
 /// How the last check ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +83,28 @@ pub struct Ledger {
     /// Latest metric claims made by the model, newest first.
     #[serde(default)]
     pub metrics: Vec<Metric>,
+    /// Processes reported by a bash call and their most recent liveness.
+    #[serde(default)]
+    pub background: Vec<BackgroundJob>,
+    /// A liveness check error, shown rather than treated as an exited process.
+    #[serde(default)]
+    pub background_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundJob {
+    pub pid: u32,
+    pub command: String,
+    #[serde(default = "yes")]
+    pub alive: bool,
+    #[serde(default = "yes")]
+    pub known: bool,
+    #[serde(default)]
+    pub reported: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Ledger {
@@ -170,6 +193,65 @@ impl Ledger {
             }
         }
         self.git_branch = Some(branch.to_string());
+    }
+
+    pub fn background_started(&mut self, processes: &[crate::tools::BackgroundProcess]) {
+        self.background
+            .extend(processes.iter().map(|p| BackgroundJob {
+                pid: p.pid,
+                command: p.command.clone(),
+                alive: true,
+                known: true,
+                reported: false,
+            }));
+    }
+
+    /// Apply the process checker's result and retain newly exited jobs for
+    /// exactly one rendered header.
+    pub fn refresh_background(
+        &mut self,
+        result: Result<Vec<(u32, crate::tools::ProcessState)>, String>,
+    ) {
+        self.background.retain(|job| job.alive || !job.reported);
+        self.background_error = None;
+        match result {
+            Ok(statuses) => {
+                for job in self.background.iter_mut().filter(|job| job.alive) {
+                    match statuses
+                        .iter()
+                        .find(|(pid, _)| *pid == job.pid)
+                        .map(|(_, state)| state)
+                    {
+                        Some(crate::tools::ProcessState::Alive) => job.known = true,
+                        Some(crate::tools::ProcessState::Exited) => {
+                            job.alive = false;
+                            job.known = true;
+                        }
+                        Some(crate::tools::ProcessState::Unknown) | None => {
+                            job.known = false;
+                            self.background_error =
+                                Some(format!("could not check pid {}", job.pid));
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                self.background_error = Some(e);
+                for job in self.background.iter_mut().filter(|job| job.alive) {
+                    job.known = false;
+                }
+            }
+        }
+    }
+
+    pub fn background_rendered(&mut self) {
+        for job in self
+            .background
+            .iter_mut()
+            .filter(|job| job.known && !job.alive)
+        {
+            job.reported = true;
+        }
     }
 
     /// One tool call, in Claude Code's name and input shape, as the loop
@@ -631,6 +713,58 @@ pub fn render(l: &Ledger, body: &Body) -> String {
         "sandbox: {}",
         if body.sandbox { "on" } else { "OFF" }
     ));
+    if !l.background.is_empty() {
+        let alive: Vec<String> = l
+            .background
+            .iter()
+            .filter(|job| job.known && job.alive)
+            .take(BACKGROUND_PIDS_SHOWN)
+            .map(|job| job.pid.to_string())
+            .collect();
+        let alive_count = l
+            .background
+            .iter()
+            .filter(|job| job.known && job.alive)
+            .count();
+        let exited = l
+            .background
+            .iter()
+            .filter(|job| job.known && !job.alive)
+            .count();
+        let unknown = l.background.iter().filter(|job| !job.known).count();
+        lines.push(format!(
+            "background: {} alive{}{}",
+            alive_count,
+            if alive.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " (pids {}{})",
+                    alive.join(", "),
+                    if alive_count > BACKGROUND_PIDS_SHOWN {
+                        format!(", +{} more", alive_count - BACKGROUND_PIDS_SHOWN)
+                    } else {
+                        String::new()
+                    }
+                )
+            },
+            if exited > 0 {
+                format!(", {exited} exited")
+            } else {
+                String::new()
+            } + &if unknown > 0 {
+                format!(", {unknown} unknown")
+            } else {
+                String::new()
+            } + &l
+                .background_error
+                .as_ref()
+                .map(|e| format!(" (check unavailable: {})", one_line(e, 80)))
+                .unwrap_or_default()
+        ));
+    } else if let Some(e) = &l.background_error {
+        lines.push(format!("background: unavailable ({})", one_line(e, 120)));
+    }
     cap(lines.join("\n"), MAX_CHARS)
 }
 
@@ -1108,6 +1242,93 @@ mod tests {
             "{h}"
         );
         assert!(h.contains("last check: none yet"), "{h}");
+    }
+
+    #[test]
+    fn background_line_only_appears_for_known_jobs_and_counts_each_state() {
+        let mut l = Ledger::default();
+        assert!(!render(&l, &body()).contains("background:"));
+        l.background = vec![
+            BackgroundJob {
+                pid: 1234,
+                command: "sweep.sh".into(),
+                alive: true,
+                known: true,
+                reported: false,
+            },
+            BackgroundJob {
+                pid: 1240,
+                command: "worker".into(),
+                alive: true,
+                known: true,
+                reported: false,
+            },
+            BackgroundJob {
+                pid: 1242,
+                command: "old".into(),
+                alive: false,
+                known: true,
+                reported: false,
+            },
+        ];
+        assert!(render(&l, &body()).contains("background: 2 alive (pids 1234, 1240), 1 exited"));
+        let encoded = serde_json::to_value(&l).unwrap();
+        let mut old: Value = encoded;
+        old.as_object_mut().unwrap().remove("background");
+        old.as_object_mut().unwrap().remove("background_error");
+        assert!(serde_json::from_value::<Ledger>(old).is_ok());
+    }
+
+    #[test]
+    fn an_exited_process_is_reported_once_then_pruned() {
+        let mut l = Ledger::default();
+        l.background.push(BackgroundJob {
+            pid: u32::MAX,
+            command: "finished".into(),
+            alive: false,
+            known: true,
+            reported: false,
+        });
+        assert!(render(&l, &body()).contains("background: 0 alive, 1 exited"));
+        l.background_rendered();
+        l.refresh_background(Ok(Vec::new()));
+        assert!(!render(&l, &body()).contains("background:"));
+    }
+
+    #[test]
+    fn a_live_pid_that_exits_is_shown_then_removed() {
+        let mut l = Ledger::default();
+        l.background.push(BackgroundJob {
+            pid: 1234,
+            command: "worker".into(),
+            alive: true,
+            known: true,
+            reported: false,
+        });
+        l.refresh_background(Ok(vec![(1234, crate::tools::ProcessState::Exited)]));
+        assert!(render(&l, &body()).contains("background: 0 alive, 1 exited"));
+        l.background_rendered();
+        l.refresh_background(Ok(Vec::new()));
+        assert!(!render(&l, &body()).contains("background:"));
+    }
+
+    #[test]
+    fn a_liveness_error_is_visible_without_calling_the_job_exited() {
+        let mut l = Ledger::default();
+        l.background.push(BackgroundJob {
+            pid: 1234,
+            command: "worker".into(),
+            alive: true,
+            known: true,
+            reported: false,
+        });
+        l.refresh_background(Err("permission denied".into()));
+        let h = render(&l, &body());
+        assert!(
+            h.contains("background: 0 alive, 1 unknown (check unavailable: permission denied)"),
+            "{h}"
+        );
+        assert_eq!(h.matches("background:").count(), 1, "{h}");
     }
 
     #[test]

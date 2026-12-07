@@ -179,6 +179,7 @@ mod tests {
             exit_code,
             timed_out: false,
             interrupted: false,
+            background: Vec::new(),
             host_tool: String::new(),
             host_input: json!({}),
         }
