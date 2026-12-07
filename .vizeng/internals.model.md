@@ -43,7 +43,7 @@ notes: Not built: designed before the code, kept as the plan. `dizzi mcp` itself
 ## CliEntry [Entry]
 group: clients
 purpose: `dizzi` commands for humans and agents: status, memory, sleep review, intentions, caution, `dizzi fb`.
-does: render compact output; require interactive human confirmation for protection-lowering commands (6.6); start dizzid (`dizzi daemon`) when its socket is unreachable, unless DIZZI_AUTOSTART=off; `dizzi status` never starts it
+does: render compact output; require interactive human confirmation for protection-lowering commands (6.6); start dizzid (`dizzi daemon`) when its socket is unreachable, unless DIZZI_AUTOSTART=off, and replace one from an older release, unless DIZZI_DAEMON_REPLACE=off; `dizzi status` never starts it
 never: write stores directly
 fails: non-zero exit with one-line reason; dizzid cannot start -> one stderr line naming its log, then as if it were down
 paths: crates/dizzi-cli/src/main.rs; crates/dizzi-cli/src/autostart.rs
