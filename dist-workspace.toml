@@ -31,6 +31,10 @@ publish-jobs = ["homebrew", "npm"]
 # A pull request that changes the release builds every target without
 # publishing anything.
 pr-run-mode = "upload"
+# No hand-pushed tags: .github/workflows/auto-release.yml starts this
+# workflow when main carries a version that has no release yet, and the
+# release creates the tag. It can also be run by hand from the Actions tab.
+dispatch-releases = true
 
 [dist.github-custom-runners]
 aarch64-unknown-linux-musl = "ubuntu-24.04-arm"

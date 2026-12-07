@@ -21,6 +21,14 @@ Open an issue with:
 
 Analogy alone is not a reason to add something. See [inspiration.md section 14](docs/inspiration.md#14-where-the-analogy-breaks).
 
+## Releasing
+
+```sh
+scripts/release.sh 0.0.8
+```
+
+That opens a pull request bumping the version. Merging it is the release: once ci passes on main, `.github/workflows/auto-release.yml` starts `release.yml`, which builds every target, creates the `v0.0.8` tag and GitHub release, and publishes the Homebrew formula and the npm package. Do not push tags by hand; a pushed tag no longer starts anything. If a release fails, fix the cause and run auto-release again from the Actions tab (or `gh workflow run auto-release.yml`); a version that already has a release is never published twice.
+
 ## Decisions
 
 System-level choices go through [docs/decisions.md](docs/decisions.md) as **Proposed**, then become ADRs under `docs/adr/` once accepted.
