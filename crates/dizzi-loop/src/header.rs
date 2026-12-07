@@ -23,6 +23,9 @@ const GOAL_CHARS: usize = 300;
 const SESSION_GOAL_CHARS: usize = 160;
 const CHECK_CHARS: usize = 80;
 const FILES_SHOWN: usize = 8;
+const METRICS_SHOWN: usize = 3;
+const METRIC_NAME_CHARS: usize = 24;
+const METRIC_VALUE_CHARS: usize = 40;
 
 /// How the last check ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +43,12 @@ pub struct Check {
     pub result: CheckResult,
     /// The ledger step it ran at.
     pub step: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Metric {
+    pub name: String,
+    pub value: String,
 }
 
 /// What the loop has seen this session. Each header entry in the transcript
@@ -62,9 +71,61 @@ pub struct Ledger {
     pub last_check: Option<Check>,
     /// Input tokens of the last request: the size of the context.
     pub context_tokens: u64,
+    /// Latest metric claims made by the model, newest first.
+    #[serde(default)]
+    pub metrics: Vec<Metric>,
 }
 
 impl Ledger {
+    /// Record `metric: <name> <value>` lines in a final assistant message.
+    /// A value of `-` clears that name. Fenced examples are ignored.
+    pub fn record_metrics(&mut self, text: &str) {
+        let mut fence: Option<char> = None;
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if let Some(mark) = trimmed.chars().next().filter(|c| *c == '`' || *c == '~') {
+                let count = trimmed.chars().take_while(|c| *c == mark).count();
+                if count >= 3 {
+                    if fence == Some(mark) {
+                        fence = None;
+                    } else if fence.is_none() {
+                        fence = Some(mark);
+                    }
+                    continue;
+                }
+            }
+            if fence.is_some() || !line.starts_with("metric: ") {
+                continue;
+            }
+            let Some((name, value)) = line[8..].trim().split_once(char::is_whitespace) else {
+                continue;
+            };
+            if name.is_empty()
+                || name.chars().count() > METRIC_NAME_CHARS
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                continue;
+            }
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            self.metrics.retain(|metric| metric.name != name);
+            if value != "-" {
+                self.metrics.insert(
+                    0,
+                    Metric {
+                        name: name.to_string(),
+                        value: one_line(value, METRIC_VALUE_CHARS),
+                    },
+                );
+                self.metrics.truncate(METRICS_SHOWN);
+            }
+        }
+    }
+
     pub fn human_turn(&mut self, prompt: &str) {
         self.turn += 1;
         self.session_goal.get_or_insert_with(|| prompt.to_string());
@@ -200,6 +261,17 @@ pub fn render(l: &Ledger, body: &Body) -> String {
     ];
     if let Some(g) = &l.goal {
         lines.push(format!("goal: {}", one_line(g, GOAL_CHARS)));
+    }
+    if !l.metrics.is_empty() {
+        lines.push(format!(
+            "numbers: {}",
+            l.metrics
+                .iter()
+                .take(METRICS_SHOWN)
+                .map(|m| format!("{} {}", m.name, m.value))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
     }
     if l.turn > 1 {
         if let Some(s) = l
@@ -380,6 +452,43 @@ mod tests {
         );
         assert!(h.ends_with("sandbox: on"), "{h}");
         assert!(!h.contains("session began with"), "{h}");
+    }
+
+    #[test]
+    fn metrics_track_latest_values_clear_and_ignore_fenced_text() {
+        let mut l = Ledger::default();
+        l.record_metrics("`metric: bad 0`\n```text\nmetric: fenced 0\n```\nmetric: pass 27/124\nmetric: tokens 3.9M\n");
+        l.record_metrics("metric: pass 73/124 (58.9%)\nmetric: tokens -\nmetric: pass 61/124");
+        assert_eq!(
+            l.metrics,
+            vec![Metric {
+                name: "pass".into(),
+                value: "61/124".into()
+            }]
+        );
+        let h = render(&l, &body());
+        assert!(h.contains("numbers: pass 61/124"), "{h}");
+        assert!(!h.contains("fenced"), "{h}");
+    }
+
+    #[test]
+    fn metrics_are_bounded_and_absent_when_empty() {
+        let mut l = Ledger::default();
+        assert!(!render(&l, &body()).contains("numbers:"));
+        for i in 0..8 {
+            l.record_metrics(&format!("metric: m{i} {i}\n"));
+        }
+        let h = render(&l, &body());
+        assert!(h.contains("numbers: m7 7; m6 6; m5 5"), "{h}");
+        assert!(!h.contains("m4 4"), "{h}");
+    }
+
+    #[test]
+    fn old_transcript_ledgers_deserialize_without_metrics() {
+        let mut old = serde_json::to_value(Ledger::default()).unwrap();
+        old.as_object_mut().unwrap().remove("metrics");
+        let restored: Ledger = serde_json::from_value(old).unwrap();
+        assert!(restored.metrics.is_empty());
     }
 
     #[test]
