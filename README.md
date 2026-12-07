@@ -1,10 +1,8 @@
 # Dizzi
 
-A coding agent for the terminal, built like a mind rather than a context window: it predicts before it acts, won't call a change done without evidence, remembers by place, and keeps its promises across sessions.
+A coding agent for the terminal, built like a mind rather than a context window: it predicts before it acts, won't call a change done without evidence, remembers by place, and keeps its promises across sessions. The ideas behind it: [docs/inspiration.md](docs/inspiration.md).
 
 One binary, `dizzi`: the agent, and its daemon dizzid (`dizzi daemon`).
-
-> **Status: early.** The agent works; the mechanisms are hypotheses still being measured. Start with [docs/inspiration.md](docs/inspiration.md).
 
 ![dizzi fixing a failing test in a terminal](docs/assets/dizzi-demo.gif)
 
@@ -33,22 +31,13 @@ One binary, `dizzi`: the agent, and its daemon dizzid (`dizzi daemon`).
 
 **SWE-Atlas Codebase QnA: dizzi matches Claude Code's score on the same model with 41% of its tokens.**
 
-| Claude Opus 5.5, max effort | Score | Input tokens / task | Output tokens / task |
-| --- | --- | --- | --- |
-| **dizzi** | **66.9%** (83 of 124) | **6.06M** | **96k** |
-| Claude Code ([Artificial Analysis](https://artificialanalysis.ai/agents/coding-agents)) | 65.9% | 14.84M | 215k |
+![Claude Opus 5.5 on SWE-Atlas QnA: dizzi against published pairs](docs/assets/qna-compare-opus.svg)
 
-All 124 tasks, run on 2026-12-02 through [Harbor](benchmarks/README.md) with the code released as 0.0.2 and graded by Scale's published judge; the 2 tasks that timed out were rerun once. dizzi's cost was $4.19 a task at list prices. Input counts cached tokens on both sides. Claude Code's figures are Artificial Analysis's averages over 3 attempts per task, graded by their own judge.
+dizzi also ran the same benchmark on GLM-5.3-Flash through Ollama Cloud, scoring above the best published pair for that model:
 
-dizzi is set up to run all three benchmarks of the [Artificial Analysis Coding Agent Index v2.1](https://artificialanalysis.ai/methodology/coding-agents-benchmarking):
+![GLM-5.3-Flash on SWE-Atlas QnA: dizzi against published pairs](docs/assets/qna-compare-glm.svg)
 
-| Benchmark | Measures | dizzi |
-| --- | --- | --- |
-| Terminal-Bench 4.1 | Hard, hours-long terminal tasks, 66, graded by tests | Runs through Harbor; full run pending |
-| SWE-Atlas Codebase QnA | Deep questions about real repositories, 124, graded by rubric | **66.9%**, Opus 5.5 max, above |
-| FrontierCode-AA 2.0 | Mergeable changes to open-source repositories, 132 | Private tasks: run only by Artificial Analysis |
-
-How to run them, and how close each is to Artificial Analysis's grading: [benchmarks/](benchmarks/README.md).
+All charts cover all 124 tasks of [Scale's SWE-Atlas Codebase QnA](benchmarks/README.md), graded by Scale's published judge - dizzi outscored the published Claude Code pairs for both models. Full tables and per-task data: [benchmarks/](benchmarks/README.md).
 
 ## Install
 

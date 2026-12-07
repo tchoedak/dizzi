@@ -150,16 +150,10 @@ fn opt(v: Option<f64>, f: impl Fn(f64) -> String) -> String {
     v.map_or("-".into(), f)
 }
 
-/// The report as markdown.
-pub fn render(records: &[RunRecord]) -> String {
-    let tasks: BTreeSet<&str> = records.iter().map(|r| r.task.as_str()).collect();
-    let mut out = format!(
-        "# Ablation runs\n\n{} runs over {} tasks.\n\n",
-        records.len(),
-        tasks.len()
-    );
-    out.push_str("| Arm | Runs | Solved | Failed | Tampered | Timeout | Error | Cost per run | Requests | Tool output admitted | Wall |\n");
-    out.push_str("|---|---|---|---|---|---|---|---|---|---|---|\n");
+/// The tables for one model's records, without a title. Pairing compares
+/// arms of the same model only.
+fn render_into(out: &mut String, records: &[RunRecord], pairs_heading: &str) {
+    out.push_str("| Arm | Runs | Solved | Failed | Tampered | Timeout | Error | Cost per run | Requests | Tool output admitted | Wall |\n|---|---|---|---|---|---|---|---|---|---|---|\n");
     for (arm, s) in summarize(records) {
         let rate = if s.runs > s.errors {
             format!(
@@ -189,7 +183,7 @@ pub fn render(records: &[RunRecord]) -> String {
         .filter_map(|a| paired(records, a))
         .collect();
     if !pairs.is_empty() {
-        out.push_str("\n## Against `full`, task by task\n\nEach task's repeats are averaged first; differences are the arm minus `full`.\n\n");
+        out.push_str(&format!("\n{pairs_heading}\n\nEach task's repeats are averaged first; differences are the arm minus `full`.\n\n"));
         out.push_str("| Arm | Tasks | Solve rate | Cost per task | Cheaper / dearer | Tool output admitted |\n|---|---|---|---|---|---|\n");
         for p in pairs {
             out.push_str(&format!(
@@ -203,6 +197,41 @@ pub fn render(records: &[RunRecord]) -> String {
                 opt(p.tool_admitted, |t| format!("{:+.1}k chars", t / 1000.0))
             ));
         }
+    }
+}
+
+fn run_tasks(records: &[RunRecord]) -> BTreeSet<&str> {
+    records.iter().map(|r| r.task.as_str()).collect()
+}
+
+/// The report as markdown. With more than one model in the records, the
+/// tables repeat per model and every comparison stays within a model.
+pub fn render(records: &[RunRecord]) -> String {
+    let models: Vec<String> = records
+        .iter()
+        .map(|r| r.model.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if models.len() <= 1 {
+        let mut out = format!(
+            "# Ablation runs\n\n{} runs over {} tasks.\n\n",
+            records.len(),
+            run_tasks(records).len()
+        );
+        render_into(&mut out, records, "## Against `full`, task by task");
+        return out;
+    }
+    let mut out = String::new();
+    for m in &models {
+        let rs: Vec<RunRecord> = records.iter().filter(|r| &r.model == m).cloned().collect();
+        out.push_str(&format!(
+            "## Model `{m}`\n\n{} runs over {} tasks.\n\n",
+            rs.len(),
+            run_tasks(&rs).len()
+        ));
+        render_into(&mut out, &rs, "### Against `full`, task by task");
+        out.push('\n');
     }
     out
 }
@@ -288,5 +317,24 @@ mod tests {
             "{}",
             render(&rs)
         );
+    }
+
+    #[test]
+    fn models_are_reported_apart_and_never_paired_across() {
+        let opus = r("a", Arm::Full, 0, Outcome::Solved, 0.50, Some(30_000));
+        let glm = RunRecord {
+            model: "glm-5.3-flash".into(),
+            ..r("a", Arm::Full, 0, Outcome::Solved, 0.05, Some(30_000))
+        };
+        let glm_arm = RunRecord {
+            model: "glm-5.3-flash".into(),
+            ..r("a", Arm::NoGating, 0, Outcome::Solved, 0.10, Some(60_000))
+        };
+        let rs = vec![opus, glm, glm_arm];
+        let md = render(&rs);
+        assert!(md.contains("## Model `glm-5.3-flash`"), "{md}");
+        // The paired table under the GLM heading is GLM against GLM: the
+        // Opus `full` run must not leak into it.
+        assert!(md.contains("| no-gating | 1 | +0 pts | +0.050 $ |"), "{md}");
     }
 }

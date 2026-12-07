@@ -83,3 +83,39 @@ These check that the setup works; they are not scores. Claude Sonnet 5.5, medium
 | QnA, wp-calypso (TypeScript) | 1: 9 of 9 rubric items | 94.2k / 2.8k | $0.09 |
 
 Harbor's `oracle` agent scored 1 on `html-js-filter`, so that task's environment and verifier work here.
+
+## SWE-Atlas QnA, full run (2026-12-05/06)
+
+GLM-5.3-Flash through Ollama Cloud at max effort, all 124 tasks, graded by Scale's published judge (Claude Opus 4.5), one attempt per task. The Linux dizzi came from a local build (`benchmarks/build-linux.sh`) of the Ollama work; the adapter points a container's dizzi home at the host's Ollama daemon, `MODEL=ollama/glm-5.3-flash:cloud`. Six tasks were graded twice across the batches; where two grades differ, the later batch's grade stands, as the Opus run's documented reruns do.
+
+| | dizzi + GLM-5.3-Flash | dizzi + Opus 5.5 (above) |
+| --- | --- | --- |
+| Score | **58.9%** (73 of 124) | 66.9% (83 of 124) |
+| Input tokens / task, cache reads counted in | 10.40M (median 7.20M, max 38.46M) | 6.06M |
+| Output tokens / task | 55.0k | 96k |
+| Cost / task | on the Ollama Cloud session quota, not per task | $4.19 |
+
+Cache reads are why the input figure is large: every request re-reads the repository context that is already cached (about half of the 10.40M mean), and Ollama bills cache reads at a tenth of the input price. Token totals come from `benchmarks/summarize_qna_run.py` over the kept trials, which prints these numbers and is the table's source; the Ollama side was paid with the human's cloud session quota rather than measured per task, so no dollars per task on it.
+
+The run needed four batches: Ollama Cloud's session quota ran out partway through two stretches (43 tasks' worth of work the first time), and Harbor kept the graded transcripts of everything that ran. A rerun batch graded the tasks a quota kill had left without a grade. Two non-quota artifacts: one trial was OOM-killed in the container and rerun with `--override-memory-mb 12288` (it failed on merit the second time), and one task failed on `UnknownApiError` in the first batch only.
+
+The score and token totals also land in committed CSVs, `benchmarks/data/tasks.csv` (one row per task: reward, tokens, requests, tool calls, wall time - the chartable dimensions, no transcripts) and `benchmarks/data/runs.csv` (one row per batch). Rebuild them with `benchmarks/build_data_tables.py` after any run.
+
+Against Artificial Analysis's published pairs on their version of the benchmark (3 attempts, their reworded rubric items and GPT-6 Luna judge - near, not identical, to this setup):
+
+| Pair | SWE-Atlas QnA | Input tokens/task | Output tokens/task |
+| --- | --- | --- | --- |
+| dizzi + GLM-5.3-Flash | **58.9%** | 10.40M | 55.0k |
+| Claude Code + GLM-5.3-Flash | 55.6% | 8.33M | 61k |
+| Codex + GLM-5.3-Flash | 46.5% | 6.22M | 26k |
+| Grok Build + GLM-5.3-Flash | 56.5% | 5.50M | 50k |
+| Kimi Code CLI + GLM-5.3-Flash | 55.9% | 7.60M | 59k |
+| Codex + GPT-6.1 Sol | 59.9% | 3.17M | 36k |
+| Claude Code + Claude Opus 5.5 | 65.9% | 14.84M | 215k |
+| dizzi + Claude Opus 5.5 | **66.9%** | 6.06M | 96k |
+
+![GLM-5.3-Flash on SWE-Atlas QnA: dizzi against published pairs](assets/qna-compare-glm.svg)
+
+![Claude Opus 5.5 on SWE-Atlas QnA: dizzi against published pairs](assets/qna-compare-opus.svg)
+
+Read across them: dizzi's GLM run sits ~3 points and ~2.5M input tokens above the best published pair for the same model; the Opus comparison is the interesting one - dizzi scores higher than AA's Opus pair at under half the input tokens per task, on a different judge and attempt count, so the honest claim is the direction, not the margin. The charts are `benchmarks/chart_qna_compare.py`'s output; AA's page is the source of the published numbers in them.
