@@ -105,6 +105,12 @@ pub struct Workspace {
     pub mcp: crate::mcp::Mcp,
     /// Changed source paths from the header's existing git status read.
     changed_sources: Vec<PathBuf>,
+    /// Files and commands change nothing (`--read-only`): the write tools
+    /// refuse and bash writes only temporary directories.
+    pub read_only: bool,
+    /// Canonical directories beyond the root the file tools may use, and
+    /// bash may write unless read-only (`--add-dir`).
+    pub dirs: Vec<PathBuf>,
 }
 
 /// The tail of a running command's output.
@@ -224,7 +230,29 @@ impl Workspace {
             live: Live::default(),
             mcp: crate::mcp::Mcp::none(),
             changed_sources: Vec::new(),
+            read_only: false,
+            dirs: Vec::new(),
         })
+    }
+
+    /// Makes the workspace read-only and adds directories beyond the root.
+    /// Read-only fails closed: without the sandbox, bash could write
+    /// anywhere, so it is refused rather than half-kept.
+    pub fn with_access(mut self, read_only: bool, dirs: &[PathBuf]) -> anyhow::Result<Self> {
+        if read_only && !self.sandbox {
+            anyhow::bail!(
+                "a read-only session needs the bash sandbox (macOS sandbox-exec); \
+                 it cannot run with --no-sandbox"
+            );
+        }
+        self.read_only = read_only;
+        self.dirs = dirs
+            .iter()
+            .map(|d| {
+                fs::canonicalize(d).map_err(|e| anyhow::anyhow!("--add-dir {}: {e}", d.display()))
+            })
+            .collect::<anyhow::Result<_>>()?;
+        Ok(self)
     }
 
     pub(crate) fn changed_sources(&mut self, paths: &[String]) {
@@ -278,7 +306,7 @@ impl Workspace {
         for part in rest.into_iter().rev().flatten() {
             real.push(part);
         }
-        if !real.starts_with(&self.root) {
+        if !real.starts_with(&self.root) && !self.dirs.iter().any(|d| real.starts_with(d)) {
             return Err(format!(
                 "{p} is outside the workspace {}",
                 self.root.display()
@@ -370,6 +398,9 @@ impl Workspace {
     }
 
     fn write(&self, p: &str, content: &str) -> Outcome {
+        if self.read_only {
+            return Self::file_outcome("Write", Path::new(p), Err(READ_ONLY.into()));
+        }
         let path = match self.resolve(p) {
             Ok(path) => path,
             Err(e) => return Self::file_outcome("Write", Path::new(p), Err(e)),
@@ -384,6 +415,9 @@ impl Workspace {
     }
 
     fn edit(&self, p: &str, old: &str, new: &str) -> Outcome {
+        if self.read_only {
+            return Self::file_outcome("Edit", Path::new(p), Err(READ_ONLY.into()));
+        }
         let path = match self.resolve(p) {
             Ok(path) => path,
             Err(e) => return Self::file_outcome("Edit", Path::new(p), Err(e)),
@@ -423,7 +457,7 @@ impl Workspace {
         };
         let mut cmd = if self.sandbox {
             let mut c = Command::new("/usr/bin/sandbox-exec");
-            c.arg("-p").arg(seatbelt_profile(&self.root)).arg("/bin/sh");
+            c.arg("-p").arg(self.seatbelt_profile()).arg("/bin/sh");
             c
         } else {
             Command::new("/bin/sh")
@@ -744,8 +778,19 @@ pub fn key_dirs() -> Vec<PathBuf> {
     }
 }
 
-pub fn seatbelt_profile(root: &Path) -> String {
-    profile(root, &key_dirs())
+/// What a write tool answers in a read-only session.
+const READ_ONLY: &str =
+    "not run: this session is read-only; it can read and run commands but change nothing";
+
+impl Workspace {
+    /// The Seatbelt profile bash runs under: writes to the root and the
+    /// added dirs (denied when read-only), temporary dirs and tool caches.
+    pub fn seatbelt_profile(&self) -> String {
+        let roots: Vec<PathBuf> = std::iter::once(self.root.clone())
+            .chain(self.dirs.iter().cloned())
+            .collect();
+        profile(&roots, self.read_only, &key_dirs())
+    }
 }
 
 /// `s` as a literal inside a Seatbelt regex.
@@ -764,21 +809,28 @@ fn quote(p: &str) -> String {
     p.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn profile(root: &Path, key_dirs: &[PathBuf]) -> String {
+/// `roots` are writable besides temporary dirs. Read-only, they are denied
+/// last, so a root inside a temporary dir stays unwritten too (the last
+/// matching rule wins), and tool caches are not writable.
+fn profile(roots: &[PathBuf], read_only: bool, key_dirs: &[PathBuf]) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
-    let mut writable = vec![
-        root.display().to_string(),
-        "/private/tmp".into(),
+    let mut writable: Vec<String> = if read_only {
+        Vec::new()
+    } else {
+        roots.iter().map(|r| r.display().to_string()).collect()
+    };
+    writable.extend([
+        "/private/tmp".to_string(),
         "/private/var/folders".into(),
         "/dev".into(),
-    ];
+    ]);
     if let Ok(t) = std::env::var("TMPDIR") {
         if let Ok(t) = fs::canonicalize(t) {
             writable.push(t.display().to_string());
         }
     }
     for cache in [".cargo", ".cache", ".npm", ".rustup"] {
-        if !home.is_empty() {
+        if !home.is_empty() && !read_only {
             writable.push(format!("{home}/{cache}"));
         }
     }
@@ -799,6 +851,13 @@ fn profile(root: &Path, key_dirs: &[PathBuf]) -> String {
             })
             .collect();
         p.push_str(&format!("(deny file-read* file-write*{files})\n"));
+    }
+    if read_only && !roots.is_empty() {
+        let denied: String = roots
+            .iter()
+            .map(|r| format!(" (subpath \"{}\")", quote(&r.display().to_string())))
+            .collect();
+        p.push_str(&format!("(deny file-write*{denied})\n"));
     }
     p
 }
@@ -1148,7 +1207,11 @@ mod tests {
         let cat = |f: &Path| {
             Command::new("/usr/bin/sandbox-exec")
                 .arg("-p")
-                .arg(profile(&root, std::slice::from_ref(&keys)))
+                .arg(profile(
+                    std::slice::from_ref(&root),
+                    false,
+                    std::slice::from_ref(&keys),
+                ))
                 .args(["/bin/cat"])
                 .arg(f)
                 .output()
@@ -1170,7 +1233,10 @@ mod tests {
         assert!(cat(&toml).stdout.is_empty(), "the MCP config holds tokens");
         fs::write(keys.join("mcp.toml.bak"), "b").unwrap();
         assert_eq!(cat(&keys.join("mcp.toml.bak")).stdout, b"b");
-        assert!(seatbelt_profile(&root).contains(r"\.dizzi/([^/]*-key|mcp\.toml)$"));
+        let ws = Workspace::new(&root, true).unwrap();
+        assert!(ws
+            .seatbelt_profile()
+            .contains(r"\.dizzi/([^/]*-key|mcp\.toml)$"));
     }
 
     #[test]
@@ -1199,8 +1265,114 @@ mod tests {
     }
 
     #[test]
+    fn a_read_only_workspace_reads_but_never_writes() {
+        let (dir, w) = ws(true);
+        let extra = dir.path().join("run");
+        fs::create_dir(&extra).unwrap();
+        fs::write(extra.join("brief.md"), "the brief\n").unwrap();
+        let w = w.with_access(true, std::slice::from_ref(&extra)).unwrap();
+        let r = w.run(
+            "read_file",
+            &json!({"path": extra.join("brief.md"), "offset": null, "limit": null}),
+        );
+        assert_eq!(r.content, "     1\tthe brief\n", "an added dir is readable");
+        for (tool, input) in [
+            ("write_file", json!({"path": "b.txt", "content": "x"})),
+            (
+                "edit_file",
+                json!({"path": "src/a.rs", "old_string": "fn a", "new_string": "fn z"}),
+            ),
+            (
+                "write_file",
+                json!({"path": extra.join("c.txt"), "content": "x"}),
+            ),
+        ] {
+            let o = w.run(tool, &input);
+            assert!(
+                o.is_error && o.content.contains("read-only"),
+                "{tool}: {o:?}"
+            );
+        }
+        assert!(!w.root.join("b.txt").exists() && !extra.join("c.txt").exists());
+        assert_eq!(
+            fs::read_to_string(w.root.join("src/a.rs")).unwrap(),
+            "fn a() {}\nfn b() {}\n"
+        );
+    }
+
+    #[test]
+    fn added_dirs_are_usable_and_others_stay_outside() {
+        let (dir, w) = ws(false);
+        let extra = dir.path().join("gitdir");
+        fs::create_dir(&extra).unwrap();
+        let w = w.with_access(false, std::slice::from_ref(&extra)).unwrap();
+        let o = w.run(
+            "write_file",
+            &json!({"path": extra.join("x"), "content": "hi"}),
+        );
+        assert!(!o.is_error, "{o:?}");
+        let o = w.run(
+            "write_file",
+            &json!({"path": dir.path().join("elsewhere"), "content": "x"}),
+        );
+        assert!(
+            o.is_error && o.content.contains("outside the workspace"),
+            "{o:?}"
+        );
+    }
+
+    #[test]
+    fn read_only_needs_the_sandbox() {
+        let (_dir, w) = ws(false);
+        let e = w.with_access(true, &[]).err().unwrap().to_string();
+        assert!(e.contains("read-only") && e.contains("sandbox"), "{e}");
+    }
+
+    #[test]
+    fn the_read_only_profile_writes_only_temporary_dirs() {
+        let p = profile(&[PathBuf::from("/w")], true, &[]);
+        assert!(!p.contains(".cargo"), "{p}");
+        assert!(p.contains("(subpath \"/private/tmp\")"), "{p}");
+        assert!(
+            p.ends_with("(deny file-write* (subpath \"/w\"))\n"),
+            "the root is denied last: {p}"
+        );
+        let p = profile(&[PathBuf::from("/w"), PathBuf::from("/g")], false, &[]);
+        assert!(
+            p.contains("(subpath \"/w\")")
+                && p.contains("(subpath \"/g\")")
+                && p.contains(".cargo"),
+            "{p}"
+        );
+        assert!(!p.contains("(deny file-write* (subpath"), "{p}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_only_bash_cannot_write_the_root() {
+        let probe = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", "(version 1)(allow default)", "true"])
+            .output();
+        if !matches!(probe, Ok(ref o) if o.status.success()) {
+            eprintln!("skipped: /usr/bin/sandbox-exec cannot run in a nested sandbox");
+            return;
+        }
+        let (_dir, w) = ws(true);
+        let w = w.with_access(true, &[]).unwrap();
+        let o = w.run(
+            "bash",
+            &json!({"command": "cat src/a.rs && touch x", "timeout_secs": null, "full_output": null}),
+        );
+        assert!(o.content.contains("fn a()"), "reads work: {o:?}");
+        assert!(
+            o.exit_code != Some(0) && !w.root.join("x").exists(),
+            "{o:?}"
+        );
+    }
+
+    #[test]
     fn the_profile_denies_reading_keys_and_the_mcp_config() {
-        let p = profile(Path::new("/w"), &[PathBuf::from("/h/.dizzi")]);
+        let p = profile(&[PathBuf::from("/w")], false, &[PathBuf::from("/h/.dizzi")]);
         assert!(
             p.contains(
                 r#"(deny file-read* file-write* (regex #"^/h/\.dizzi/([^/]*-key|mcp\.toml)$"))"#

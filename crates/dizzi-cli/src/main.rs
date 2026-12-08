@@ -148,6 +148,21 @@ enum Cmd {
         /// else the last one used.
         #[arg(long, value_name = "NAME")]
         theme: Option<String>,
+        /// Change nothing: no write or edit tools, no MCP, and shell
+        /// commands write only temporary directories. Needs the sandbox.
+        #[arg(long, conflicts_with = "no_sandbox")]
+        read_only: bool,
+        /// A directory beyond the workspace the file tools may use; writable
+        /// unless --read-only. Repeatable.
+        #[arg(long, value_name = "DIR")]
+        add_dir: Vec<PathBuf>,
+        /// Write the prompt's final answer to this file (with -p).
+        #[arg(long, value_name = "FILE", requires = "prompt")]
+        output: Option<PathBuf>,
+        /// Leave no session behind (with -p): the transcript is not kept
+        /// and the last-used model, effort and theme are not changed.
+        #[arg(long, requires = "prompt", conflicts_with = "resume")]
+        ephemeral: bool,
     },
     /// Set up model providers: Anthropic, OpenAI, Ollama, or any
     /// OpenAI-compatible host. Each key is checked before it is saved. The
@@ -458,6 +473,10 @@ fn main() -> ExitCode {
             no_spill,
             plain,
             theme,
+            read_only,
+            add_dir,
+            output,
+            ephemeral,
         } => run_agent(run::RunArgs {
             prompt,
             resume,
@@ -471,10 +490,14 @@ fn main() -> ExitCode {
             gating: !no_gating,
             nap_at: (!no_nap).then_some(nap_at),
             web: !no_web,
-            mcp: !no_mcp,
+            mcp: !no_mcp && !read_only,
             spill: !no_spill,
             plain,
             theme,
+            read_only,
+            add_dirs: add_dir,
+            output,
+            ephemeral,
         }),
         Cmd::Bench { action } => run_bench(action),
         Cmd::Sleep { days, dry_run } => run_sleep(days, dry_run),

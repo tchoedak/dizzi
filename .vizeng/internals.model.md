@@ -473,7 +473,7 @@ paths: crates/dizzid/src/feedback/leak.rs
 ## FixerAgentAdapter [Adapter]
 group: feedback
 purpose: Sole launcher of headless coding agents: fixer runs (workspace-write in a worktree) and sleep runs (read-only in the repo, dizzi hooks off).
-does: run `codex exec` (default) or `claude -p` with a timeout; fixers: workspace-write in a worktree; sleepers: `codex exec -s read-only --ephemeral --output-schema`, or `claude -p` with Read, Grep, Glob only; build the read-only reviewer run for ReviewOrchestrator (read-only git commands for Claude)
+does: run the configured agent with a timeout: `auto` (resolved at startup: codex, else claude, else dizzi), `codex exec`, `claude -p`, or dizzi's own `dizzi run -p` (read-only runs: `--read-only --ephemeral --output`; fixers: `--add-dir` the git dir); fixers: workspace-write in a worktree; sleepers: `codex exec -s read-only --ephemeral --output-schema`, or `claude -p` with Read, Grep, Glob only; build the read-only reviewer run for ReviewOrchestrator (read-only git commands for Claude)
 effects: process spawn; agent provider network via child
 fails: non-zero exit or budget breach -> FixerFailed with log path
 paths: crates/dizzid/src/feedback/fixer.rs

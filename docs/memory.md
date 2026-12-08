@@ -135,7 +135,7 @@ As built:
 - The digest is redacted (D8) before the model sees it.
 
 **Model step:**
-- Runs in a fresh context, read-only, in the repo, through the same launcher kinds as the feedback fixer (`[memory.sleeper] kind = "codex"`, the default, or `"claude"` or `"command"`).
+- Runs in a fresh context, read-only, in the repo, through the same launcher kinds as the feedback fixer (`[memory.sleeper] kind = "auto"`, the default, which picks Codex, else Claude Code, else dizzi's own agent; or `"codex"`, `"claude"`, `"dizzi"` or `"command"`).
   - Codex: `codex exec -s read-only --ephemeral --output-schema`.
   - Claude Code: `-p` with only `Read`, `Grep` and `Glob` allowed.
 - It is told to read `AGENTS.md` and `CLAUDE.md`, and the digest lists the repo's existing and rejected memories.
@@ -282,7 +282,7 @@ sleep_timeout_secs = 900
 max_new_per_repo = 5
 
 [memory.sleeper]
-kind = "codex"          # or "claude", or "command" with argv
+kind = "auto"           # or "codex", "claude", "dizzi", or "command" with argv
 ```
 
 Slice 3 (built):

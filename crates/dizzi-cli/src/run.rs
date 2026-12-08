@@ -68,6 +68,14 @@ pub struct RunArgs {
     /// The color theme (`--theme`); without one, `DIZZI_THEME`, else the
     /// default.
     pub theme: Option<String>,
+    /// Change nothing (`--read-only`); needs the sandbox.
+    pub read_only: bool,
+    /// Directories beyond the workspace the file tools may use (`--add-dir`).
+    pub add_dirs: Vec<PathBuf>,
+    /// Where `-p`'s final answer is written (`--output`).
+    pub output: Option<PathBuf>,
+    /// Keep no transcript and leave the last-used settings (`--ephemeral`).
+    pub ephemeral: bool,
 }
 
 /// How turns reach the screen: the live box at a terminal, else plain
@@ -954,7 +962,8 @@ pub fn providers(home: &Path) -> Result<u8> {
 
 pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     let cwd = std::env::current_dir().context("current directory")?;
-    let mut workspace = Workspace::new(&workspace_root(&cwd), args.sandbox)?;
+    let mut workspace = Workspace::new(&workspace_root(&cwd), args.sandbox)?
+        .with_access(args.read_only, &args.add_dirs)?;
     let mut last = crate::last::load(home).unwrap_or_else(|e| {
         eprintln!("dizzi: {e:#}; starting from the defaults, and it is written over");
         crate::last::Last::default()
@@ -983,7 +992,16 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         tty: (screen.focus.is_some() && std::io::stdin().is_terminal()).then(Tty::default),
         ..screen
     };
-    let sessions = home.join("sessions");
+    // An ephemeral run's transcript lives in a directory removed when the
+    // run ends, so it never shows among the sessions to resume.
+    let scratch = if args.ephemeral {
+        Some(tempfile::tempdir().context("a directory for the ephemeral transcript")?)
+    } else {
+        None
+    };
+    let sessions = scratch
+        .as_ref()
+        .map_or_else(|| home.join("sessions"), |d| d.path().to_path_buf());
     let resumed = match &args.resume {
         None => None,
         Some(id) => {
@@ -1100,9 +1118,11 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
             a
         }
     };
-    last.theme = Some(theme.name.to_string());
-    last = last.with_settings(&agent.settings);
-    remember(home, &last);
+    if !args.ephemeral {
+        last.theme = Some(theme.name.to_string());
+        last = last.with_settings(&agent.settings);
+        remember(home, &last);
+    }
     agent.header = args.header;
     agent.gating = args.gating;
     agent.nap_at = args.nap_at;
@@ -1133,7 +1153,11 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
                 " · {} · effort {} · sandbox {}",
                 agent.settings.model_label(),
                 effort,
-                if args.sandbox { "on" } else { "OFF" },
+                match (args.sandbox, args.read_only) {
+                    (_, true) => "read-only",
+                    (true, false) => "on",
+                    (false, false) => "OFF",
+                },
             ),
         );
     let place = Line::new().push(
@@ -1199,6 +1223,12 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
             return Ok(130);
         }
         let first = end.stop_reason.clone();
+        // The answer the prompt was asked for: the first turn's, before any
+        // review wake continues the session.
+        if let Some(path) = &args.output {
+            std::fs::write(path, &end.text)
+                .with_context(|| format!("write the answer to {}", path.display()))?;
+        }
         // Every turn goes to review: dizzid reviews the human's turns and
         // links a woken one to the review that woke it.
         let mut origin = Origin::Human;

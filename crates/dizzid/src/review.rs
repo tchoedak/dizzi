@@ -398,6 +398,8 @@ fn reviewer_name(cfg: &FixerConfig) -> &'static str {
     match cfg {
         FixerConfig::Codex { .. } => "codex",
         FixerConfig::Claude { .. } => "claude",
+        FixerConfig::Dizzi { .. } => "dizzi",
+        FixerConfig::Auto => "auto",
         FixerConfig::Command { .. } => "command",
     }
 }

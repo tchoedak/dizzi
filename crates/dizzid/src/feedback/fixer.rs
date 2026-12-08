@@ -65,6 +65,15 @@ pub fn build_command(
             c.arg(prompt);
             c
         }
+        FixerConfig::Dizzi { model } => {
+            // Worktree commits write the main repo's `.git`; network stays
+            // on for the model, Cargo stays offline as with Codex.
+            let mut c = dizzi_run(model, prompt)?;
+            c.arg("--add-dir").arg(env.git_dir);
+            c.env("CARGO_NET_OFFLINE", "true");
+            c
+        }
+        FixerConfig::Auto => return Err(unresolved()),
         FixerConfig::Command { argv } => {
             let (prog, args) = argv.split_first().context("empty fixer argv")?;
             let mut c = Command::new(prog);
@@ -200,6 +209,15 @@ fn read_only_command(
             c.arg(prompt);
             (c, true)
         }
+        FixerConfig::Dizzi { model } => {
+            let mut c = dizzi_run(model, prompt)?;
+            c.args(["--read-only", "--no-web", "--add-dir"])
+                .arg(run_dir)
+                .arg("--output")
+                .arg(result);
+            (c, false)
+        }
+        FixerConfig::Auto => return Err(unresolved()),
         FixerConfig::Command { argv } => {
             let (prog, args) = argv.split_first().context("empty agent argv")?;
             let mut c = Command::new(prog);
@@ -211,6 +229,26 @@ fn read_only_command(
         .env(HOOKS_OFF_ENV, "off")
         .stdin(Stdio::null());
     Ok((cmd, answer_on_stdout))
+}
+
+/// `dizzi run` for one prompt with the binary dizzid runs from: no dizzid
+/// session (so no episodes, gate or review), no MCP, and nothing kept.
+fn dizzi_run(model: &Option<String>, prompt: &str) -> Result<Command> {
+    let exe = std::env::current_exe().context("the dizzi binary dizzid runs from")?;
+    let mut c = Command::new(exe);
+    c.args(["run", "--no-daemon", "--no-mcp", "--ephemeral", "--plain"])
+        // `=`: a prompt starting with `-` is not taken for a flag.
+        .arg(format!("--prompt={prompt}"));
+    if let Some(m) = model {
+        c.args(["--model", m]);
+    }
+    Ok(c)
+}
+
+fn unresolved() -> anyhow::Error {
+    anyhow::anyhow!(
+        "agent kind \"auto\" reached a launch unresolved; dizzid resolves it when it starts"
+    )
 }
 
 pub fn run_fixer(cmd: Command, log_path: &Path, timeout: Duration) -> Result<FixerRun> {
@@ -278,6 +316,104 @@ mod tests {
         .unwrap();
         let run = run_fixer(cmd, &dir.path().join("log"), Duration::from_millis(300)).unwrap();
         assert!(run.timed_out && !run.success);
+    }
+
+    #[test]
+    fn dizzi_runs_its_own_agent_read_only_with_the_answer_in_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = |n: &str| dir.path().join(n);
+        let (i, s, r) = (f("run/i"), f("run/s"), f("run/r"));
+        let files = ReviewFiles {
+            instructions: &i,
+            schema: &s,
+            result: &r,
+        };
+        let (cmd, stdout) = build_review_command(
+            &FixerConfig::Dizzi {
+                model: Some("openai:gpt-x".into()),
+            },
+            dir.path(),
+            "-review this",
+            &files,
+            "DIZZI_REVIEW",
+        )
+        .unwrap();
+        let a: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!stdout, "the answer lands in --output, not on stdout");
+        assert_eq!(cmd.get_program(), std::env::current_exe().unwrap());
+        assert_eq!(a[0], "run");
+        for flag in [
+            "--read-only",
+            "--no-daemon",
+            "--no-web",
+            "--no-mcp",
+            "--ephemeral",
+            "--plain",
+        ] {
+            assert!(a.contains(&flag.to_string()), "{flag}: {a:?}");
+        }
+        assert!(a.contains(&"--prompt=-review this".to_string()), "{a:?}");
+        assert!(a
+            .windows(2)
+            .any(|w| w[0] == "--output" && w[1] == r.display().to_string()));
+        assert!(a
+            .windows(2)
+            .any(|w| w[0] == "--add-dir" && w[1] == f("run").display().to_string()));
+        assert!(a.windows(2).any(|w| w == ["--model", "openai:gpt-x"]));
+        assert_eq!(cmd.get_current_dir(), Some(dir.path()));
+    }
+
+    #[test]
+    fn dizzi_fixes_in_the_worktree_and_may_write_the_git_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("x");
+        let git = dir.path().join("repo/.git");
+        let cmd = build_command(
+            &FixerConfig::Dizzi { model: None },
+            dir.path(),
+            "do it",
+            &FixerEnv {
+                note_id: "fb-1",
+                brief_path: &p,
+                result_path: &p,
+                git_dir: &git,
+            },
+        )
+        .unwrap();
+        let a: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(cmd.get_program(), std::env::current_exe().unwrap());
+        assert!(!a.contains(&"--read-only".to_string()), "{a:?}");
+        assert!(a.contains(&"--no-daemon".to_string()), "{a:?}");
+        assert!(a
+            .windows(2)
+            .any(|w| w[0] == "--add-dir" && w[1] == git.display().to_string()));
+        assert!(!a.iter().any(|x| x == "--model"), "{a:?}");
+    }
+
+    #[test]
+    fn an_unresolved_auto_agent_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("x");
+        let e = build_command(
+            &FixerConfig::Auto,
+            dir.path(),
+            "do it",
+            &FixerEnv {
+                note_id: "fb-1",
+                brief_path: &p,
+                result_path: &p,
+                git_dir: &p,
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(e.to_string().contains("auto"), "{e}");
     }
 
     #[test]

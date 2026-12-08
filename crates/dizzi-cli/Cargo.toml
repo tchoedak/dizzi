@@ -28,8 +28,6 @@ signal-hook.workspace = true
 crossterm.workspace = true
 unicode-width.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }
-
-[dev-dependencies]
 tempfile.workspace = true
 
 [lints]

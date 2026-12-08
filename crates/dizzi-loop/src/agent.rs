@@ -18,7 +18,6 @@ use crate::harness::Harness;
 use crate::header::{self, Body, Ledger};
 use crate::history::History;
 use crate::instructions::{self, Loaded};
-use crate::mcp::Mcp;
 use crate::nap;
 use crate::resume::Resumed;
 use crate::sse::Shown;
@@ -100,14 +99,26 @@ struct Started {
     instructions: Vec<Loaded>,
 }
 
-/// The tool list a session sends: dizzi's own, then the MCP tools.
-fn tool_list(mcp: &Mcp) -> Value {
+/// The tool list a session sends: dizzi's own, then the MCP tools. A
+/// read-only session gets neither the write tools nor MCP's, which run
+/// outside the sandbox.
+fn tool_list(workspace: &Workspace) -> Value {
     let mut t = definitions();
     if let Some(a) = t.as_array_mut() {
-        a.extend(mcp.definitions());
+        if workspace.read_only {
+            a.retain(|d| !matches!(d["name"].as_str(), Some("write_file" | "edit_file")));
+            for d in a.iter_mut().filter(|d| d["name"] == "bash") {
+                d["description"] = json!(READ_ONLY_BASH);
+            }
+        } else {
+            a.extend(workspace.mcp.definitions());
+        }
     }
     t
 }
+
+/// bash's description in a read-only session.
+const READ_ONLY_BASH: &str = "Run a shell command in the workspace root with /bin/sh. This session is read-only: it can read anything but write only temporary directories. Returns the exit code and the end of stdout and stderr combined. Use it for git, grep, listing files and read-only checks.";
 
 /// A session resumes only in the workspace it ran in.
 fn ran_here(r: &Resumed, workspace: &Workspace) -> Result<()> {
@@ -150,7 +161,7 @@ impl Agent {
             gating: true,
             nap_at: Some(nap::DEFAULT_NAP_AT),
             instructions: s.instructions,
-            tools: tool_list(&workspace.mcp),
+            tools: tool_list(&workspace),
             workspace,
         })
     }
@@ -264,7 +275,7 @@ impl Agent {
             gating: true,
             nap_at: Some(nap::DEFAULT_NAP_AT),
             instructions: Vec::new(),
-            tools: tool_list(&workspace.mcp),
+            tools: tool_list(&workspace),
             workspace,
         })
     }
@@ -900,6 +911,27 @@ mod tests {
     fn reply(stop: &str, content: Value) -> Value {
         json!({"stop_reason": stop, "content": content,
             "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}})
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_read_only_session_offers_no_write_or_mcp_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path(), true)
+            .unwrap()
+            .with_access(true, &[])
+            .unwrap();
+        let t = tool_list(&ws);
+        let names: Vec<&str> = t
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["read_file", "bash"]);
+        assert!(t[1]["description"].as_str().unwrap().contains("read-only"));
+        let rw = Workspace::new(dir.path(), true).unwrap();
+        assert_eq!(tool_list(&rw).as_array().unwrap().len(), 4);
     }
 
     fn agent(model: Arc<Scripted>, harness: Arc<Recorder>) -> (tempfile::TempDir, Agent) {

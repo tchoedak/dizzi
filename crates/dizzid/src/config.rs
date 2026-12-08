@@ -52,10 +52,15 @@ fn default_fixer_timeout_secs() -> u64 {
     1800
 }
 
-/// Which headless coding agent runs a fix (FixerAgentAdapter).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// Which headless coding agent runs a fix, a review, sleep or the judge
+/// (FixerAgentAdapter).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum FixerConfig {
+    /// The default: Codex if `codex` is on PATH, else Claude Code if
+    /// `claude` is, else dizzi's own agent. Resolved once at startup.
+    #[default]
+    Auto,
     Codex {
         #[serde(default)]
         model: Option<String>,
@@ -64,13 +69,26 @@ pub enum FixerConfig {
         #[serde(default)]
         model: Option<String>,
     },
+    /// Dizzi's own agent loop (`dizzi run -p`), with the binary dizzid runs
+    /// from: needs a model provider and no other agent.
+    Dizzi {
+        #[serde(default)]
+        model: Option<String>,
+    },
     /// Arbitrary program; receives DIZZI_BRIEF, DIZZI_RESULT, DIZZI_NOTE_ID.
     Command { argv: Vec<String> },
 }
 
-impl Default for FixerConfig {
-    fn default() -> Self {
-        FixerConfig::Codex { model: None }
+impl FixerConfig {
+    /// `Auto` as the agent it picks, given which programs are on PATH; any
+    /// other setting as it is.
+    pub fn resolve(&self, on_path: impl Fn(&str) -> bool) -> FixerConfig {
+        match self {
+            FixerConfig::Auto if on_path("codex") => FixerConfig::Codex { model: None },
+            FixerConfig::Auto if on_path("claude") => FixerConfig::Claude { model: None },
+            FixerConfig::Auto => FixerConfig::Dizzi { model: None },
+            other => other.clone(),
+        }
     }
 }
 
@@ -275,6 +293,18 @@ pub struct Config {
 }
 
 impl Config {
+    /// Every `auto` agent setting as the agent it picks (`FixerConfig::resolve`).
+    pub fn resolve_agents(&mut self, on_path: impl Fn(&str) -> bool) {
+        for a in [
+            &mut self.fixer,
+            &mut self.memory.sleeper,
+            &mut self.review.reviewer,
+            &mut self.intentions.judge_agent,
+        ] {
+            *a = a.resolve(&on_path);
+        }
+    }
+
     pub fn load(home: &Path) -> Result<Config> {
         let path = home.join("config.toml");
         let raw: RawConfig = if path.exists() {
@@ -379,13 +409,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_agents_can_be_dizzi_or_auto() {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(
+            home.path().join("config.toml"),
+            "[fixer]\nkind = \"dizzi\"\nmodel = \"openai:gpt-x\"\n\
+             [review.reviewer]\nkind = \"auto\"\n\
+             [memory.sleeper]\nkind = \"dizzi\"\n",
+        )
+        .unwrap();
+        let c = Config::load(home.path()).unwrap();
+        assert_eq!(
+            c.fixer,
+            FixerConfig::Dizzi {
+                model: Some("openai:gpt-x".into())
+            }
+        );
+        assert_eq!(c.review.reviewer, FixerConfig::Auto);
+        assert_eq!(c.memory.sleeper, FixerConfig::Dizzi { model: None });
+    }
+
+    #[test]
+    fn auto_prefers_codex_then_claude_then_dizzi() {
+        let has = |names: &'static [&'static str]| move |p: &str| names.contains(&p);
+        let auto = FixerConfig::Auto;
+        assert_eq!(
+            auto.resolve(has(&["codex", "claude"])),
+            FixerConfig::Codex { model: None }
+        );
+        assert_eq!(
+            auto.resolve(has(&["claude"])),
+            FixerConfig::Claude { model: None }
+        );
+        assert_eq!(auto.resolve(has(&[])), FixerConfig::Dizzi { model: None });
+        let set = FixerConfig::Claude {
+            model: Some("m".into()),
+        };
+        assert_eq!(set.resolve(has(&[])), set, "a named agent is kept");
+
+        let home = tempfile::tempdir().unwrap();
+        let mut c = Config::load(home.path()).unwrap();
+        c.resolve_agents(has(&[]));
+        for a in [
+            &c.fixer,
+            &c.memory.sleeper,
+            &c.review.reviewer,
+            &c.intentions.judge_agent,
+        ] {
+            assert_eq!(a, &FixerConfig::Dizzi { model: None });
+        }
+    }
+
+    #[test]
     fn defaults_apply_without_a_file() {
         let home = tempfile::tempdir().unwrap();
         let c = Config::load(home.path()).unwrap();
         assert_eq!(c.base_branch, "main");
         assert_eq!(c.debounce_secs, 120);
         assert!(c.push && c.draft_pr);
-        assert_eq!(c.fixer, FixerConfig::Codex { model: None });
+        assert_eq!(c.fixer, FixerConfig::Auto);
         assert_eq!(c.worktrees_dir, home.path().join("worktrees"));
         assert_eq!(c.prediction, PredictionConfig::default());
         assert_eq!(c.memory, MemoryConfig::default());
