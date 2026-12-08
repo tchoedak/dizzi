@@ -19,12 +19,22 @@ pub fn program(agent: &FixerConfig) -> Option<&str> {
     }
 }
 
+/// Whether dizzi's own agent could start with this `--model` (None: the
+/// last-used one): `Err` says why not. The CLI answers it, since building a
+/// model is dizzi-loop's.
+pub type DizziReady<'a> = &'a dyn Fn(Option<&str>) -> Result<(), String>;
+
 /// One line per feature that is off, on but missing the program it runs,
-/// or on an agent `auto` picked other than Codex. Takes the settings before
+/// on an agent `auto` picked other than Codex, or on dizzi's own agent
+/// without a model provider. Takes the settings before
 /// `Config::resolve_agents`. A missing program is not turned into "off":
 /// the feature still runs and records each failure, and this says why
 /// ahead of time.
-pub fn startup(cfg: &Config, on_path: impl Fn(&str) -> bool) -> Vec<String> {
+pub fn startup(
+    cfg: &Config,
+    on_path: impl Fn(&str) -> bool,
+    dizzi_ready: impl Fn(Option<&str>) -> Result<(), String>,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut missing = |feature: &str, agent: &FixerConfig, setting: &str, effect: &str| {
         let resolved = agent.resolve(&on_path);
@@ -39,6 +49,14 @@ pub fn startup(cfg: &Config, on_path: impl Fn(&str) -> bool) -> Vec<String> {
                      agent (`dizzi run`), which needs a model provider (`dizzi providers`)"
                 )),
                 _ => {}
+            }
+        }
+        if let FixerConfig::Dizzi { model } = &resolved {
+            if let Err(why) = dizzi_ready(model.as_deref()) {
+                out.push(format!(
+                    "{feature}: dizzi's own agent cannot start ({why}); {effect} until \
+                     `dizzi providers` sets one up or `{setting}` in config.toml names another agent"
+                ));
             }
         }
         if let Some(prog) = program(&resolved) {
@@ -100,6 +118,11 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// Every provider set up.
+    fn ready(_: Option<&str>) -> Result<(), String> {
+        Ok(())
+    }
+
     fn config(toml: &str) -> Config {
         let home = tempfile::tempdir().unwrap();
         fs::write(home.path().join("config.toml"), toml).unwrap();
@@ -108,7 +131,7 @@ mod tests {
 
     #[test]
     fn a_fresh_install_without_codex_or_claude_runs_dizzis_own_agent() {
-        let n = startup(&config(""), |_| false);
+        let n = startup(&config(""), |_| false, ready);
         assert_eq!(n[0], FIXER_OFF);
         // No repo, so no fixer program is needed.
         assert!(!n.iter().any(|l| l.starts_with("feedback fixer:")), "{n:?}");
@@ -129,25 +152,33 @@ mod tests {
 
     #[test]
     fn auto_says_when_it_falls_back_to_claude_and_not_when_codex_is_there() {
-        let n = startup(&config(""), |p| p != "codex");
+        let n = startup(&config(""), |p| p != "codex", ready);
         assert!(
             n.iter()
                 .any(|l| l.starts_with("review:") && l.contains("`claude`")),
             "{n:?}"
         );
-        let n = startup(&config(""), |_| true);
+        let n = startup(&config(""), |_| true, ready);
         assert_eq!(n, vec![FIXER_OFF.to_string()]);
     }
 
     #[test]
     fn a_named_agent_that_is_missing_is_still_said() {
-        let n = startup(&config("[review.reviewer]\nkind = \"codex\"\n"), |_| false);
+        let n = startup(
+            &config("[review.reviewer]\nkind = \"codex\"\n"),
+            |_| false,
+            ready,
+        );
         assert!(
             n.iter()
                 .any(|l| l.starts_with("review:") && l.contains("`codex` not found")),
             "{n:?}"
         );
-        let n = startup(&config("[review.reviewer]\nkind = \"dizzi\"\n"), |_| false);
+        let n = startup(
+            &config("[review.reviewer]\nkind = \"dizzi\"\n"),
+            |_| false,
+            ready,
+        );
         assert!(
             !n.iter().any(|l| l.starts_with("review:")),
             "dizzi is the running binary: {n:?}"
@@ -158,7 +189,7 @@ mod tests {
     fn everything_present_says_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = config(&format!("repo = {:?}\n", dir.path().display().to_string()));
-        assert!(startup(&cfg, |_| true).is_empty());
+        assert!(startup(&cfg, |_| true, ready).is_empty());
     }
 
     #[test]
@@ -166,15 +197,55 @@ mod tests {
         let cfg = config(
             "[memory]\nsleep = false\n[review]\nenabled = false\n[intentions]\nenabled = false\n",
         );
-        assert_eq!(startup(&cfg, |_| false), vec![FIXER_OFF.to_string()]);
+        assert_eq!(startup(&cfg, |_| false, ready), vec![FIXER_OFF.to_string()]);
     }
 
     #[test]
     fn a_command_agent_is_checked_by_its_program() {
         let cfg =
             config("[review]\nreviewer = { kind = \"command\", argv = [\"/opt/rev\", \"-x\"] }\n");
-        let n = startup(&cfg, |p| p != "/opt/rev");
+        let n = startup(&cfg, |p| p != "/opt/rev", ready);
         assert_eq!(n.len(), 2, "{n:?}");
         assert!(n[1].contains("`/opt/rev` not found"), "{n:?}");
+    }
+
+    #[test]
+    fn the_dizzi_fallback_without_a_provider_says_why_it_cannot_start() {
+        let none = |m: Option<&str>| -> Result<(), String> {
+            assert_eq!(m, None, "auto picks dizzi with no model");
+            Err("no Anthropic API key".into())
+        };
+        let n = startup(&config(""), |_| false, none);
+        let review = n
+            .iter()
+            .filter(|l| l.starts_with("review:"))
+            .collect::<Vec<_>>();
+        assert!(
+            review
+                .iter()
+                .any(|l| l.contains("no Anthropic API key") && l.contains("dizzi providers")),
+            "{n:?}"
+        );
+        let named = config("[review.reviewer]\nkind = \"dizzi\"\nmodel = \"openai:gpt-x\"\n");
+        let n = startup(
+            &named,
+            |_| true,
+            |m: Option<&str>| {
+                assert_eq!(m, Some("openai:gpt-x"));
+                Err("no OpenAI key".into())
+            },
+        );
+        assert!(
+            n.iter()
+                .any(|l| l.starts_with("review:") && l.contains("no OpenAI key")),
+            "{n:?}"
+        );
+        // Codex present: dizzi is not used, so its provider is not asked.
+        let n = startup(
+            &config(""),
+            |_| true,
+            |_: Option<&str>| -> Result<(), String> { panic!("asked without need") },
+        );
+        assert_eq!(n, vec![FIXER_OFF.to_string()]);
     }
 }

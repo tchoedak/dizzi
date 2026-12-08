@@ -54,5 +54,7 @@ The `fb:` fixer, review, sleep and the intentions judge each run a headless agen
 
 - `auto` (the default): Codex if `codex` is on PATH, else Claude Code if `claude` is, else dizzi's own agent. dizzid picks once when it starts, and its log and `dizzi status` say when it picked anything but Codex.
 - `codex`, `claude`: that CLI, with an optional `model`.
-- `dizzi`: dizzi's own agent, `dizzi run -p`, with an optional `model` (`provider:model`). It needs only a model provider (`dizzi providers`), no other agent. Review, sleep and the judge run it `--read-only` (no write tools, no MCP, shell commands write only temporary directories; needs the macOS sandbox) and `--ephemeral` (no transcript kept, last-used model untouched), with the answer written by `--output`.
+- `dizzi`: dizzi's own agent, `dizzi run -p`, with an optional `model` (`provider:model`). It needs only a model provider (`dizzi providers`), no other agent. Review, sleep and the judge run it `--read-only` (no write tools and no MCP; on macOS shell commands write only temporary directories, elsewhere there is no shell and a read-only `git` tool reads instead) and `--ephemeral` (no transcript kept, last-used model untouched), with the answer written by `--output`.
 - `command`: any program, with `argv`.
+
+Off macOS there is no bash sandbox, so a `dizzi` fixer runs its commands unconfined (`--no-sandbox`), where Codex's fixer runs in its own workspace-write sandbox.

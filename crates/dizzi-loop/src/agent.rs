@@ -21,7 +21,7 @@ use crate::instructions::{self, Loaded};
 use crate::nap;
 use crate::resume::Resumed;
 use crate::sse::Shown;
-use crate::tools::{check_processes, definitions, Workspace};
+use crate::tools::{check_processes, definitions, git_definition, Workspace};
 use crate::transcript::Transcript;
 use crate::view::{self, Event, View};
 
@@ -105,7 +105,11 @@ struct Started {
 fn tool_list(workspace: &Workspace) -> Value {
     let mut t = definitions();
     if let Some(a) = t.as_array_mut() {
-        if workspace.read_only {
+        if workspace.read_only && !workspace.sandbox {
+            // No shell without the sandbox: git reads instead.
+            a.retain(|d| d["name"] == "read_file");
+            a.push(git_definition());
+        } else if workspace.read_only {
             a.retain(|d| !matches!(d["name"].as_str(), Some("write_file" | "edit_file")));
             for d in a.iter_mut().filter(|d| d["name"] == "bash") {
                 d["description"] = json!(READ_ONLY_BASH);
@@ -115,6 +119,22 @@ fn tool_list(workspace: &Workspace) -> Value {
         }
     }
     t
+}
+
+/// What a step line shows of a call: bash's command, git's arguments, an
+/// MCP call's input, else the path.
+fn step_label(name: &str, input: &Value, mcp: bool) -> String {
+    match name {
+        "bash" => input["command"].as_str().unwrap_or_default().to_string(),
+        "git" => input["args"].as_array().map_or(String::new(), |a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+        }),
+        _ if mcp => input.to_string().chars().take(120).collect(),
+        _ => input["path"].as_str().unwrap_or_default().to_string(),
+    }
 }
 
 /// bash's description in a read-only session.
@@ -692,11 +712,7 @@ impl Agent {
         let name = call["name"].as_str().unwrap_or_default();
         let input = &call["input"];
         let mcp = self.workspace.mcp.owns(name);
-        let label = match name {
-            "bash" => input["command"].as_str().unwrap_or_default().to_string(),
-            _ if mcp => input.to_string().chars().take(120).collect(),
-            _ => input["path"].as_str().unwrap_or_default().to_string(),
-        };
+        let label = step_label(name, input, mcp);
         // Shown before it runs, so the human sees what an interrupt would stop.
         self.view.show(Event::ToolStart {
             name: name.to_string(),
@@ -932,6 +948,31 @@ mod tests {
         assert!(t[1]["description"].as_str().unwrap().contains("read-only"));
         let rw = Workspace::new(dir.path(), true).unwrap();
         assert_eq!(tool_list(&rw).as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn step_lines_show_what_each_call_runs() {
+        let l = |name, input: Value| step_label(name, &input, false);
+        assert_eq!(l("git", json!({"args": ["diff", "--stat"]})), "diff --stat");
+        assert_eq!(l("bash", json!({"command": "ls"})), "ls");
+        assert_eq!(l("read_file", json!({"path": "a.rs"})), "a.rs");
+    }
+
+    #[test]
+    fn read_only_without_the_sandbox_offers_read_file_and_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path(), false)
+            .unwrap()
+            .with_access(true, &[])
+            .unwrap();
+        let t = tool_list(&ws);
+        let names: Vec<&str> = t
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["read_file", "git"]);
     }
 
     fn agent(model: Arc<Scripted>, harness: Arc<Recorder>) -> (tempfile::TempDir, Agent) {

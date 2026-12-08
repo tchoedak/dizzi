@@ -239,6 +239,11 @@ fn dizzi_run(model: &Option<String>, prompt: &str) -> Result<Command> {
     c.args(["run", "--no-daemon", "--no-mcp", "--ephemeral", "--plain"])
         // `=`: a prompt starting with `-` is not taken for a flag.
         .arg(format!("--prompt={prompt}"));
+    // The bash sandbox is macOS's. Elsewhere a read-only run reads through
+    // its git tool, and a fixer runs commands unconfined.
+    if !cfg!(target_os = "macos") {
+        c.arg("--no-sandbox");
+    }
     if let Some(m) = model {
         c.args(["--model", m]);
     }

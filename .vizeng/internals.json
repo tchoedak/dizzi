@@ -1654,7 +1654,7 @@
       "shape": "box",
       "card": {
         "role": "Adapter",
-        "purpose": "The own loop's tools: read, write and edit files inside the workspace, and run shell commands under Seatbelt (D6).",
+        "purpose": "The own loop's tools: read, write and edit files inside the workspace, and run shell commands under Seatbelt (D6); read-only sessions (`--read-only`) lose the write tools, and without the sandbox trade bash for a read-only `git` tool.",
         "in": "a tool name and its strict-schema input",
         "out": "Outcome: result text, error flag, exit code, and the call in Claude Code's shape for episodes",
         "does": [
@@ -1669,7 +1669,9 @@
         ],
         "never": [
           "write outside the workspace, temporary directories or tool caches when sandboxed",
-          "run bash unconfined off macOS unless --no-sandbox"
+          "write anything but temporary directories when read-only",
+          "run bash unconfined off macOS unless --no-sandbox",
+          "run bash read-only without the sandbox"
         ],
         "fails": "any failure -> an error result the model sees",
         "paths": [

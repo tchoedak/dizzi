@@ -183,6 +183,17 @@ fn check_input(name: &str, input: &Value) -> Result<(), String> {
         let raw: String = raw.chars().take(200).collect();
         return Err(format!("the call's arguments are not a JSON object: {raw}"));
     };
+    if name == "git" {
+        let ok = obj
+            .get("args")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().all(Value::is_string));
+        return if ok {
+            Ok(())
+        } else {
+            Err("git needs args as a list of text".into())
+        };
+    }
     let required: &[&str] = match name {
         "read_file" => &["path"],
         "write_file" => &["path", "content"],
@@ -236,15 +247,9 @@ impl Workspace {
     }
 
     /// Makes the workspace read-only and adds directories beyond the root.
-    /// Read-only fails closed: without the sandbox, bash could write
-    /// anywhere, so it is refused rather than half-kept.
+    /// Read-only without the sandbox has no bash, which could write
+    /// anywhere: the `git` tool reads instead (`git_definition`).
     pub fn with_access(mut self, read_only: bool, dirs: &[PathBuf]) -> anyhow::Result<Self> {
-        if read_only && !self.sandbox {
-            anyhow::bail!(
-                "a read-only session needs the bash sandbox (macOS sandbox-exec); \
-                 it cannot run with --no-sandbox"
-            );
-        }
         self.read_only = read_only;
         self.dirs = dirs
             .iter()
@@ -337,7 +342,28 @@ impl Workspace {
             "read_file" => self.read(s("path"), n("offset"), n("limit")),
             "write_file" => self.write(s("path"), s("content")),
             "edit_file" => self.edit(s("path"), s("old_string"), s("new_string")),
+            "bash" if self.read_only && !self.sandbox => Outcome {
+                content: format!("not run: {NO_BASH}"),
+                is_error: true,
+                exit_code: None,
+                timed_out: false,
+                interrupted: false,
+                background: Vec::new(),
+                host_tool: "Bash".into(),
+                host_input: input.clone(),
+            },
             "bash" => self.bash(s("command"), n("timeout_secs")),
+            "git" if self.read_only => {
+                let args: Vec<String> = input["args"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.git(&args)
+            }
             other => Outcome {
                 content: format!("unknown tool {other}"),
                 is_error: true,
@@ -445,16 +471,6 @@ impl Workspace {
     fn bash(&self, command: &str, timeout: Option<u64>) -> Outcome {
         let secs = timeout.unwrap_or(DEFAULT_BASH_SECS).clamp(1, MAX_BASH_SECS);
         let host_input = json!({"command": command});
-        let fail = |e: String| Outcome {
-            content: e,
-            is_error: true,
-            exit_code: None,
-            timed_out: false,
-            interrupted: false,
-            background: Vec::new(),
-            host_tool: "Bash".into(),
-            host_input: host_input.clone(),
-        };
         let mut cmd = if self.sandbox {
             let mut c = Command::new("/usr/bin/sandbox-exec");
             c.arg("-p").arg(self.seatbelt_profile()).arg("/bin/sh");
@@ -469,9 +485,106 @@ impl Workspace {
         // which decides what to kill, and a kill takes the command's
         // children with it.
         cmd.process_group(0);
-        cmd.arg("-c")
-            .arg(format!("exec 2>&1\n{command}"))
-            .current_dir(&self.root)
+        cmd.arg("-c").arg(format!("exec 2>&1\n{command}"));
+        self.supervise(cmd, secs, host_input)
+    }
+
+    /// Runs a read-only git command: a subcommand from `GIT_READS`, with
+    /// arguments `check_git_args` passed. The shell only merges stderr into
+    /// the output; each argument reaches git as one word, never parsed.
+    fn git(&self, args: &[String]) -> Outcome {
+        let host_input = json!({"command": format!("git {}", args.join(" "))});
+        if let Err(why) = self.check_git_args(args) {
+            return Outcome {
+                content: format!("not run: {why}"),
+                is_error: true,
+                exit_code: None,
+                timed_out: false,
+                interrupted: false,
+                background: Vec::new(),
+                host_tool: "Bash".into(),
+                host_input,
+            };
+        }
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "exec 2>&1; exec git \"$@\"", "git"])
+            .args(["--no-pager", "-c", "core.fsmonitor=false"])
+            .arg(&args[0]);
+        if matches!(args[0].as_str(), "diff" | "show" | "log") {
+            cmd.args(["--no-ext-diff", "--no-textconv"]);
+        }
+        cmd.args(&args[1..])
+            // `status` refreshes the index when it can; this keeps it from
+            // writing.
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_PAGER", "cat")
+            .env_remove("GIT_EXTERNAL_DIFF");
+        for k in HIDDEN_ENV {
+            cmd.env_remove(k);
+        }
+        cmd.process_group(0);
+        self.supervise(cmd, DEFAULT_BASH_SECS, host_input)
+    }
+
+    /// Why a git call is refused, if it is: a subcommand that is not a read,
+    /// an option that writes a file, reads outside the repo or runs a
+    /// program (also abbreviated, as git accepts), or an argument naming a
+    /// path outside the workspace (`git diff` compares such paths directly).
+    fn check_git_args(&self, args: &[String]) -> Result<(), String> {
+        let (sub, rest) = args
+            .split_first()
+            .ok_or("git needs a subcommand first in args")?;
+        if !GIT_READS.contains(&sub.as_str()) {
+            return Err(format!(
+                "git {sub} is not allowed; this session is read-only and git runs only {}",
+                GIT_READS.join(", ")
+            ));
+        }
+        let mut options = true;
+        for a in rest {
+            if options && a == "--" {
+                options = false;
+                continue;
+            }
+            if options && a.starts_with("--") {
+                let name = a.split('=').next().unwrap_or(a);
+                if name.len() > 2 && GIT_DENIED.iter().any(|d| d.starts_with(name)) {
+                    return Err(format!(
+                        "git option {name} can write a file, read outside the repo or run a program"
+                    ));
+                }
+                continue;
+            }
+            if options && a.len() > 1 && a.starts_with('-') {
+                // -O names a pager program (grep) or an order file (diff).
+                if a.contains('O') {
+                    return Err(format!("git option {a} can run a program or read a file"));
+                }
+                continue;
+            }
+            if let Err(e) = self.resolve(a) {
+                if e.contains("outside the workspace") {
+                    return Err(format!("{a} is outside the workspace"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs `cmd` (its stdout is the call's output) with a time limit and
+    /// the human's interrupt, as one call's outcome.
+    fn supervise(&self, mut cmd: Command, secs: u64, host_input: Value) -> Outcome {
+        let fail = |e: String| Outcome {
+            content: e,
+            is_error: true,
+            exit_code: None,
+            timed_out: false,
+            interrupted: false,
+            background: Vec::new(),
+            host_tool: "Bash".into(),
+            host_input: host_input.clone(),
+        };
+        cmd.current_dir(&self.root)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -776,6 +889,50 @@ pub fn key_dirs() -> Vec<PathBuf> {
         Ok(h) if !h.is_empty() => vec![PathBuf::from(h).join(".dizzi")],
         _ => Vec::new(),
     }
+}
+
+/// The git subcommands a read-only session without the sandbox may run.
+const GIT_READS: [&str; 7] = [
+    "diff",
+    "show",
+    "log",
+    "status",
+    "grep",
+    "ls-files",
+    "rev-parse",
+];
+
+/// Long options refused in any git call, and any abbreviation of them.
+const GIT_DENIED: [&str; 7] = [
+    "--output",
+    "--no-index",
+    "--ext-diff",
+    "--textconv",
+    "--open-files-in-pager",
+    "--orderfile",
+    "--contents",
+];
+
+/// What bash answers in a read-only session without the sandbox.
+const NO_BASH: &str = "this session is read-only and has no sandbox, so there is no shell; use read_file, and the git tool to search (git grep), list files (git ls-files) and read history";
+
+/// The `git` tool, offered instead of bash in a read-only session without
+/// the sandbox.
+pub fn git_definition() -> Value {
+    json!({
+        "name": "git",
+        "description": "Run a read-only git command in the workspace root: diff, show, log, status, grep, ls-files or rev-parse, with its arguments as a list. Search with grep (add --untracked for new files), list files with ls-files. Options that write files, read outside the repo or run programs are refused. Returns the exit code and the end of the output.",
+        "strict": true,
+        "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["args", "full_output"],
+            "properties": {
+                "args": {"type": "array", "items": {"type": "string"}, "description": "The subcommand, then its arguments, e.g. [\"diff\", \"HEAD~1\", \"--stat\"]."},
+                "full_output": {"type": ["boolean", "null"], "description": "true to see the whole output; null lets dizzi fold what you have already seen (an unchanged reread, the unchanged lines of a rerun)."}
+            }
+        }
+    })
 }
 
 /// What a write tool answers in a read-only session.
@@ -1321,11 +1478,103 @@ mod tests {
         );
     }
 
+    /// A git repo with one commit and an uncommitted change, read-only
+    /// without the sandbox: the setup off macOS.
+    fn unsandboxed_read_only() -> (tempfile::TempDir, Workspace) {
+        let (dir, w) = ws(false);
+        let git = |args: &[&str]| {
+            let o = Command::new("git")
+                .args(args)
+                .current_dir(&w.root)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?}: {o:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["-c", "user.email=t@t", "-c", "user.name=t", "add", "."]);
+        git(&[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-qm",
+            "one",
+        ]);
+        fs::write(w.root.join("src/a.rs"), "fn a() {}\nfn z() {}\n").unwrap();
+        let w = w.with_access(true, &[]).unwrap();
+        (dir, w)
+    }
+
+    fn git_call(w: &Workspace, args: &[&str]) -> Outcome {
+        w.run("git", &json!({"args": args, "full_output": null}))
+    }
+
     #[test]
-    fn read_only_needs_the_sandbox() {
+    fn read_only_without_the_sandbox_reads_through_git_and_never_runs_bash() {
+        let (_dir, w) = unsandboxed_read_only();
+        let o = w.run(
+            "bash",
+            &json!({"command": "touch x", "timeout_secs": null, "full_output": null}),
+        );
+        assert!(o.is_error && o.content.contains("read-only"), "{o:?}");
+        assert!(!w.root.join("x").exists());
+
+        let d = git_call(&w, &["diff"]);
+        assert!(!d.is_error && d.content.contains("+fn z() {}"), "{d:?}");
+        assert_eq!(d.host_tool, "Bash");
+        assert_eq!(d.host_input["command"], "git diff");
+        let g = git_call(&w, &["grep", "-n", "fn a"]);
+        assert!(g.content.contains("src/a.rs:1:fn a() {}"), "{g:?}");
+        let l = git_call(&w, &["ls-files"]);
+        assert!(l.content.contains("src/a.rs"), "{l:?}");
+    }
+
+    #[test]
+    fn the_git_tool_refuses_writes_reads_outside_and_programs() {
+        let (dir, w) = unsandboxed_read_only();
+        let outside = dir.path().join("secret-key");
+        fs::write(&outside, "s3").unwrap();
+        let out = outside.display().to_string();
+        let cases: Vec<Vec<&str>> = vec![
+            vec!["commit", "-am", "x"],
+            vec!["checkout", "."],
+            vec!["-C", "/", "status"],
+            vec![],
+            vec!["diff", "--output=o.txt"],
+            vec!["diff", "--outp=o.txt"],
+            vec!["log", "-p", "--output", "o.txt"],
+            vec!["diff", "--no-index", "a", "b"],
+            vec!["diff", "--ext-diff"],
+            vec!["show", "--textconv"],
+            vec!["grep", "-Ovim", "fn"],
+            vec!["grep", "--open-files-in-pager=vim", "fn"],
+            vec!["diff", "-O/tmp/order"],
+            vec!["diff", &out, "src/a.rs"],
+            vec!["diff", "--", &out, "src/a.rs"],
+            vec!["diff", "../secret-key", "src/a.rs"],
+        ];
+        for args in cases {
+            let o = git_call(&w, &args);
+            assert!(
+                o.is_error && o.content.starts_with("not run:"),
+                "{args:?}: {o:?}"
+            );
+            assert!(!o.content.contains("s3"), "{args:?}: {o:?}");
+        }
+        assert!(!w.root.join("o.txt").exists());
+        let o = w.run("git", &json!({"args": "diff", "full_output": null}));
+        assert!(o.is_error && o.content.contains("args"), "{o:?}");
+        // A pathspec after `--` that looks like an option is still a path.
+        let o = git_call(&w, &["log", "--oneline", "--", "src/a.rs"]);
+        assert!(!o.is_error, "{o:?}");
+    }
+
+    #[test]
+    fn the_git_tool_is_only_for_read_only_sessions() {
         let (_dir, w) = ws(false);
-        let e = w.with_access(true, &[]).err().unwrap().to_string();
-        assert!(e.contains("read-only") && e.contains("sandbox"), "{e}");
+        let o = git_call(&w, &["status"]);
+        assert!(o.is_error && o.content.contains("unknown tool"), "{o:?}");
     }
 
     #[test]

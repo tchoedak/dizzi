@@ -148,9 +148,10 @@ enum Cmd {
         /// else the last one used.
         #[arg(long, value_name = "NAME")]
         theme: Option<String>,
-        /// Change nothing: no write or edit tools, no MCP, and shell
-        /// commands write only temporary directories. Needs the sandbox.
-        #[arg(long, conflicts_with = "no_sandbox")]
+        /// Change nothing: no write or edit tools and no MCP. Shell commands
+        /// write only temporary directories; with --no-sandbox there is no
+        /// shell, and a read-only git tool reads instead.
+        #[arg(long)]
         read_only: bool,
         /// A directory beyond the workspace the file tools may use; writable
         /// unless --read-only. Repeatable.
@@ -448,7 +449,7 @@ fn main() -> ExitCode {
             event: HookEvent::Review,
         } => run_review_hook(),
         Cmd::Fb(args) => run_fb(args),
-        Cmd::Daemon => Ok(dizzid::entry::main()),
+        Cmd::Daemon => Ok(dizzid::entry::main(&dizzi_agent_ready)),
         Cmd::Status => run_status(),
         Cmd::Providers => run_providers(),
         Cmd::Episodes { session, limit } => run_episodes(session, limit),
@@ -899,6 +900,21 @@ fn run_bench(action: BenchCmd) -> Result<ExitCode> {
         BenchCmd::Report => print!("{}", bench::report(&b)?),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Whether `dizzi run --model <model>` (None: the last-used model) could
+/// build its model, for dizzid's startup notices. Reads keys and tables
+/// only; no request is sent.
+fn dizzi_agent_ready(model: Option<&str>) -> std::result::Result<(), String> {
+    let ready = || -> Result<()> {
+        let home = paths::dizzi_home()?;
+        let provider = match model {
+            Some(m) => dizzi_loop::api::parse_model(m)?.0,
+            None => crate::last::load(&home)?.settings()?.provider,
+        };
+        run::build_model(&home, &provider).map(|_| ())
+    };
+    ready().map_err(|e| format!("{e:#}"))
 }
 
 fn run_agent(args: run::RunArgs) -> Result<ExitCode> {

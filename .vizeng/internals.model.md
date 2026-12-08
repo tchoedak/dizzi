@@ -622,9 +622,9 @@ tests: crates/dizzi-cli/tests/intentions_e2e.rs
 
 ## LoopTools [Adapter]
 group: loop
-purpose: The own loop's tools: read, write and edit files inside the workspace, and run shell commands under Seatbelt (D6).
+purpose: The own loop's tools: read, write and edit files inside the workspace, and run shell commands under Seatbelt (D6); read-only sessions (`--read-only`) lose the write tools, and without the sandbox trade bash for a read-only `git` tool.
 does: refuse paths outside the workspace, symlinks included; edit only on exactly one match; kill a command at its timeout; distinguish tool-call timeouts; inspect the command's process group after normal shell exit and report survivors; keep the end of long output; note when an explicitly run target/debug or target/release artifact predates changed source files
-never: write outside the workspace, temporary directories or tool caches when sandboxed; run bash unconfined off macOS unless --no-sandbox
+never: write outside the workspace, temporary directories or tool caches when sandboxed; write anything but temporary directories when read-only; run bash unconfined off macOS unless --no-sandbox; run bash read-only without the sandbox
 in: a tool name and its strict-schema input
 out: Outcome: result text, error flag, exit code, and the call in Claude Code's shape for episodes
 effects: filesystem inside the workspace, including bounded mtime reads for git-reported changed source files when a local build artifact is run; process spawn (sandbox-exec /bin/sh); process-group probe and ps listing after normal shell exit
