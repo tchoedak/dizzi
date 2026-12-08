@@ -1423,7 +1423,8 @@ mod tests {
 
     #[test]
     fn a_read_only_workspace_reads_but_never_writes() {
-        let (dir, w) = ws(true);
+        // The file tools' refusal needs no sandbox; this runs on Linux too.
+        let (dir, w) = ws(false);
         let extra = dir.path().join("run");
         fs::create_dir(&extra).unwrap();
         fs::write(extra.join("brief.md"), "the brief\n").unwrap();
