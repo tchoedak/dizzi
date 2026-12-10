@@ -29,8 +29,10 @@ use dizzi_contracts::{paths, NewFeedback};
 use rustix::fs::{flock, FlockOperation};
 use rustix::io::Errno;
 
-pub fn main() -> ExitCode {
-    match run() {
+/// dizzid's entry. `dizzi_ready` answers whether dizzi's own agent could
+/// start (notices::DizziReady); the CLI supplies it.
+pub fn main(dizzi_ready: notices::DizziReady<'_>) -> ExitCode {
+    match run(dizzi_ready) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("dizzid: fatal: {e:#}");
@@ -39,18 +41,20 @@ pub fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<()> {
+fn run(dizzi_ready: notices::DizziReady<'_>) -> Result<()> {
     let home = paths::dizzi_home()?;
     private_dir(&home).with_context(|| format!("create {}", home.display()))?;
     // Held until exit, before any store or the socket is touched: two
     // dizzids started at once (two hooks auto-starting it) cannot both run.
     let _lock = hold_lock(&home)?;
-    let cfg = Config::load(&home)?;
+    let mut cfg = Config::load(&home)?;
     cfg.validate()?;
-    let notices = notices::startup(&cfg, on_path);
+    let notices = notices::startup(&cfg, on_path, dizzi_ready);
     for n in &notices {
         log!("{n}");
     }
+    // After the notices, which say what `auto` picked.
+    cfg.resolve_agents(on_path);
 
     let store = Arc::new(FeedbackStore::open(&home)?);
     let recovered = dispatch::recover_interrupted(&store)?;

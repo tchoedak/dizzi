@@ -106,7 +106,7 @@ shadow = true         # still review withheld turns, without waking
 wake_at = "P1"        # P0 only, P1 and above, ...
 timeout_secs = 420
 daily_limit = 30
-reviewer = { kind = "codex" }   # or claude, or command
+reviewer = { kind = "auto" }    # or codex, claude, dizzi, or command
 ```
 
 `withhold_rate` is 0.5, not memory's 0.3, because a review is a turn-level decision, so the comparison has fewer units than surfacings and needs balanced arms. Lower it once the comparison is decided.

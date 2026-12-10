@@ -148,6 +148,22 @@ enum Cmd {
         /// else the last one used.
         #[arg(long, value_name = "NAME")]
         theme: Option<String>,
+        /// Change nothing: no write or edit tools and no MCP. Shell commands
+        /// write only temporary directories; with --no-sandbox there is no
+        /// shell, and a read-only git tool reads instead.
+        #[arg(long)]
+        read_only: bool,
+        /// A directory beyond the workspace the file tools may use; writable
+        /// unless --read-only. Repeatable.
+        #[arg(long, value_name = "DIR")]
+        add_dir: Vec<PathBuf>,
+        /// Write the prompt's final answer to this file (with -p).
+        #[arg(long, value_name = "FILE", requires = "prompt")]
+        output: Option<PathBuf>,
+        /// Leave no session behind (with -p): the transcript is not kept
+        /// and the last-used model, effort and theme are not changed.
+        #[arg(long, requires = "prompt", conflicts_with = "resume")]
+        ephemeral: bool,
     },
     /// Set up model providers: Anthropic, OpenAI, Ollama, or any
     /// OpenAI-compatible host. Each key is checked before it is saved. The
@@ -433,7 +449,7 @@ fn main() -> ExitCode {
             event: HookEvent::Review,
         } => run_review_hook(),
         Cmd::Fb(args) => run_fb(args),
-        Cmd::Daemon => Ok(dizzid::entry::main()),
+        Cmd::Daemon => Ok(dizzid::entry::main(&dizzi_agent_ready)),
         Cmd::Status => run_status(),
         Cmd::Providers => run_providers(),
         Cmd::Episodes { session, limit } => run_episodes(session, limit),
@@ -458,6 +474,10 @@ fn main() -> ExitCode {
             no_spill,
             plain,
             theme,
+            read_only,
+            add_dir,
+            output,
+            ephemeral,
         } => run_agent(run::RunArgs {
             prompt,
             resume,
@@ -471,10 +491,14 @@ fn main() -> ExitCode {
             gating: !no_gating,
             nap_at: (!no_nap).then_some(nap_at),
             web: !no_web,
-            mcp: !no_mcp,
+            mcp: !no_mcp && !read_only,
             spill: !no_spill,
             plain,
             theme,
+            read_only,
+            add_dirs: add_dir,
+            output,
+            ephemeral,
         }),
         Cmd::Bench { action } => run_bench(action),
         Cmd::Sleep { days, dry_run } => run_sleep(days, dry_run),
@@ -876,6 +900,21 @@ fn run_bench(action: BenchCmd) -> Result<ExitCode> {
         BenchCmd::Report => print!("{}", bench::report(&b)?),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Whether `dizzi run --model <model>` (None: the last-used model) could
+/// build its model, for dizzid's startup notices. Reads keys and tables
+/// only; no request is sent.
+fn dizzi_agent_ready(model: Option<&str>) -> std::result::Result<(), String> {
+    let ready = || -> Result<()> {
+        let home = paths::dizzi_home()?;
+        let provider = match model {
+            Some(m) => dizzi_loop::api::parse_model(m)?.0,
+            None => crate::last::load(&home)?.settings()?.provider,
+        };
+        run::build_model(&home, &provider).map(|_| ())
+    };
+    ready().map_err(|e| format!("{e:#}"))
 }
 
 fn run_agent(args: run::RunArgs) -> Result<ExitCode> {

@@ -119,7 +119,7 @@ judge = true            # section 7
 judge_idle_minutes = 30
 judge_every_hours = 20
 judge_timeout_secs = 600
-judge_agent = { kind = "codex" }   # or claude, or command
+judge_agent = { kind = "auto" }    # or codex, claude, dizzi, or command
 ```
 
 ## Known risks

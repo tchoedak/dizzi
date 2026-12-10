@@ -106,7 +106,7 @@ fixer_timeout_secs = 1800
 # worktrees_dir = "~/.dizzi/worktrees"
 
 [fixer]
-kind = "codex"        # "codex" (default), "claude", or "command"
+kind = "auto"         # "auto" (default: codex, else claude, else dizzi), "codex", "claude", "dizzi", or "command"
 # model = "..."
 # argv = ["/path/to/script"]   # kind = "command": gets DIZZI_BRIEF, DIZZI_RESULT, DIZZI_NOTE_ID
 ```
