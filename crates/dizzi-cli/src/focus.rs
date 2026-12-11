@@ -1480,7 +1480,7 @@ impl Focus {
             let lines = i.composer.finish(width);
             i.queue(lines, After::Text);
             i.rows(Instant::now(), true);
-            let settled: Vec<Line> = i.queue.drain(..).collect();
+            let settled = std::mem::take(&mut i.queue);
             for l in settled {
                 s.push_str(&l.render(i.paint));
                 s.push_str("\r\n");
