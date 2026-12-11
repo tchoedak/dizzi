@@ -16,6 +16,7 @@ use dizzi_loop::tools::Live;
 use dizzi_loop::view::{Event, View};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::gutter::{self, Composer, Ui};
 use crate::mascot::Face;
 use crate::theme::Palette;
 
@@ -38,6 +39,23 @@ pub enum Style {
     Em(Em),
     /// A level 1 or 2 heading in an answer.
     Heading,
+    /// Not text: a line that ends in it is painted, out to the terminal's
+    /// edge, in this band's color (`Line::band`).
+    Band(Band),
+}
+
+/// A line's background in the gutter view, painted with an erase to the
+/// end of the line rather than written spaces, so a copy of the line takes
+/// no trailing spaces and a narrower terminal never wraps it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Band {
+    /// A prompt the human sent.
+    You,
+    /// A line of a code block.
+    Code,
+    /// An added and a removed line of a diff.
+    Add,
+    Del,
 }
 
 /// Emphasis in an answer's text.
@@ -94,6 +112,7 @@ impl Style {
             Style::Code => format!("{};{}", p.fg(t.code_fg), p.bg(t.code_bg)),
             Style::Link => "4".to_string(),
             Style::Heading => format!("1;{}", p.fg(t.heading)),
+            Style::Band(_) => return String::new(),
             Style::Em(e) => {
                 let mut v = Vec::new();
                 if e.bold {
@@ -163,11 +182,26 @@ impl Line {
         self.0.iter().map(|(_, s)| s.width()).sum()
     }
 
+    /// The line painted in band `b` out to the terminal's edge.
+    pub fn band(mut self, b: Band) -> Self {
+        self.0.push((Style::Band(b), String::new()));
+        self
+    }
+
+    /// The band the line is painted in, if any.
+    pub fn fill(&self) -> Option<Band> {
+        match self.0.last() {
+            Some((Style::Band(b), _)) => Some(*b),
+            _ => None,
+        }
+    }
+
     /// At most `max` columns; a cut line ends in `…`.
     pub fn fit(self, max: usize) -> Self {
         if self.width() <= max {
             return self;
         }
+        let fill = self.fill();
         let mut out = Line::new();
         let mut used = 0;
         let budget = max.saturating_sub(1);
@@ -193,33 +227,59 @@ impl Line {
         if max > 0 {
             out = out.push(Style::Faint, "…");
         }
-        out
+        match fill {
+            Some(b) => out.band(b),
+            None => out,
+        }
     }
 
     /// The line as the terminal is sent it: styled in `paint`, or plain
     /// text without one.
     pub fn render(&self, paint: Option<Palette>) -> String {
-        let mut s = String::new();
+        // A banded line sets its background first, sets it again after
+        // each span's reset, and ends by erasing to the edge in it.
+        let bg = match (paint, self.fill()) {
+            (Some(p), Some(b)) => format!("\x1b[{}m", p.bg(band_color(p.theme, b))),
+            _ => String::new(),
+        };
+        let mut s = bg.clone();
         for (style, text) in &self.0 {
+            if let Style::Band(_) = style {
+                continue;
+            }
             let sgr = paint.map(|p| style.sgr(&p)).unwrap_or_default();
             if paint.is_some() && *style == Style::Link {
                 s.push_str(&format!(
-                    "\x1b]8;;{text}\x1b\\{sgr}{text}\x1b[0m\x1b]8;;\x1b\\"
+                    "\x1b]8;;{text}\x1b\\{sgr}{text}\x1b[0m{bg}\x1b]8;;\x1b\\"
                 ));
             } else if !sgr.is_empty() {
                 s.push_str(&sgr);
                 s.push_str(text);
                 s.push_str("\x1b[0m");
+                s.push_str(&bg);
             } else {
                 s.push_str(text);
             }
+        }
+        if !bg.is_empty() {
+            s.push_str("\x1b[K\x1b[0m");
         }
         s
     }
 }
 
+/// The color a band is painted in.
+fn band_color(t: &crate::theme::Theme, b: Band) -> crate::theme::Rgb {
+    match b {
+        Band::You => t.you_bg,
+        Band::Code => t.code_bg,
+        Band::Add => t.add_bg,
+        Band::Del => t.del_bg,
+    }
+}
+
 /// The end of `s` that fits in `max` columns, with `…` before it if cut.
-fn tail_fit(s: &str, max: usize) -> String {
+pub(crate) fn tail_fit(s: &str, max: usize) -> String {
     if s.width() <= max {
         return s.to_string();
     }
@@ -249,12 +309,12 @@ pub fn duration(d: Duration) -> String {
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-fn spinner(since: Duration) -> &'static str {
+pub(crate) fn spinner(since: Duration) -> &'static str {
     SPINNER[(since.as_millis() / 80) as usize % SPINNER.len()]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mark {
+pub(crate) enum Mark {
     Running,
     Done,
     Failed,
@@ -265,16 +325,16 @@ enum Mark {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct Step {
-    mark: Mark,
-    text: String,
-    detail: String,
-    started: Instant,
-    took: Option<Duration>,
+pub(crate) struct Step {
+    pub(crate) mark: Mark,
+    pub(crate) text: String,
+    pub(crate) detail: String,
+    pub(crate) started: Instant,
+    pub(crate) took: Option<Duration>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum Doing {
+pub(crate) enum Doing {
     Waiting,
     Thinking,
     Calling(String),
@@ -286,10 +346,10 @@ enum Doing {
 #[derive(Debug, Clone)]
 pub struct Turn {
     started: Instant,
-    steps: Vec<Step>,
+    pub(crate) steps: Vec<Step>,
     /// Model text not yet followed by a call.
     text: String,
-    doing: Doing,
+    pub(crate) doing: Doing,
     /// dizzi's own lines, kept for the turn's summary.
     pub notes: Vec<String>,
 }
@@ -404,7 +464,7 @@ impl Turn {
 }
 
 /// A finished step's detail: a diff stat in green and red, else dim.
-fn detail(d: &str) -> Line {
+pub(crate) fn detail(d: &str) -> Line {
     let stat = !d.is_empty()
         && d.split(' ').all(|w| {
             (w.starts_with('+') || w.starts_with('-')) && w[1..].chars().all(|c| c.is_ascii_digit())
@@ -468,7 +528,7 @@ fn step_line(s: &Step, now: Instant, inner: usize) -> Line {
 }
 
 /// The last `n` lines of a command's output with something on them.
-fn live_lines(live: &str, n: usize) -> Vec<String> {
+pub(crate) fn live_lines(live: &str, n: usize) -> Vec<String> {
     let mut v: Vec<String> = live
         .lines()
         .rev()
@@ -693,6 +753,30 @@ const BULLETS: [&str; 3] = ["•", "◦", "▪"];
 /// as `[n]`, and tables are drawn as aligned columns. Code blocks are left
 /// as written, their fences dimmed.
 pub fn answer(text: &str, width: usize) -> Vec<Line> {
+    answer_with(text, width, &CLASSIC)
+}
+
+/// How an answer's blocks are drawn: what differs between the classic view
+/// and the gutter view (`gutter.rs`).
+pub struct Look {
+    /// Tables as columns without `│`, each row a record when they do not
+    /// fit (`plain_table`); else `table`.
+    pub plain_tables: bool,
+    /// A rule under a level 1 or 2 heading.
+    pub heading_rule: bool,
+    /// The style of a list's bullets and numbers.
+    pub bullet: Style,
+}
+
+/// The classic view's look.
+pub const CLASSIC: Look = Look {
+    plain_tables: false,
+    heading_rule: false,
+    bullet: Style::Dim,
+};
+
+/// `answer`, drawn in `look`.
+pub fn answer_with(text: &str, width: usize, look: &Look) -> Vec<Line> {
     use crate::markdown::{self, Block};
     let width = width.max(20);
     let lines: Vec<&str> = text.lines().collect();
@@ -714,7 +798,12 @@ pub fn answer(text: &str, width: usize) -> Vec<Line> {
                     .into_iter()
                     .map(|(s, t)| (style(s), t))
                     .collect();
-                out.extend(wrap_spans(&[], &body, width, &[]));
+                let rows = wrap_spans(&[], &body, width, &[]);
+                let under = rows.iter().map(Line::width).max().unwrap_or(0);
+                out.extend(rows);
+                if look.heading_rule && level <= 2 && under > 0 {
+                    out.push(Line::new().push(Style::Faint, "─".repeat(under)));
+                }
             }
             Block::Rule => out.push(Line::new().push(Style::Faint, "─".repeat(width))),
             Block::Quote { depth, text } => {
@@ -739,7 +828,7 @@ pub fn answer(text: &str, width: usize) -> Vec<Line> {
                         (Style::Dim, "☐")
                     }
                 });
-                for (style, m) in marker.map(|m| (Style::Dim, m)).into_iter().chain(boxed) {
+                for (style, m) in marker.map(|m| (look.bullet, m)).into_iter().chain(boxed) {
                     head.push((style, m.to_string()));
                     head.push((Style::Plain, " ".into()));
                 }
@@ -751,6 +840,7 @@ pub fn answer(text: &str, width: usize) -> Vec<Line> {
                 let hang = pad(format!("[{n}] ").len());
                 out.extend(wrap_spans(&head, &spans(text), width, &hang));
             }
+            Block::Table(t) if look.plain_tables => out.extend(plain_table(&t, &notes, width)),
             Block::Table(t) => out.extend(table(&t, &notes, width)),
             Block::Text(l) => {
                 let lead = l.len() - l.trim_start().len();
@@ -861,8 +951,83 @@ fn table(t: &crate::markdown::Table, notes: &crate::markdown::Notes, width: usiz
     out
 }
 
+/// A table for the gutter view: columns three spaces apart without `│`,
+/// the header bold over a rule, cells aligned as the delimiter row says. A
+/// table wider than `width` shows each row as a record instead: its first
+/// cell, then each other cell under its column's name, so it never falls
+/// back to the raw pipes.
+fn plain_table(
+    t: &crate::markdown::Table,
+    notes: &crate::markdown::Notes,
+    width: usize,
+) -> Vec<Line> {
+    use crate::markdown::Align;
+    let ncol = t.rows.iter().map(Vec::len).fold(t.align.len(), usize::max);
+    let cell = |r: usize, c: usize| -> Vec<(Style, String)> {
+        let s = t.rows[r]
+            .get(c)
+            .map_or_else(Vec::new, |s| crate::markdown::spans_in(s, notes));
+        match r {
+            0 => s.into_iter().map(|(st, x)| (st.bold(), x)).collect(),
+            _ => s,
+        }
+    };
+    let text = |s: &[(Style, String)]| s.iter().map(|(_, x)| x.as_str()).collect::<String>();
+    let cw: Vec<usize> = (0..ncol)
+        .map(|c| {
+            (0..t.rows.len())
+                .map(|r| text(&cell(r, c)).width())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let total = cw.iter().sum::<usize>() + 3 * ncol.saturating_sub(1);
+    let mut out = Vec::new();
+    if total <= width {
+        for r in 0..t.rows.len() {
+            let mut l = Line::new();
+            for (c, &w) in cw.iter().enumerate() {
+                if c > 0 {
+                    l = l.push(Style::Plain, "   ");
+                }
+                let part = cell(r, c);
+                let room = w.saturating_sub(text(&part).width());
+                let before = match t.align.get(c) {
+                    Some(Align::Right) => room,
+                    Some(Align::Center) => room / 2,
+                    _ => 0,
+                };
+                l = l.push(Style::Plain, " ".repeat(before));
+                l.0.extend(part.into_iter().filter(|(_, x)| !x.is_empty()));
+                l = l.push(Style::Plain, " ".repeat(room - before));
+            }
+            out.push(trim_end(l));
+            if r == 0 {
+                out.push(Line::new().push(Style::Faint, "─".repeat(total)));
+            }
+        }
+        return out;
+    }
+    let names: Vec<String> = (0..ncol).map(|c| text(&cell(0, c))).collect();
+    let name_w = names.iter().skip(1).map(|n| n.width()).max().unwrap_or(0);
+    for r in 1..t.rows.len() {
+        out.extend(wrap_spans(&[], &cell(r, 0), width, &[]));
+        for (c, name) in names.iter().enumerate().skip(1) {
+            let label = format!("  {name}{}  ", " ".repeat(name_w - name.width()));
+            let hang = vec![(Style::Plain, " ".repeat(label.width()))];
+            out.extend(wrap_spans(
+                &[(Style::Faint, label)],
+                &cell(r, c),
+                width,
+                &hang,
+            ));
+        }
+    }
+    out
+}
+
 /// The line without trailing blank space.
-fn trim_end(mut l: Line) -> Line {
+pub(crate) fn trim_end(mut l: Line) -> Line {
     while let Some((Style::Plain, s)) = l.0.last_mut() {
         let kept = s.trim_end().len();
         s.truncate(kept);
@@ -890,7 +1055,7 @@ fn to_line(chars: &[(char, Style)]) -> Line {
 /// space in the style it had (a highlighted span stays one piece). `head`
 /// starts the first row and `hang` each row after it; neither is ever
 /// split from the text after it.
-fn wrap_spans(
+pub(crate) fn wrap_spans(
     head: &[(Style, String)],
     body: &[(Style, String)],
     width: usize,
@@ -981,7 +1146,7 @@ pub fn summary_line(s: &Summary) -> Line {
     l
 }
 
-fn verdict_style(face: Face) -> Style {
+pub(crate) fn verdict_style(face: Face) -> Style {
     match face {
         Face::Verified => Style::Green,
         Face::Unverified | Face::Stopped => Style::Yellow,
@@ -1010,6 +1175,18 @@ pub struct Finished {
     pub calls: usize,
     pub took: Duration,
     pub notes: Vec<String>,
+    /// The gutter view printed the model's text as it streamed, so the
+    /// answer is on screen already.
+    pub shown: bool,
+}
+
+/// What the gutter view printed last, for the blank line between a
+/// prompt, the model's text and a run of steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum After {
+    Prompt,
+    Text,
+    Steps,
 }
 
 struct Inner {
@@ -1022,6 +1199,14 @@ struct Inner {
     spill_on: bool,
     live: Live,
     paint: Option<Palette>,
+    ui: Ui,
+    /// The gutter view's text as it streams.
+    composer: Composer,
+    /// Lines settled since the last draw, printed above the live region.
+    queue: Vec<Line>,
+    /// Steps of the turn printed as rows.
+    rowed: usize,
+    after: After,
 }
 
 /// The live box at a terminal. Cloned into the agent as its `View`; a
@@ -1037,6 +1222,89 @@ fn size() -> (usize, usize) {
 }
 
 impl Inner {
+    /// Settled lines of `kind`, queued with a blank line before them when
+    /// they follow something else.
+    fn queue(&mut self, lines: Vec<Line>, kind: After) {
+        if lines.is_empty() {
+            return;
+        }
+        if self.after != kind {
+            self.queue.push(Line::new());
+        }
+        self.after = kind;
+        self.queue.extend(lines);
+    }
+
+    /// The gutter view, before the turn takes `e`: text settles as it
+    /// streams, and all of it once something other than text follows.
+    fn settle(&mut self, e: &Event) {
+        let (width, _) = size();
+        let lines = match e {
+            Event::Text(t) => self.composer.push(t, width),
+            Event::Calling(_)
+            | Event::ToolStart { .. }
+            | Event::ServerCall { .. }
+            | Event::Note(_)
+            | Event::Retry(_) => self.composer.finish(width),
+            _ => Vec::new(),
+        };
+        self.queue(lines, After::Text);
+        if let Event::Retry(why) = e {
+            // What streamed before the break is printed already; the
+            // request sent again streams it anew.
+            let row = Line::new()
+                .push(Style::Plain, "  ")
+                .push(Style::Yellow, "!")
+                .push(Style::Plain, "    ")
+                .push(
+                    Style::Dim,
+                    format!(
+                        "the stream broke ({}); sending the request again",
+                        clean(why)
+                    ),
+                );
+            self.queue(vec![row], After::Steps);
+        }
+    }
+
+    /// The gutter view, after the turn took an event: each step that has
+    /// finished, as a row, once. `end` also prints one cut short.
+    fn rows(&mut self, now: Instant, end: bool) {
+        let Some(turn) = &self.turn else {
+            return;
+        };
+        let (width, _) = size();
+        let width = width.saturating_sub(1).max(20);
+        let mut rows = Vec::new();
+        let mut i = self.rowed;
+        while let Some(s) = turn.steps.get(i) {
+            match s.mark {
+                // Notes print after the turn; text was printed as text.
+                Mark::Note | Mark::Said => {}
+                Mark::Running if !end => break,
+                Mark::Running => rows.push(
+                    Line::new()
+                        .push(Style::Plain, "  ")
+                        .push(Style::Yellow, "!")
+                        .push(Style::Plain, "    ")
+                        .push(Style::Plain, s.text.clone())
+                        .push(
+                            Style::Faint,
+                            format!(
+                                "  cut short at {}",
+                                duration(now.saturating_duration_since(s.started))
+                            ),
+                        )
+                        .fit(width),
+                ),
+                Mark::Done | Mark::Failed => rows.push(gutter::step_row(s, now, width)),
+            }
+            i += 1;
+        }
+        self.rowed = i;
+        self.queue(rows, After::Steps);
+    }
+
     /// Moves back over what was drawn and clears it.
     fn erase(&mut self, out: &mut String, width: usize) {
         // A narrower terminal rewrapped the rows.
@@ -1049,6 +1317,9 @@ impl Inner {
     }
 
     fn redraw(&mut self) {
+        if self.ui == Ui::Gutter {
+            return self.redraw_gutter();
+        }
         let Some(turn) = &self.turn else {
             return;
         };
@@ -1098,12 +1369,47 @@ impl Inner {
         let _ = out.write_all(s.as_bytes());
         let _ = out.flush();
     }
+
+    /// The gutter view's draw: what settled prints once, above the live
+    /// region, in the same synchronized write that draws the region again.
+    fn redraw_gutter(&mut self) {
+        let Some(turn) = &self.turn else {
+            return;
+        };
+        let (width, height) = size();
+        let now = Instant::now();
+        let pending = self.composer.pending(width);
+        let lines = gutter::live(
+            turn,
+            &pending,
+            &self.live.text(),
+            now,
+            width,
+            box_rows(height),
+        );
+        let settled: Vec<String> = self.queue.drain(..).map(|l| l.render(self.paint)).collect();
+        let mut s = String::from("\x1b[?2026h");
+        self.erase(&mut s, width);
+        for l in &settled {
+            s.push_str(l);
+            s.push_str("\r\n");
+        }
+        for l in &lines {
+            s.push_str(&l.render(self.paint));
+            s.push_str("\r\n");
+            self.drawn.push(l.width());
+        }
+        s.push_str("\x1b[?2026l");
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(s.as_bytes());
+        let _ = out.flush();
+    }
 }
 
 impl Focus {
-    /// A focus that prints its pruned steps unless `spill` is off
-    /// (`--no-spill`).
-    pub fn with_spill(live: Live, paint: Option<Palette>, spill: bool) -> Self {
+    /// A focus drawing view `ui`. The classic view prints the steps its
+    /// box prunes unless `spill` is off (`--no-spill`).
+    pub fn new(live: Live, paint: Option<Palette>, spill: bool, ui: Ui) -> Self {
         let f = Focus(Arc::new(Mutex::new(Inner {
             turn: None,
             drawn: Vec::new(),
@@ -1111,6 +1417,11 @@ impl Focus {
             spill_on: spill,
             live,
             paint,
+            ui,
+            composer: Composer::new(paint.is_some()),
+            queue: Vec::new(),
+            rowed: 0,
+            after: After::Prompt,
         })));
         let weak: Weak<Mutex<Inner>> = Arc::downgrade(&f.0);
         thread::spawn(move || loop {
@@ -1141,6 +1452,10 @@ impl Focus {
             i.turn = Some(Turn::new(Instant::now()));
             i.drawn.clear();
             i.spilled_to = 0;
+            i.composer = Composer::new(i.paint.is_some());
+            i.queue.clear();
+            i.rowed = 0;
+            i.after = After::Prompt;
             let mut out = io::stdout().lock();
             let _ = out.write_all(b"\x1b[?25l");
             drop(out);
@@ -1155,26 +1470,40 @@ impl Focus {
                 calls: 0,
                 took: Duration::ZERO,
                 notes: Vec::new(),
+                shown: false,
             };
         };
         let (width, _) = size();
         let mut s = String::new();
         i.erase(&mut s, width);
+        if i.ui == Ui::Gutter {
+            let lines = i.composer.finish(width);
+            i.queue(lines, After::Text);
+            i.rows(Instant::now(), true);
+            let settled = std::mem::take(&mut i.queue);
+            for l in settled {
+                s.push_str(&l.render(i.paint));
+                s.push_str("\r\n");
+            }
+        }
         s.push_str("\x1b[?25h");
         let mut out = io::stdout().lock();
         let _ = out.write_all(s.as_bytes());
         let _ = out.flush();
+        let shown = i.ui == Ui::Gutter && i.composer.shown();
         let turn = i.turn.take();
         match turn {
             Some(t) => Finished {
                 calls: t.calls(),
                 took: t.elapsed(Instant::now()),
                 notes: t.notes,
+                shown,
             },
             None => Finished {
                 calls: 0,
                 took: Duration::ZERO,
                 notes: Vec::new(),
+                shown,
             },
         }
     }
@@ -1189,14 +1518,23 @@ impl View for Focus {
         let Ok(mut i) = self.0.lock() else {
             return;
         };
-        match i.turn.as_mut() {
-            Some(t) => t.apply(e, Instant::now()),
+        if i.turn.is_none() {
             // Outside a turn (none today) a line is printed as it is.
-            None => {
-                if let Event::Note(n) = e {
-                    println!("{n}");
-                }
+            if let Event::Note(n) = e {
+                println!("{n}");
             }
+            return;
+        }
+        let gutter = i.ui == Ui::Gutter;
+        if gutter {
+            i.settle(&e);
+        }
+        let now = Instant::now();
+        if let Some(t) = i.turn.as_mut() {
+            t.apply(e, now);
+        }
+        if gutter {
+            i.rows(now, false);
         }
     }
 }

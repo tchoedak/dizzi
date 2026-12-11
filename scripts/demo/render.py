@@ -79,8 +79,11 @@ def main(session, outdir, title):
         sig = snapshot(scr2)
         if sig == last_sig: continue
         last_sig = sig
-        box = "╭─" in sig[0]
-        steps = sig[0].count("│ ✓") + sig[0].count("│ ✗")
+        # Mid-turn: the classic view's live box, or the gutter view's
+        # status rule under the steps it has printed.
+        box = "╭─" in sig[0] or "── [o_o]" in sig[0]
+        steps = sig[0].count("│ ✓") + sig[0].count("│ ✗") + sum(
+            1 for l in sig[0].split("\n") if l.startswith(("  ✓    ", "  ✗    ")))
         if box and (best_box is None or steps >= best_box[0]):
             best_box = (steps, svg(scr2, rows, title, scale=2.0))
         out.append((t, box, svg(scr2, rows, title)))
@@ -102,7 +105,7 @@ def main(session, outdir, title):
     q[0].save(f"{outdir}/dizzi-demo.gif", save_all=True, append_images=q[1:], loop=0,
               duration=[max(40, int(round(d * 1000 / 10) * 10)) for _, d in timed], optimize=True, disposal=1)
     total = sum(d for _, d in timed)
-    print(f"{len(out)} screens -> {len(timed)} GIF frames, {total:.1f}s; {rows} rows; best box has {best_box[0]} steps")
+    print(f"{len(out)} screens -> {len(timed)} GIF frames, {total:.1f}s; {rows} rows; mid-turn still has {best_box[0]} steps")
 
 if __name__ == "__main__":
     main(sys.argv[1], sys.argv[2], sys.argv[3])

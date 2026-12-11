@@ -26,6 +26,7 @@ use dizzi_loop::view::{Plain, View};
 use signal_hook::consts::SIGINT;
 
 use crate::focus::{summary_lines, Focus, Line, Style, Summary};
+use crate::gutter::{Composer, Receipt, Ui};
 use crate::mascot::{Face, DOZING};
 use crate::prompt::Read;
 use crate::theme::{Palette, Theme, THEMES};
@@ -65,6 +66,9 @@ pub struct RunArgs {
     pub plain: bool,
     /// Print steps the live box pruned into scrollback (false: `--no-spill`).
     pub spill: bool,
+    /// The view at a terminal (`--ui`); without one, `DIZZI_UI`, else the
+    /// gutter view.
+    pub ui: Option<String>,
     /// The color theme (`--theme`); without one, `DIZZI_THEME`, else the
     /// default.
     pub theme: Option<String>,
@@ -82,6 +86,8 @@ pub struct RunArgs {
 /// lines.
 struct Screen {
     focus: Option<Focus>,
+    /// Which view the focus draws.
+    ui: Ui,
     /// The terminal the human types at, quieted while a turn runs.
     tty: Option<Tty>,
     /// Where prices are configured (`providers.toml`).
@@ -248,6 +254,22 @@ fn run_turn(
     let paint = focus.paint();
     let model = screen.price(&agent.settings.provider, &agent.settings.model);
     let width = crossterm::terminal::size().map_or(80, |(w, _)| w as usize);
+    if screen.ui == Ui::Gutter {
+        print!(
+            "{}",
+            gutter_end(
+                agent,
+                &end,
+                face,
+                &fin,
+                &dollars(&end.usage, &model),
+                paint,
+                width
+            )
+        );
+        std::io::stdout().flush()?;
+        return Ok((end, face));
+    }
     let lines = summary_lines(
         &Summary {
             face,
@@ -292,6 +314,104 @@ fn run_turn(
     print!("{out}");
     std::io::stdout().flush()?;
     Ok((end, face))
+}
+
+/// The settings the gutter view's banner names: only those that differ
+/// from the defaults, since those are what an ablation changed.
+/// `run` is `(header, gating, nap_at)` as the run was asked for.
+fn changed_settings(
+    run: (bool, bool, Option<u64>),
+    nap: &str,
+    web: &str,
+    agent: &Agent,
+    theme: &Theme,
+) -> Vec<String> {
+    let (header, gating, nap_at) = run;
+    let mut out = Vec::new();
+    if !header {
+        out.push("header off".to_string());
+    }
+    if !gating {
+        out.push("gating off".to_string());
+    }
+    if nap_at != Some(dizzi_loop::nap::DEFAULT_NAP_AT) {
+        out.push(format!("nap {nap}"));
+    }
+    if !agent.settings.web {
+        out.push(format!("web {web}"));
+    }
+    if theme.name != THEMES[0].name {
+        out.push(format!("theme {}", theme.name));
+    }
+    out
+}
+
+/// What the gutter view prints after a turn: the answer only if it did
+/// not stream (a provider that sends it whole), then the receipt, dizzi's
+/// notes and the gate's line, past the gutter.
+fn gutter_end(
+    agent: &Agent,
+    end: &TurnEnd,
+    face: Face,
+    fin: &crate::focus::Finished,
+    cost: &str,
+    paint: Option<crate::theme::Palette>,
+    width: usize,
+) -> String {
+    let mut lines: Vec<Line> = Vec::new();
+    let answer = end.text.trim();
+    if !fin.shown && !answer.is_empty() {
+        let mut c = Composer::new(paint.is_some());
+        lines.extend(c.push(answer, width));
+        lines.extend(c.finish(width));
+    }
+    let reason = match (face, &agent.ledger().last_check) {
+        (Face::Verified, Some(c)) => {
+            format!("{} passed after the last edit", command_short(&c.command))
+        }
+        _ => String::new(),
+    };
+    lines.push(Line::new());
+    lines.extend(crate::gutter::receipt(
+        &Receipt {
+            face,
+            calls: fin.calls,
+            took: fin.took,
+            cost,
+            verdict: verdict(&end.stop_reason, face),
+            reason: &reason,
+        },
+        width.saturating_sub(1),
+    ));
+    for n in fin.notes.iter().filter(|n| *n != "dizzi: interrupted") {
+        lines.push(
+            Line::new()
+                .push(Style::Plain, "  ")
+                .push(Style::Yellow, "!")
+                .push(Style::Plain, "    ")
+                .push(Style::Dim, n.as_str()),
+        );
+    }
+    if let Some(g) = gate_line(&agent.gate.stats) {
+        lines.push(
+            Line::new()
+                .push(Style::Plain, " ".repeat(crate::gutter::GUTTER))
+                .push(Style::Faint, g),
+        );
+    }
+    lines.iter().map(|l| l.render(paint) + "\n").collect()
+}
+
+/// A check's command for the receipt: its first line, at most 48 columns.
+fn command_short(command: &str) -> String {
+    let first = command.lines().next().unwrap_or_default().trim();
+    Line::new()
+        .push(Style::Plain, first)
+        .fit(48)
+        .0
+        .into_iter()
+        .map(|(_, s)| s)
+        .collect()
 }
 
 enum Input {
@@ -717,6 +837,21 @@ fn effort_label(model: &dyn Model, s: &Settings, asked: bool) -> Result<String> 
 
 /// The model and effort, before the prompt; just the model where no
 /// effort is sent.
+/// The prompt's label: the model and effort, and in the gutter view the
+/// context and the session's cost, which the classic view puts on each
+/// turn's line instead.
+fn label(agent: &Agent, screen: &Screen) -> String {
+    match (&screen.focus, screen.ui) {
+        (Some(_), Ui::Gutter) => format!(
+            "{} · ctx {} · {}",
+            prompt_label(agent),
+            k(agent.ledger().context_tokens),
+            screen.session(&agent.spent)
+        ),
+        _ => prompt_label(agent),
+    }
+}
+
 fn prompt_label(agent: &Agent) -> String {
     match agent.model().effort(agent.settings.effort) {
         Ok(None) => agent.settings.model_label(),
@@ -982,9 +1117,15 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     });
     let theme = theme(args.theme.as_deref(), last_theme)?;
     let mut paint = paint(theme);
+    let ui = crate::gutter::ui(
+        args.ui.as_deref(),
+        std::env::var("DIZZI_UI").ok().as_deref(),
+    )
+    .map_err(anyhow::Error::msg)?;
     let screen = Screen {
         focus: (std::io::stdout().is_terminal() && !args.plain)
-            .then(|| Focus::with_spill(workspace.live.clone(), paint, args.spill)),
+            .then(|| Focus::new(workspace.live.clone(), paint, args.spill, ui)),
+        ui,
         tty: None,
         home: home.to_path_buf(),
     };
@@ -1186,7 +1327,54 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         ),
     );
     let styled = paint.filter(|_| std::io::stderr().is_terminal());
-    for l in [banner, place, details, instructions] {
+    let gutter = screen.focus.is_some() && screen.ui == Ui::Gutter;
+    let lines = if gutter {
+        // Two lines: what this session runs on, then where it is kept and
+        // only the settings that differ from the defaults.
+        let sandbox = match (args.sandbox, args.read_only) {
+            (_, true) => "read-only",
+            (true, false) => "on",
+            (false, false) => "OFF",
+        };
+        let first = vec![
+            (Style::Accent, "[-_-]".to_string()),
+            (Style::Dim, "ᶻ".to_string()),
+            (Style::Bold, format!(" dizzi {}", env!("CARGO_PKG_VERSION"))),
+            (
+                Style::Dim,
+                format!(
+                    "  {} · effort {effort} · sandbox {sandbox}",
+                    agent.settings.model_label()
+                ),
+            ),
+            (Style::Faint, format!(" · {}", tilde(&agent.workspace.root))),
+        ];
+        let id: String = agent
+            .transcript_path()
+            .file_stem()
+            .map(|s| s.to_string_lossy().chars().take(8).collect())
+            .unwrap_or_default();
+        let mut second = vec![
+            format!(
+                "instructions: {}",
+                instructions_line(&agent.instructions, args.resume.is_some())
+            ),
+            format!("transcript {id}"),
+        ];
+        second.extend(changed_settings(
+            (args.header, args.gating, args.nap_at),
+            &nap,
+            &web,
+            &agent,
+            theme,
+        ));
+        second.push("ctrl-c interrupts · / commands".to_string());
+        let width = crossterm::terminal::size().map_or(80, |(w, _)| w as usize);
+        crate::gutter::banner(&first, &second.join(" · "), width)
+    } else {
+        vec![banner, place, details, instructions]
+    };
+    for l in lines {
         eprintln!("{}", l.render(styled));
     }
     if let Some(m) = mcp_line(&started, args.mcp) {
@@ -1248,22 +1436,25 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         return Ok(if first == "refusal" { 3 } else { 0 });
     }
 
-    eprintln!(
-        "{}",
-        Line::new()
-            .push(Style::Faint, HELP)
-            .render(paint.filter(|_| std::io::stderr().is_terminal()))
-    );
+    if !gutter {
+        eprintln!(
+            "{}",
+            Line::new()
+                .push(Style::Faint, HELP)
+                .render(paint.filter(|_| std::io::stderr().is_terminal()))
+        );
+    }
     let (tx, rx) = mpsc::channel::<Input>();
     // At a terminal, the line editor reads the prompt; otherwise (a pipe, a
     // script) each line is one prompt.
     let mut term = std::io::stdin().is_terminal().then(|| {
         let mut t = crate::prompt::Terminal::default();
-        t.label = prompt_label(&agent);
+        t.label = label(&agent, &screen);
         t.commands(completions());
         if screen.focus.is_some() {
             t.face = Face::Idle.glyph();
             t.paint = paint;
+            t.gutter = screen.ui == Ui::Gutter;
         }
         t
     });
@@ -1365,7 +1556,7 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
                     Err(e) => eprintln!("dizzi: could not resume, so this session goes on: {e:#}"),
                 }
                 if let Some(t) = term.as_mut() {
-                    t.label = prompt_label(&agent);
+                    t.label = label(&agent, &screen);
                     if !t.face.is_empty() {
                         t.face = Face::Idle.glyph();
                     }
@@ -1410,7 +1601,7 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
                             Ok(None) => {}
                             Err(e) => eprintln!("dizzi: {e:#}"),
                         }
-                        t.label = prompt_label(&agent);
+                        t.label = label(&agent, &screen);
                     }
                 }
                 continue;
@@ -1426,7 +1617,7 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
                     Err(e) => eprintln!("dizzi: {e:#}"),
                 }
                 if let Some(t) = term.as_mut() {
-                    t.label = prompt_label(&agent);
+                    t.label = label(&agent, &screen);
                 }
                 continue;
             }
@@ -1445,6 +1636,9 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
             Ok((e, face)) => {
                 if let Some(t) = term.as_mut().filter(|t| !t.face.is_empty()) {
                     t.face = face.glyph();
+                    // The gutter view's label carries the context and cost,
+                    // which the turn just changed.
+                    t.label = label(&agent, &screen);
                 }
                 e
             }

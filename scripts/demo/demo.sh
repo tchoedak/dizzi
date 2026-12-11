@@ -39,7 +39,7 @@ json.dump({"argv": argv, "cols": 100, "rows": 32, "out": f"{tmp}/session.json",
            "steps": [["expect", "\u203a"], ["wait", 1.2],
                      ["type", "Fix the failing test, run python3 -m unittest, and give the fix as `code`."],
                      ["wait", 0.6], ["key", "\r"],
-                     ["expect", "steps? \u00b7 "], ["expect", "\u203a"], ["wait", 3.0]]},
+                     ["expect", "newline"], ["wait", 3.0]]},
           open(f"{tmp}/cfg.json", "w"))
 PY
 "$venv/bin/python" "$here/record.py" "$tmp/cfg.json"

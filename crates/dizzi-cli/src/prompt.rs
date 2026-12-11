@@ -64,6 +64,33 @@ fn status_row(face: &str, frame: Option<usize>, label: &str, hint: bool, width: 
     l
 }
 
+/// The gutter view's status row: a rule with the face and its z's, the
+/// label, and the hint at its end where it fits. Never the last column, so
+/// it does not wrap in a terminal exactly its width.
+fn rule_row(face: &str, frame: Option<usize>, label: &str, hint: bool, width: usize) -> Line {
+    let w = width.saturating_sub(1);
+    let mut l = Line::new().push(Style::Faint, "── ");
+    if !face.is_empty() {
+        l = l.push(Style::Accent, face);
+        if let Some(n) = frame {
+            l.0.extend(zs(n).0);
+        }
+        l = l.push(Style::Plain, " ");
+    }
+    l = l.push(Style::Faint, format!("{label} "));
+    let end = if hint {
+        format!(" {HINT} ──")
+    } else {
+        " ──".to_string()
+    };
+    match w.checked_sub(l.width() + end.chars().count()) {
+        Some(fill) if fill >= 1 => l
+            .push(Style::Faint, "─".repeat(fill))
+            .push(Style::Faint, end),
+        _ => l.fit(w),
+    }
+}
+
 /// A row of the message, with its `›` styled.
 fn text_row(row: &str, sent: bool) -> Line {
     match row.strip_prefix('›') {
@@ -92,6 +119,9 @@ pub struct Terminal {
     pub paint: Option<Palette>,
     /// The model and effort, faint on the status row.
     pub label: String,
+    /// Draw the gutter view: the status row as a rule, and a sent message
+    /// as the "you" band scrollback keeps.
+    pub gutter: bool,
     /// The last key, or when the prompt was shown: the z's rest after it.
     quiet_since: Option<Instant>,
     /// The breath frame on screen.
@@ -164,6 +194,10 @@ impl Terminal {
     pub fn end(&mut self) -> io::Result<()> {
         if !self.active {
             return Ok(());
+        }
+        if self.gutter {
+            // Nothing was sent: no band is left for it.
+            return self.set_aside();
         }
         let chars = self.editor.chars().to_vec();
         self.draw_text(&chars, chars.len(), None, true)?;
@@ -253,8 +287,12 @@ impl Terminal {
             _ => 80,
         };
         self.frame = if sent { 0 } else { self.breath_now() };
+        if sent && self.gutter {
+            return self.draw_sent(chars, width);
+        }
         let f = layout(chars, cursor, width);
-        let mut rows = vec![status_row(
+        let status = if self.gutter { rule_row } else { status_row };
+        let mut rows = vec![status(
             self.face,
             Some(self.frame),
             &self.label,
@@ -290,6 +328,29 @@ impl Terminal {
         err.flush()?;
         self.row = cursor_row;
         self.last = last;
+        Ok(())
+    }
+
+    /// The gutter view's sent message: the frame replaced by the "you"
+    /// band, the cursor on its last row.
+    fn draw_sent(&mut self, chars: &[char], width: usize) -> io::Result<()> {
+        let text: String = chars.iter().collect();
+        let rows = crate::gutter::you(&text, width);
+        let mut buf: Vec<u8> = Vec::new();
+        write!(buf, "\x1b[?2026h")?;
+        queue!(buf, MoveToColumn(0))?;
+        if self.row > 0 {
+            queue!(buf, MoveUp(self.row as u16))?;
+        }
+        queue!(buf, Clear(ClearType::FromCursorDown))?;
+        let drawn: Vec<String> = rows.iter().map(|l| l.render(self.paint)).collect();
+        write!(buf, "{}", drawn.join("\r\n"))?;
+        write!(buf, "\x1b[?2026l")?;
+        let mut err = io::stderr().lock();
+        err.write_all(&buf)?;
+        err.flush()?;
+        self.row = rows.len().saturating_sub(1);
+        self.last = self.row;
         Ok(())
     }
 
@@ -343,5 +404,33 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         let _ = self.end();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(l: &Line) -> String {
+        l.0.iter().map(|(_, s)| s.as_str()).collect()
+    }
+
+    #[test]
+    fn the_gutter_prompt_row_is_a_rule_that_never_reaches_the_last_column() {
+        let r = rule_row("[-_-]", None, "sonnet · ctx 9.8k · ~$0.04", true, 80);
+        let t = text(&r);
+        assert!(
+            t.starts_with("── [-_-] sonnet · ctx 9.8k · ~$0.04 ─"),
+            "{t}"
+        );
+        assert!(t.ends_with(" / commands · \\⏎ newline ──"), "{t}");
+        assert_eq!(r.width(), 79);
+        // A sent message's row has no hint.
+        let sent = text(&rule_row("[-_-]", None, "sonnet", false, 40));
+        assert!(sent.ends_with("─ ──"), "{sent}");
+        assert!(!sent.contains("commands"));
+        // Too narrow for the hint: cut, never wider than the terminal less one.
+        let narrow = rule_row("[-_-]", None, "a model label far too long to fit", true, 30);
+        assert!(narrow.width() <= 29, "{}", text(&narrow));
     }
 }
