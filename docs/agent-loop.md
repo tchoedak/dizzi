@@ -99,7 +99,7 @@ A tracer bullet tests the Phase 2 bet directly: is dizzi's own loop good enough 
   - `[^_^] 6 steps · 19s · ~$0.06 · ctx 46.0k · session ~$0.21 · verified`
 
     ![a turn running in the gutter view](assets/dizzi-turn.png)
-    ![the finished turn: one line, then the answer](assets/dizzi-done.png)
+    ![the finished turn: its steps, the answer, then the receipt](assets/dizzi-done.png)
 
     Rendered from a real session by `scripts/demo/demo.sh`, which records `dizzi run` in a pseudo-terminal and redraws it.
   - A summary too wide for the terminal puts its verdict on a line of its own, so it never breaks mid-phrase; the line of commands under the banner fits 80 columns.
