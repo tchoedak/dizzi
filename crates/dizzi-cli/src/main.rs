@@ -11,6 +11,7 @@ mod eval_review;
 mod focus;
 mod guide;
 mod guide_term;
+mod gutter;
 mod hook;
 mod last;
 mod later;
@@ -123,6 +124,11 @@ enum Cmd {
         /// scrollback (the spill's ablation).
         #[arg(long)]
         no_spill: bool,
+        /// How turns look at a terminal: `gutter` (the default) or
+        /// `classic`, the live box (the gutter view's ablation). Without
+        /// it, `DIZZI_UI`.
+        #[arg(long, value_name = "VIEW")]
+        ui: Option<String>,
         /// Nap when the context reaches this many tokens: the model writes a
         /// checkpoint and the conversation starts over from it.
         #[arg(long, value_name = "TOKENS", default_value_t = dizzi_loop::nap::DEFAULT_NAP_AT)]
@@ -472,6 +478,7 @@ fn main() -> ExitCode {
             no_web,
             no_mcp,
             no_spill,
+            ui,
             plain,
             theme,
             read_only,
@@ -493,6 +500,7 @@ fn main() -> ExitCode {
             web: !no_web,
             mcp: !no_mcp && !read_only,
             spill: !no_spill,
+            ui,
             plain,
             theme,
             read_only,

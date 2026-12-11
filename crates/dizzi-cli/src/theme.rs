@@ -28,6 +28,12 @@ pub struct Theme {
     pub heading: Rgb,
     pub code_fg: Rgb,
     pub code_bg: Rgb,
+    /// Behind a prompt the human sent, out to the terminal's edge (the
+    /// gutter view's "you" band).
+    pub you_bg: Rgb,
+    /// Behind an added and a removed line of a diff in an answer.
+    pub add_bg: Rgb,
+    pub del_bg: Rgb,
 }
 
 /// A warm lamp in a dark room: amber on navy.
@@ -42,6 +48,9 @@ pub const NIGHTLIGHT: Theme = Theme {
     heading: Rgb(0xa9, 0xb8, 0xff),
     code_fg: Rgb(0xf6, 0xd9, 0xa8),
     code_bg: Rgb(0x1d, 0x24, 0x36),
+    you_bg: Rgb(0x24, 0x2b, 0x40),
+    add_bg: Rgb(0x1b, 0x3a, 0x2e),
+    del_bg: Rgb(0x45, 0x22, 0x2c),
 };
 
 /// For a light terminal: ink on paper, a forest-green accent.
@@ -56,6 +65,9 @@ pub const DAYBREAK: Theme = Theme {
     heading: Rgb(0x2c, 0x5a, 0xa0),
     code_fg: Rgb(0x8a, 0x3b, 0x12),
     code_bg: Rgb(0xec, 0xe5, 0xd6),
+    you_bg: Rgb(0xf8, 0xf4, 0xe8),
+    add_bg: Rgb(0xea, 0xf6, 0xea),
+    del_bg: Rgb(0xf7, 0xdd, 0xd8),
 };
 
 /// High contrast on a dark terminal: grays and one yellow accent; even
@@ -71,6 +83,9 @@ pub const INK: Theme = Theme {
     heading: Rgb(0x6c, 0xc7, 0xff),
     code_fg: Rgb(0xff, 0xff, 0xff),
     code_bg: Rgb(0x2a, 0x2a, 0x2a),
+    you_bg: Rgb(0x1d, 0x1d, 0x12),
+    add_bg: Rgb(0x0e, 0x2a, 0x17),
+    del_bg: Rgb(0x30, 0x13, 0x13),
 };
 
 /// The themes a human can pick, the default first.
@@ -237,6 +252,21 @@ mod tests {
         };
         let (x, y) = (lum(a), lum(b));
         (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn text_stays_readable_on_the_bands_the_gutter_view_paints() {
+        for t in THEMES {
+            for (what, fg, bg, floor) in [
+                ("accent on you", t.accent, t.you_bg, 4.5),
+                ("ok on add", t.ok, t.add_bg, 4.5),
+                ("err on del", t.err, t.del_bg, 4.5),
+                ("dim on code", t.dim, t.code_bg, 4.5),
+            ] {
+                let r = contrast(fg, bg);
+                assert!(r >= floor, "{} {what}: {r:.2}", t.name);
+            }
+        }
     }
 
     #[test]

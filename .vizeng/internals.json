@@ -1040,7 +1040,7 @@
           "send HostEvents to dizzid",
           "keep the history through History (pure), the same path resume replays",
           "nap near the context window: a checkpoint, then a fresh conversation (13.3, nap.rs pure)",
-          "emit what a turn shows as View events; at a terminal a live box that collapses to one line with the mascot's face (focus.rs pure frame); the steps it prunes print once into scrollback (spill_rows pure, --no-spill turns it off)"
+          "emit what a turn shows as View events; at a terminal the gutter view (the default: steps, settled text and a receipt with the mascot's face printed once into scrollback under a redrawn live region; gutter.rs pure) or, as its ablation (--ui classic), a live box that collapses to one line with the mascot's face (focus.rs pure frame), whose pruned steps print once into scrollback (spill_rows pure, --no-spill turns it off)"
         ],
         "paths": [
           "crates/dizzi-loop/src/agent.rs",
@@ -1054,6 +1054,7 @@
           "crates/dizzi-loop/src/instructions.rs",
           "crates/dizzi-loop/src/view.rs",
           "crates/dizzi-cli/src/focus.rs",
+          "crates/dizzi-cli/src/gutter.rs",
           "crates/dizzi-cli/src/mascot.rs",
           "crates/dizzi-cli/src/tty.rs",
           "crates/dizzi-cli/src/markdown.rs",
