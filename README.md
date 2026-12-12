@@ -12,6 +12,7 @@ One binary, `dizzi`: the agent, and its daemon dizzid (`dizzi daemon`).
 | --- | --- | --- |
 | ✅ | **Any model** | Claude, OpenAI, Ollama, or any Chat Completions host |
 | ✅ | **Switch mid-session** | `/model` and `/effort` change model and effort without losing the conversation |
+| ✅ | **Failover** | When usage runs out, the session goes on with the fallbacks you set with `/failover`, never onto a bill or into the reviewer's family you did not allow ([docs/failover.md](docs/failover.md)) |
 | ✅ | **Predict, then observe** | Writes `predict:` before consequential commands and is told when it was wrong |
 | ✅ | **Evidence gate** | A turn that edited code ends verified only if a check passed after the last edit |
 | ✅ | **Second opinion** | Another model reviews each finished change in the background and speaks up only on a likely bug |

@@ -145,6 +145,11 @@ enum Cmd {
         /// ablation). A session resumes with the MCP tools it started with.
         #[arg(long)]
         no_mcp: bool,
+        /// When the model's usage runs out, stop the turn instead of going
+        /// on with the fallbacks in ~/.dizzi/failover.toml (failover's
+        /// ablation; docs/failover.md).
+        #[arg(long)]
+        no_failover: bool,
         /// Do not fill the /model and /resume menus from the providers and
         /// the sessions (the completion pools' ablation): the commands and
         /// their static arguments (/effort, /theme) still complete.
@@ -482,6 +487,7 @@ fn main() -> ExitCode {
             no_nap,
             no_web,
             no_mcp,
+            no_failover,
             no_complete,
             no_spill,
             ui,
@@ -505,6 +511,7 @@ fn main() -> ExitCode {
             nap_at: (!no_nap).then_some(nap_at),
             web: !no_web,
             mcp: !no_mcp && !read_only,
+            failover: !no_failover,
             complete: !no_complete,
             spill: !no_spill,
             ui,

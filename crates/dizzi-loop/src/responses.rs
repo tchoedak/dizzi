@@ -291,8 +291,16 @@ impl http::Assembler for Events {
     }
 }
 
-/// A failure the API reported mid-stream. Its server errors are retried.
+/// A failure the API reported mid-stream. Its server errors are retried;
+/// spent usage is `Exhausted`, which the agent fails over on.
 fn failure(code: Option<&str>, message: Option<&str>) -> anyhow::Error {
+    if code.is_some_and(crate::failover::exhausted_code) {
+        return crate::failover::Exhausted {
+            what: "openai".into(),
+            why: message.unwrap_or("no message").to_string(),
+        }
+        .into();
+    }
     StreamError {
         message: format!(
             "the API failed the response ({}): {}",
@@ -526,6 +534,10 @@ mod tests {
         };
         assert!(fail("server_error").retryable);
         assert!(!fail("invalid_prompt").retryable);
+        let spent = Events::default()
+            .feed(r#"{"type": "error", "code": "insufficient_quota", "message": "quota"}"#)
+            .unwrap_err();
+        assert!(spent.is::<crate::failover::Exhausted>(), "{spent:#}");
         let e = Events::default()
             .feed(r#"{"type": "error", "code": "rate_limit_exceeded", "message": "slow down"}"#)
             .unwrap_err();

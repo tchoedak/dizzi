@@ -236,9 +236,18 @@ fn read_only_command(
 fn dizzi_run(model: &Option<String>, prompt: &str) -> Result<Command> {
     let exe = std::env::current_exe().context("the dizzi binary dizzid runs from")?;
     let mut c = Command::new(exe);
-    c.args(["run", "--no-daemon", "--no-mcp", "--ephemeral", "--plain"])
-        // `=`: a prompt starting with `-` is not taken for a flag.
-        .arg(format!("--prompt={prompt}"));
+    // No failover: a session dizzid launches stays on the model it was
+    // given, and its usage running out is a failed run (docs/failover.md).
+    c.args([
+        "run",
+        "--no-daemon",
+        "--no-mcp",
+        "--no-failover",
+        "--ephemeral",
+        "--plain",
+    ])
+    // `=`: a prompt starting with `-` is not taken for a flag.
+    .arg(format!("--prompt={prompt}"));
     // The bash sandbox is macOS's. Elsewhere a read-only run reads through
     // its git tool, and a fixer runs commands unconfined.
     if !cfg!(target_os = "macos") {
@@ -355,6 +364,7 @@ mod tests {
             "--no-daemon",
             "--no-web",
             "--no-mcp",
+            "--no-failover",
             "--ephemeral",
             "--plain",
         ] {
