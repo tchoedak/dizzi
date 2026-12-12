@@ -10,7 +10,7 @@ One binary, `dizzi`: the agent, and its daemon dizzid (`dizzi daemon`).
 
 | | Feature | What it does |
 | --- | --- | --- |
-| ✅ | **Any model** | Claude, OpenAI, Ollama, or any Chat Completions host |
+| ✅ | **Any model** | Claude, OpenAI (API key or ChatGPT plan), Ollama, or any Chat Completions host |
 | ✅ | **Switch mid-session** | `/model` and `/effort` change model and effort without losing the conversation |
 | ✅ | **Predict, then observe** | Writes `predict:` before consequential commands and is told when it was wrong |
 | ✅ | **Evidence gate** | A turn that edited code ends verified only if a check passed after the last edit |
@@ -77,11 +77,23 @@ Or download an archive for your platform from [the latest release](https://githu
 cd your-repo && dizzi run           # a REPL; `dizzi run -p "..."` for one prompt
 ```
 
-The first run, with no model set up, walks you through one: pick Anthropic, OpenAI, Ollama or any OpenAI-compatible host, paste a key, and pick a model. Each key is checked by listing the provider's models (no tokens spent) before it is saved under `~/.dizzi/`. `/providers` in a session, or `dizzi providers`, brings the guide back to add, fix or remove one. `ANTHROPIC_API_KEY` still works and wins over a saved key.
+The first run, with no model set up, walks you through one: pick Anthropic, OpenAI, your ChatGPT plan, Ollama or any OpenAI-compatible host, paste a key (or sign in with ChatGPT), and pick a model. Each key is checked by listing the provider's models (no tokens spent) before it is saved under `~/.dizzi/`. `/providers` in a session, or `dizzi providers`, brings the guide back to add, fix or remove one. `ANTHROPIC_API_KEY` still works and wins over a saved key.
 
 dizzi starts its daemon, dizzid, the first time it needs it; `dizzi status` says what runs.
 
-Other models: `--model openai:<model>`, `--model ollama:qwen3:4b`, or any host in `~/.dizzi/providers.toml`. Design and limits: [docs/agent-loop.md](docs/agent-loop.md).
+### Providers
+
+| Provider | `--model` | Pays with |
+| --- | --- | --- |
+| Anthropic | `<model>` or `anthropic:<model>` | API key, billed per token |
+| OpenAI | `openai:<model>` | API key, billed per token |
+| ChatGPT plan | `chatgpt:<model>` | Your ChatGPT subscription: sign in with ChatGPT from `dizzi providers` |
+| Ollama | `ollama:<model>` | Free, on this machine |
+| Any Chat Completions host | `<name>:<model>` | That host's key, from `~/.dizzi/providers.toml` |
+
+**Claude subscriptions (Pro, Max, Team, Enterprise) are not supported in `dizzi run`.** Anthropic's terms do not allow third-party tools to use Claude.ai sign-in: subscription OAuth is "intended exclusively for ... ordinary use of Claude Code and other native Anthropic applications", and developers "may not collect, store, or intermediate Claude.ai credentials or session tokens" ([Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)). To use dizzi with a Claude subscription, run Claude Code with dizzi's hooks ([docs/hooks.md](docs/hooks.md)): memory, predictions, the evidence gate, review and intentions all work there. Why, and how the ChatGPT plan works: [docs/subscriptions.md](docs/subscriptions.md).
+
+Design and limits: [docs/agent-loop.md](docs/agent-loop.md).
 
 ## Docs
 

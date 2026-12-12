@@ -1,6 +1,6 @@
 # Running dizzi on a Claude or ChatGPT plan
 
-Status: the ChatGPT plan provider is built (`crates/dizzi-loop/src/chatgpt.rs`; sign in from `dizzi providers`, then `--model chatgpt:<model>`). It has not yet run against OpenAI itself: see "Open questions". Terms read 2026-12-12 (sources at the end).
+Status: the ChatGPT plan provider is built (`crates/dizzi-loop/src/chatgpt.rs`; sign in from `dizzi providers`, then `--model chatgpt:<model>`). Verified live on 2026-12-12: the browser sign-in and the plan's model list. A session with a tool call is not yet confirmed: see "Open questions". Terms read 2026-12-12 (sources at the end).
 
 The question: can `dizzi run` use a Claude subscription or a ChatGPT (Codex) plan instead of per-token API keys?
 
