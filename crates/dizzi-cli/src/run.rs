@@ -25,6 +25,7 @@ use dizzi_loop::tools::Workspace;
 use dizzi_loop::view::{Plain, View};
 use signal_hook::consts::SIGINT;
 
+use crate::editor::{Choice, Command as MenuCommand};
 use crate::focus::{summary_lines, Focus, Line, Style, Summary};
 use crate::gutter::{Composer, Receipt, Ui};
 use crate::mascot::{Face, DOZING};
@@ -62,6 +63,9 @@ pub struct RunArgs {
     pub web: bool,
     /// Connect to the MCP servers in `mcp.toml` (false: `--no-mcp`).
     pub mcp: bool,
+    /// Fill the /model and /resume menus from the providers and sessions
+    /// (false: `--no-complete`, the pools' ablation).
+    pub complete: bool,
     /// Print turns as plain lines even at a terminal (`--plain`).
     pub plain: bool,
     /// Print steps the live box pruned into scrollback (false: `--no-spill`).
@@ -682,6 +686,25 @@ fn age(d: Duration) -> String {
     }
 }
 
+/// A session as `/resume` lists it and its picker shows it: its age,
+/// short id, prompt count and first prompt.
+fn session_row(f: &Found, o: &dizzi_loop::resume::Outline, now: std::time::SystemTime) -> String {
+    let ago = age(now.duration_since(f.modified).unwrap_or_default());
+    let prompts = match o.prompts {
+        0 => "no prompts".to_string(),
+        1 => "1 prompt".to_string(),
+        n => format!("{n} prompts"),
+    };
+    let first = o.first_prompt.as_deref().map_or(String::new(), |p| {
+        let line = p.lines().next().unwrap_or_default();
+        let short: String = line.chars().take(60).collect();
+        let cut = if line.chars().count() > 60 { "…" } else { "" };
+        format!("  {short:?}{cut}")
+    });
+    let short_id: String = f.id.chars().take(8).collect();
+    format!("{ago:>9}  {short_id}  {prompts:>10}{first}")
+}
+
 /// `/resume` alone: the newest sessions here, numbered, each with its age,
 /// short id, prompt count and first prompt; `total` counts them all.
 fn listing(
@@ -693,23 +716,11 @@ fn listing(
     let mut out =
         String::from("sessions here, newest first; /resume N or an id prefix takes one up:");
     for (i, (f, o)) in rows.iter().enumerate() {
-        let ago = age(now.duration_since(f.modified).unwrap_or_default());
-        let prompts = match o.prompts {
-            0 => "no prompts".to_string(),
-            1 => "1 prompt".to_string(),
-            n => format!("{n} prompts"),
-        };
-        let first = o.first_prompt.as_deref().map_or(String::new(), |p| {
-            let line = p.lines().next().unwrap_or_default();
-            let short: String = line.chars().take(60).collect();
-            let cut = if line.chars().count() > 60 { "…" } else { "" };
-            format!("  {short:?}{cut}")
-        });
-        let short_id: String = f.id.chars().take(8).collect();
         let this = if f.id == current { "  (this one)" } else { "" };
         out.push_str(&format!(
-            "\n  {:>2}  {ago:>9}  {short_id}  {prompts:>10}{first}{this}",
-            i + 1
+            "\n  {:>2}  {}{this}",
+            i + 1,
+            session_row(f, o, now)
         ));
     }
     if total > rows.len() {
@@ -884,18 +895,265 @@ const COMMANDS: [&str; 8] = [
     "/exit",
 ];
 
-/// What the prompt completes: the commands, `/effort`'s levels and
-/// `/theme`'s names.
-fn completions() -> Vec<(String, Vec<String>)> {
+/// What the prompt completes before any choices are gathered: the
+/// commands, `/effort`'s levels and `/theme`'s names. `/model` and
+/// `/resume` take an argument and open a picker of their choices.
+fn completions() -> Vec<MenuCommand> {
     COMMANDS
         .iter()
-        .map(|c| {
-            let args = match *c {
-                "/effort" => Effort::ALL.iter().map(|e| e.as_str().to_string()).collect(),
-                "/theme" => THEMES.iter().map(|t| t.name.to_string()).collect(),
-                _ => Vec::new(),
+        .map(|c| match *c {
+            "/effort" => {
+                MenuCommand::with_words(c, Effort::ALL.iter().map(|e| e.as_str().to_string()))
+            }
+            "/theme" => MenuCommand::with_words(c, THEMES.iter().map(|t| t.name.to_string())),
+            "/model" | "/resume" => MenuCommand {
+                name: c.to_string(),
+                takes_arg: true,
+                picker: true,
+                ..MenuCommand::default()
+            },
+            _ => MenuCommand::bare(c),
+        })
+        .collect()
+}
+
+/// One provider's models for `/model`'s picker: its name with the list, or
+/// why it did not list.
+type Listed = (String, std::result::Result<Vec<String>, String>);
+
+/// `/model`'s choices: `provider:model` for every model listed, sorted,
+/// the one in use (`current`, as `/model` takes it) marked; and a note
+/// naming each provider that did not list.
+fn model_choices(listed: &[Listed], current: &str) -> (Vec<Choice>, Option<String>) {
+    let mut values: Vec<String> = listed
+        .iter()
+        .filter_map(|(name, r)| r.as_ref().ok().map(|m| (name, m)))
+        .flat_map(|(name, models)| models.iter().map(move |m| format!("{name}:{m}")))
+        .collect();
+    values.sort();
+    values.dedup();
+    let choices = values
+        .into_iter()
+        .map(|v| Choice {
+            label: if v == current {
+                format!("{v} (current)")
+            } else {
+                v.clone()
+            },
+            value: v,
+        })
+        .collect();
+    let failed: Vec<String> = listed
+        .iter()
+        .filter_map(|(name, r)| r.as_ref().err().map(|e| format!("{name}: {e}")))
+        .collect();
+    let note = (!failed.is_empty())
+        .then(|| format!("not listed: {} · /providers checks them", failed.join("; ")));
+    (choices, note)
+}
+
+/// `/resume`'s choices: the newest sessions here but `current`, each
+/// picked by its id and shown as `/resume` lists it; and a note for the
+/// older ones not shown. `rows` are newest first, `total` counts them all.
+fn session_choices(
+    rows: &[(Found, dizzi_loop::resume::Outline)],
+    current: &str,
+    total: usize,
+    now: std::time::SystemTime,
+) -> (Vec<Choice>, Option<String>) {
+    let choices = rows
+        .iter()
+        .filter(|(f, _)| f.id != current)
+        .map(|(f, o)| Choice {
+            value: f.id.clone(),
+            label: session_row(f, o, now),
+        })
+        .collect();
+    let note = (total > rows.len()).then(|| {
+        format!(
+            "{} older not shown · /resume <id prefix> takes any",
+            total - rows.len()
+        )
+    });
+    (choices, note)
+}
+
+/// The choices `/model` and `/resume` open on. Models are listed once, in
+/// the background, as the guide lists them; the prompt is never held for
+/// a slow host, and the picker says it is still listing. Sessions are read
+/// again at each refresh (their outlines kept while their files are
+/// unchanged), so one made since is there.
+struct Pools {
+    /// Off with `--no-complete`, the pickers' ablation.
+    on: bool,
+    home: PathBuf,
+    /// What the providers listed; none while the listing runs.
+    listed: Option<Vec<Listed>>,
+    pending: Option<thread::JoinHandle<Vec<Listed>>>,
+    outlines:
+        std::collections::HashMap<PathBuf, (std::time::SystemTime, dizzi_loop::resume::Outline)>,
+    sessions: (Vec<Choice>, Option<String>),
+}
+
+impl Pools {
+    fn new(home: &Path, on: bool) -> Pools {
+        let pending = on.then(|| {
+            let home = home.to_path_buf();
+            thread::spawn(move || list_providers(&home))
+        });
+        Pools {
+            on,
+            home: home.to_path_buf(),
+            listed: None,
+            pending,
+            outlines: Default::default(),
+            sessions: (Vec::new(), None),
+        }
+    }
+
+    /// Takes the listing if it has finished; true if it landed now.
+    fn poll(&mut self) -> bool {
+        if !self.pending.as_ref().is_some_and(|h| h.is_finished()) {
+            return false;
+        }
+        let Some(h) = self.pending.take() else {
+            return false;
+        };
+        self.listed = Some(h.join().unwrap_or_else(|_| {
+            vec![("models".into(), Err("the listing thread panicked".into()))]
+        }));
+        true
+    }
+
+    /// Reads this workspace's sessions again. A read that fails is the
+    /// picker's note, never an empty picker that looks like no sessions.
+    fn reread(&mut self, root: &Path, current: &str) {
+        if !self.on {
+            return;
+        }
+        self.sessions = match self.session_rows(root) {
+            Ok((rows, total)) => {
+                session_choices(&rows, current, total, std::time::SystemTime::now())
+            }
+            Err(e) => (
+                Vec::new(),
+                Some(format!("could not read the sessions: {e:#}")),
+            ),
+        };
+    }
+
+    fn session_rows(
+        &mut self,
+        root: &Path,
+    ) -> Result<(Vec<(Found, dizzi_loop::resume::Outline)>, usize)> {
+        let all = sessions_in(&self.home.join("sessions"), root)?;
+        let mut rows = Vec::new();
+        for f in all.iter().take(LISTED) {
+            let o = match self.outlines.get(&f.path) {
+                Some((m, o)) if *m == f.modified => o.clone(),
+                _ => {
+                    let text = std::fs::read_to_string(&f.path)
+                        .with_context(|| format!("read {}", f.path.display()))?;
+                    let o = dizzi_loop::resume::outline(&text);
+                    self.outlines
+                        .insert(f.path.clone(), (f.modified, o.clone()));
+                    o
+                }
             };
-            (c.to_string(), args)
+            rows.push((f.clone(), o));
+        }
+        Ok((rows, all.len()))
+    }
+
+    /// The commands with what has been gathered; `current` is the model
+    /// in use, as `/model` takes it.
+    fn commands(&self, current: &str) -> Vec<MenuCommand> {
+        let mut commands = completions();
+        if !self.on {
+            return commands;
+        }
+        for c in &mut commands {
+            match c.name.as_str() {
+                "/model" => match &self.listed {
+                    Some(l) => (c.choices, c.note) = model_choices(l, current),
+                    None => c.note = Some("listing your providers' models ...".into()),
+                },
+                "/resume" => (c.choices, c.note) = self.sessions.clone(),
+                _ => {}
+            }
+        }
+        commands
+    }
+}
+
+/// The model in use, as `/model` takes it.
+fn current_model(agent: &Agent) -> String {
+    format!(
+        "{}:{}",
+        agent.settings.provider.name(),
+        agent.settings.model
+    )
+}
+
+/// Sets the prompt's commands from the pools, with the sessions read
+/// again and any listing that has landed.
+fn refresh_menus(
+    t: &mut crate::prompt::Terminal,
+    pools: &mut Pools,
+    agent: &Agent,
+) -> std::io::Result<()> {
+    pools.poll();
+    pools.reread(&agent.workspace.root, &agent.session_id);
+    t.commands(pools.commands(&current_model(agent)))
+}
+
+/// Each set-up provider's models, one thread a provider, as the guide
+/// checks them. Ollama is asked without a table too, as the guide asks
+/// it; one that is not running is left out rather than reported, since
+/// nothing was set up to fail.
+fn list_providers(home: &Path) -> Vec<Listed> {
+    let fail = |e: anyhow::Error| vec![("providers".to_string(), Err(format!("{e:#}")))];
+    let found = match dizzi_loop::providers::found(home, dizzi_loop::anthropic::env_key().is_some())
+    {
+        Ok(f) => f,
+        Err(e) => return fail(e),
+    };
+    let list = match dizzi_loop::setup::configured(
+        &found,
+        &dizzi_loop::anthropic::base_url(),
+        &tilde(home),
+    ) {
+        Ok(l) => l,
+        Err(e) => return fail(e),
+    };
+    let joins: Vec<_> = list
+        .into_iter()
+        .filter(|c| c.set_up || c.target.name == dizzi_loop::providers::OLLAMA)
+        .map(|c| {
+            let home = home.to_path_buf();
+            thread::spawn(move || -> Option<Listed> {
+                let name = c.target.name.clone();
+                let key = if c.env_key {
+                    dizzi_loop::anthropic::env_key()
+                } else {
+                    match dizzi_loop::providers::read_key(&home, &name) {
+                        Ok(k) => k,
+                        Err(e) => return Some((name, Err(format!("{e:#}")))),
+                    }
+                };
+                match dizzi_loop::providers::list_models(&c.target, key.as_deref()) {
+                    Err(_) if !c.set_up => None,
+                    r => Some((name, r)),
+                }
+            })
+        })
+        .collect();
+    joins
+        .into_iter()
+        .filter_map(|j| {
+            j.join().unwrap_or_else(|_| {
+                Some(("models".into(), Err("a listing thread panicked".into())))
+            })
         })
         .collect()
 }
@@ -1450,7 +1708,6 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     let mut term = std::io::stdin().is_terminal().then(|| {
         let mut t = crate::prompt::Terminal::default();
         t.label = label(&agent, &screen);
-        t.commands(completions());
         if screen.focus.is_some() {
             t.face = Face::Idle.glyph();
             t.paint = paint;
@@ -1483,6 +1740,13 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     let mut current_theme = theme;
     let mut prompted = false;
     let mut last_idle_interrupt: Option<Instant> = None;
+    // The pickers' choices, gathered only at a terminal: refreshed after
+    // anything that changes them (a turn, a new or resumed session, a
+    // switch), and as soon as the providers' listing lands.
+    let mut pools = Pools::new(home, args.complete && term.is_some());
+    if let Some(t) = term.as_mut() {
+        refresh_menus(t, &mut pools, &agent)?;
+    }
     loop {
         let input = match term.as_mut() {
             Some(t) => {
@@ -1499,7 +1763,12 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
                         Read::Eof => Input::Eof,
                         Read::Interrupt => Input::Interrupt,
                         Read::Idle if idle_interrupt() => Input::Interrupt,
-                        Read::Idle => continue,
+                        Read::Idle => {
+                            if pools.poll() {
+                                t.commands(pools.commands(&current_model(&agent)))?;
+                            }
+                            continue;
+                        }
                     },
                 }
             }
@@ -1539,8 +1808,11 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
                         "dizzi: could not start a new session, so this one goes on: {e:#}"
                     ),
                 }
-                if let Some(t) = term.as_mut().filter(|t| !t.face.is_empty()) {
-                    t.face = Face::Idle.glyph();
+                if let Some(t) = term.as_mut() {
+                    if !t.face.is_empty() {
+                        t.face = Face::Idle.glyph();
+                    }
+                    refresh_menus(t, &mut pools, &agent)?;
                 }
                 continue;
             }
@@ -1560,6 +1832,7 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
                     if !t.face.is_empty() {
                         t.face = Face::Idle.glyph();
                     }
+                    refresh_menus(t, &mut pools, &agent)?;
                 }
                 continue;
             }
@@ -1602,6 +1875,7 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
                             Err(e) => eprintln!("dizzi: {e:#}"),
                         }
                         t.label = label(&agent, &screen);
+                        refresh_menus(t, &mut pools, &agent)?;
                     }
                 }
                 continue;
@@ -1618,6 +1892,7 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
                 }
                 if let Some(t) = term.as_mut() {
                     t.label = label(&agent, &screen);
+                    refresh_menus(t, &mut pools, &agent)?;
                 }
                 continue;
             }
@@ -1647,6 +1922,9 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
                 continue;
             }
         };
+        if let Some(t) = term.as_mut() {
+            refresh_menus(t, &mut pools, &agent)?;
+        }
         // An interrupted turn is the human steering, not one to review.
         if args.review && end.stop_reason != "interrupted" {
             let harness = agent.harness();
@@ -1992,6 +2270,76 @@ mod tests {
         assert_eq!(newest_session(dir.path(), Path::new("/w")).unwrap(), "b");
         assert!(newest_session(dir.path(), Path::new("/none")).is_err());
         assert!(newest_session(&dir.path().join("missing"), Path::new("/w")).is_err());
+    }
+
+    #[test]
+    fn model_choices_are_every_listed_model_with_the_current_marked_and_failures_noted() {
+        let listed: Vec<Listed> = vec![
+            ("ollama".into(), Ok(vec!["qwen3:4b".into()])),
+            (
+                "anthropic".into(),
+                Ok(vec!["claude-b".into(), "claude-a".into()]),
+            ),
+            ("openai".into(), Err("refused the key: 401".into())),
+        ];
+        let (c, note) = model_choices(&listed, "anthropic:claude-b");
+        let values: Vec<&str> = c.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(
+            values,
+            [
+                "anthropic:claude-a",
+                "anthropic:claude-b",
+                "ollama:qwen3:4b"
+            ]
+        );
+        assert_eq!(c[1].label, "anthropic:claude-b (current)");
+        assert_eq!(c[0].label, "anthropic:claude-a");
+        let note = note.unwrap();
+        assert!(note.contains("openai: refused the key: 401"), "{note}");
+        // Every value is one /model takes.
+        for v in values {
+            assert!(parse_model(v).is_ok(), "{v}");
+        }
+        assert_eq!(model_choices(&[], "x:y"), (Vec::new(), None));
+    }
+
+    #[test]
+    fn session_choices_pick_by_id_show_the_listing_row_and_skip_this_session() {
+        let now = std::time::SystemTime::now();
+        let outline = |n: usize, p: &str| dizzi_loop::resume::Outline {
+            prompts: n,
+            first_prompt: Some(p.into()),
+        };
+        let rows = vec![
+            (
+                found("aaaa1111-new", 120, now),
+                outline(3, "fix the parser"),
+            ),
+            (found("bbbb2222-here", 60, now), outline(1, "this one")),
+            (
+                found("cccc3333-old", 3 * 86400, now),
+                outline(1, "add a test"),
+            ),
+        ];
+        let (c, note) = session_choices(&rows, "bbbb2222-here", 3, now);
+        let values: Vec<&str> = c.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(values, ["aaaa1111-new", "cccc3333-old"]);
+        assert_eq!(
+            c[0].label,
+            "   2m ago  aaaa1111   3 prompts  \"fix the parser\""
+        );
+        assert!(
+            c[1].label.starts_with("   3d ago  cccc3333"),
+            "{}",
+            c[1].label
+        );
+        assert_eq!(note, None);
+        // Older sessions than the rows are said, not dropped silently.
+        let (_, note) = session_choices(&rows, "z", 15, now);
+        assert_eq!(
+            note.as_deref(),
+            Some("12 older not shown · /resume <id prefix> takes any")
+        );
     }
 
     fn found(id: &str, secs_ago: u64, now: std::time::SystemTime) -> Found {

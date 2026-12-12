@@ -145,6 +145,11 @@ enum Cmd {
         /// ablation). A session resumes with the MCP tools it started with.
         #[arg(long)]
         no_mcp: bool,
+        /// Do not fill the /model and /resume menus from the providers and
+        /// the sessions (the completion pools' ablation): the commands and
+        /// their static arguments (/effort, /theme) still complete.
+        #[arg(long)]
+        no_complete: bool,
         /// Print each turn as plain lines even at a terminal, instead of
         /// the live box that collapses to one line when the turn ends.
         #[arg(long)]
@@ -477,6 +482,7 @@ fn main() -> ExitCode {
             no_nap,
             no_web,
             no_mcp,
+            no_complete,
             no_spill,
             ui,
             plain,
@@ -499,6 +505,7 @@ fn main() -> ExitCode {
             nap_at: (!no_nap).then_some(nap_at),
             web: !no_web,
             mcp: !no_mcp && !read_only,
+            complete: !no_complete,
             spill: !no_spill,
             ui,
             plain,
