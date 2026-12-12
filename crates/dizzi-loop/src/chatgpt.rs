@@ -252,6 +252,28 @@ pub fn check_claims(c: &Value, client_id: &str, nonce: &str, now: u64) -> Result
     Ok(())
 }
 
+/// What a sign-in that came back as `subject` means for the saved record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Returning {
+    /// The registered account: reuse its registration.
+    Same,
+    /// Another account while the saved one is still signed in.
+    SignOutFirst,
+    /// Another account after signing out: the old registration belongs to
+    /// the old account, so this one is registered anew.
+    Another,
+}
+
+pub fn returning(saved: &Credentials, subject: &str) -> Returning {
+    if saved.subject == subject {
+        Returning::Same
+    } else if saved.refresh_token.is_some() {
+        Returning::SignOutFirst
+    } else {
+        Returning::Another
+    }
+}
+
 pub fn key_path(home: &Path) -> PathBuf {
     home.join(KEY_FILE)
 }
@@ -397,7 +419,18 @@ pub fn sign_in(home: &Path, show: &mut dyn FnMut(&str)) -> Result<Credentials> {
 }
 
 pub fn sign_in_with(home: &Path, e: &Endpoints, show: &mut dyn FnMut(&str)) -> Result<Credentials> {
-    let saved = load(home)?;
+    sign_in_from(home, e, show, load(home)?, true)
+}
+
+/// One sign-in from `saved`. `again` allows one more, as a new
+/// registration, when another account comes back after a sign-out.
+fn sign_in_from(
+    home: &Path,
+    e: &Endpoints,
+    show: &mut dyn FnMut(&str),
+    saved: Option<Credentials>,
+    again: bool,
+) -> Result<Credentials> {
     let host = host_id(home)?;
     let listener = TcpListener::bind(("127.0.0.1", PORT))
         .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))
@@ -450,11 +483,28 @@ pub fn sign_in_with(home: &Path, e: &Endpoints, show: &mut dyn FnMut(&str)) -> R
     let at = now();
     check_claims(&claims, &client_id, &nonce, at)?;
     let subject = claims["sub"].as_str().unwrap_or_default().to_string();
-    if let Some(s) = saved.as_ref().filter(|s| s.subject != subject) {
-        bail!(
-            "this is a different ChatGPT account than the one dizzi is registered with ({}); sign out of it first in `dizzi providers`",
-            s.email.as_deref().unwrap_or("another account")
-        );
+    if let Some(s) = &saved {
+        match returning(s, &subject) {
+            Returning::Same => {}
+            Returning::SignOutFirst => bail!(
+                "dizzi is signed in as another ChatGPT account ({}); remove ChatGPT plan in `dizzi providers` to sign out of it first",
+                s.email.as_deref().unwrap_or("its email is not known")
+            ),
+            Returning::Another if again => {
+                // Forget the old account's registration first, so even a
+                // failure below leaves the next try registering anew.
+                remove_record(home)?;
+                if let Some(rt) = t["refresh_token"].as_str() {
+                    revoke(&agent, e, rt, &client_id).map_err(|err| {
+                        anyhow!("that was another ChatGPT account, and its sign-in on dizzi's old registration could not be cancelled ({err:#}); disconnect dizzi in ChatGPT Settings > Security and login > Sign in with ChatGPT, then sign in again")
+                    })?;
+                }
+                return sign_in_from(home, e, show, None, false);
+            }
+            Returning::Another => {
+                bail!("the sign-in came back as yet another ChatGPT account; not using it")
+            }
+        }
     }
     let mut c = Credentials {
         email: claims["email"].as_str().map(str::to_string),
@@ -487,14 +537,10 @@ pub fn sign_out_with(home: &Path, e: &Endpoints) -> Result<Option<String>> {
         None => None,
         Some(rt) => {
             let agent = ureq::AgentBuilder::new().timeout(TIMEOUT).build();
-            match agent.post(&e.revoke).send_form(&[
-                ("token", rt.as_str()),
-                ("token_type_hint", "refresh_token"),
-                ("client_id", &c.client_id),
-            ]) {
-                Ok(_) => None,
+            match revoke(&agent, e, rt, &c.client_id) {
+                Ok(()) => None,
                 Err(err) => Some(format!(
-                    "signed out here, but OpenAI did not confirm it ({err}); to be sure, disconnect dizzi in ChatGPT Settings > Security and login > Sign in with ChatGPT"
+                    "signed out here, but OpenAI did not confirm it ({err:#}); to be sure, disconnect dizzi in ChatGPT Settings > Security and login > Sign in with ChatGPT"
                 )),
             }
         }
@@ -507,10 +553,61 @@ pub fn sign_out_with(home: &Path, e: &Endpoints) -> Result<Option<String>> {
     Ok(note)
 }
 
+/// Revokes a refresh token issued to `client_id`.
+fn revoke(agent: &ureq::Agent, e: &Endpoints, refresh_token: &str, client_id: &str) -> Result<()> {
+    agent
+        .post(&e.revoke)
+        .send_form(&[
+            ("token", refresh_token),
+            ("token_type_hint", "refresh_token"),
+            ("client_id", client_id),
+        ])
+        .with_context(|| format!("revoke at {}", e.revoke))?;
+    Ok(())
+}
+
+/// Deletes the saved record (the registration with it). Already gone is
+/// not an error.
+fn remove_record(home: &Path) -> Result<()> {
+    let p = key_path(home);
+    match std::fs::remove_file(&p) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("delete {}", p.display())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn after_signing_out_another_account_is_registered_anew() {
+        let a = Credentials {
+            subject: "user-a".into(),
+            client_id: "oaiapp_a".into(),
+            refresh_token: Some(format!("r-{}", 1)),
+            ..Credentials::default()
+        };
+        assert_eq!(returning(&a, "user-a"), Returning::Same);
+        assert_eq!(returning(&a, "user-b"), Returning::SignOutFirst);
+        let signed_out = Credentials {
+            refresh_token: None,
+            ..a.clone()
+        };
+        assert_eq!(returning(&signed_out, "user-b"), Returning::Another);
+        assert_eq!(
+            returning(&signed_out, "user-a"),
+            Returning::Same,
+            "the same account keeps its registration"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), &signed_out).unwrap();
+        remove_record(dir.path()).unwrap();
+        assert_eq!(load(dir.path()).unwrap(), None);
+        remove_record(dir.path()).unwrap();
+    }
 
     fn q(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
