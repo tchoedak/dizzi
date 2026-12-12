@@ -354,6 +354,24 @@ fn changed_settings(
     out
 }
 
+/// A note under the receipt: `!` in the gutter, the text wrapped at spaces
+/// past it, so the terminal never breaks a word.
+fn note_rows(note: &str, width: usize) -> Vec<Line> {
+    const GUTTER: usize = 7;
+    let text = crate::focus::wrap(note, width.saturating_sub(GUTTER + 1));
+    text.lines()
+        .enumerate()
+        .map(|(i, row)| {
+            let mark = if i == 0 { "!" } else { " " };
+            Line::new()
+                .push(Style::Plain, "  ")
+                .push(Style::Yellow, mark)
+                .push(Style::Plain, "    ")
+                .push(Style::Dim, row)
+        })
+        .collect()
+}
+
 /// What the gutter view prints after a turn: the answer only if it did
 /// not stream (a provider that sends it whole), then the receipt, dizzi's
 /// notes and the gate's line, past the gutter.
@@ -392,13 +410,7 @@ fn gutter_end(
         width.saturating_sub(1),
     ));
     for n in fin.notes.iter().filter(|n| *n != "dizzi: interrupted") {
-        lines.push(
-            Line::new()
-                .push(Style::Plain, "  ")
-                .push(Style::Yellow, "!")
-                .push(Style::Plain, "    ")
-                .push(Style::Dim, n.as_str()),
-        );
+        lines.extend(note_rows(n, width));
     }
     if let Some(g) = gate_line(&agent.gate.stats) {
         lines.push(
@@ -2355,6 +2367,28 @@ mod tests {
         );
         assert!(pick_theme("neon", cur).is_err());
         assert_eq!(command("/theme ink"), Some(("/theme", "ink")));
+    }
+
+    #[test]
+    fn a_long_note_wraps_at_spaces_under_its_mark() {
+        let note = "dizzi failover: skipped openai:gpt-b would move this free session onto metered billing";
+        let rows: Vec<String> = note_rows(note, 40).iter().map(|l| l.render(None)).collect();
+        assert!(rows.len() > 1, "{rows:?}");
+        assert!(rows[0].starts_with("  !    dizzi failover:"), "{rows:?}");
+        for r in &rows[1..] {
+            assert!(r.starts_with("       ") && !r.trim().is_empty(), "{rows:?}");
+        }
+        for r in &rows {
+            assert!(r.chars().count() <= 40, "{r:?} is wider than 40");
+        }
+        // Every word whole: the rows joined give the note back.
+        let joined: Vec<&str> = rows
+            .iter()
+            .flat_map(|r| r.split_whitespace())
+            .skip(1)
+            .collect();
+        assert_eq!(joined.join(" "), note);
+        assert_eq!(note_rows("short", 40).len(), 1);
     }
 
     #[test]

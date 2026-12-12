@@ -677,7 +677,7 @@ impl Agent {
         loop {
             match self.ask(tools) {
                 Err(e) if e.is::<Exhausted>() => match self.fail_over() {
-                    Ok(said) => self.say(&said),
+                    Ok(said) => said.iter().for_each(|l| self.say(l)),
                     Err(why) => return Err(e.context(why)),
                 },
                 r => return r,
@@ -686,8 +686,9 @@ impl Agent {
     }
 
     /// Switches to the first fallback that passes every check, recorded with
-    /// its reason. Returns what to tell the human, or why none was taken.
-    fn fail_over(&mut self) -> std::result::Result<String, String> {
+    /// its reason. Returns the lines to tell the human, or why none was
+    /// taken.
+    fn fail_over(&mut self) -> std::result::Result<Vec<String>, String> {
         let Some(mut f) = self.failover.take() else {
             return Err("failover is off for this session (--no-failover)".into());
         };
@@ -696,7 +697,7 @@ impl Agent {
         r
     }
 
-    fn fail_over_with(&mut self, f: &mut Failover) -> std::result::Result<String, String> {
+    fn fail_over_with(&mut self, f: &mut Failover) -> std::result::Result<Vec<String>, String> {
         let chain = (f.chain)().map_err(|e| format!("no failover: {e:#}"))?;
         if chain.is_empty() {
             return Err(NO_FALLBACKS.into());
@@ -758,12 +759,11 @@ impl Agent {
         let reason = format!("failover: {old} ran out of usage");
         self.switch_for(model, settings, Some(&reason))
             .map_err(|e| format!("could not switch to {new}: {e:#}"))?;
-        let mut said = format!(
-            "dizzi failover: {old} ran out of usage; now {new} (fallback {} in /failover); the session stays on it, /model switches back",
-            i + 1
-        );
+        let mut said = vec![format!(
+            "dizzi failover: {old} ran out of usage; now on {new} (/model switches back)"
+        )];
         if !skipped.is_empty() {
-            said.push_str(&format!(" · skipped: {}", skipped.join("; ")));
+            said.push(format!("dizzi failover: skipped {}", skipped.join("; ")));
         }
         Ok(said)
     }
