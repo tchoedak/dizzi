@@ -143,9 +143,13 @@ enum ModelItem {
 /// Model rows shown at once; the rest scroll, and typing filters them.
 pub const WINDOW: usize = 8;
 
-const PICK: [(&str, &str); 4] = [
+const PICK: [(&str, &str); 5] = [
     ("Anthropic", "Claude · API key · billed per token"),
     ("OpenAI", "GPT · API key · billed per token"),
+    (
+        "ChatGPT plan",
+        "GPT · sign in with ChatGPT · uses your ChatGPT plan, not per token",
+    ),
     ("Ollama", "models on this machine · free · no key"),
     (
         "Another host",
@@ -300,7 +304,8 @@ impl Guide {
 
     /// Starts on `t`: the key if it takes one, else straight to the check.
     fn begin(&mut self, t: Target, back: (Step, usize)) -> Effect {
-        let keyless = t.key == KeyNeed::None;
+        // A sign-in has no key to type: the check opens the browser.
+        let keyless = matches!(t.key, KeyNeed::None | KeyNeed::SignIn);
         self.target = Some(t);
         self.back = back;
         self.go(Step::Key, 0);
@@ -386,7 +391,8 @@ impl Guide {
                 Key::Enter => match self.at {
                     0 => self.begin(Target::anthropic(&self.cx.anthropic_url), (Step::Pick, 0)),
                     1 => self.begin(Target::openai(), (Step::Pick, 1)),
-                    2 => self.begin(Target::ollama(), (Step::Pick, 2)),
+                    2 => self.begin(Target::chatgpt(), (Step::Pick, 2)),
+                    3 => self.begin(Target::ollama(), (Step::Pick, 3)),
                     _ => {
                         self.go(Step::Host, 0);
                         Effect::None
@@ -1206,6 +1212,7 @@ pub fn price_label(p: &Pricing) -> String {
     };
     match p {
         Pricing::Free => "free".into(),
+        Pricing::Plan => "ChatGPT plan".into(),
         Pricing::Unknown => "price unknown".into(),
         Pricing::PerMillion(p) => per_million(p.input, p.output),
         Pricing::Anthropic(m) => {
@@ -1358,8 +1365,23 @@ mod tests {
     }
 
     #[test]
+    fn the_chatgpt_plan_signs_in_without_asking_for_a_key() {
+        let mut g = Guide::new(Mode::FirstRun, cx(), Vec::new());
+        g.key(Key::Down);
+        g.key(Key::Down);
+        let Effect::Check { target, key } = g.key(Key::Enter) else {
+            panic!("no check")
+        };
+        assert_eq!((target.name.as_str(), key), ("chatgpt", None));
+        assert_eq!(target.key, KeyNeed::SignIn);
+        g.checked(Ok(ready(&["gpt-x"], &[])));
+        assert!(text(&g).contains("gpt-x"), "the plan's models are offered");
+    }
+
+    #[test]
     fn ollama_needs_no_key_and_a_server_that_is_down_is_looked_for_again() {
         let mut g = Guide::new(Mode::FirstRun, cx(), Vec::new());
+        g.key(Key::Down);
         g.key(Key::Down);
         g.key(Key::Down);
         let Effect::Check { target, key } = g.key(Key::Enter) else {
@@ -1649,6 +1671,7 @@ mod tests {
             "price unknown"
         );
         assert_eq!(price_label(&Pricing::Free), "free");
+        assert_eq!(price_label(&Pricing::Plan), "ChatGPT plan");
         assert_eq!(price_label(&Pricing::Unknown), "price unknown");
     }
 }

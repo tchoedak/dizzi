@@ -171,7 +171,7 @@ The tool list is part of every request, and changing it would drop the session's
 
 ## Cost
 
-`dizzi run` uses an Anthropic API key (`ANTHROPIC_API_KEY`, or the one the setup guide saved) and is billed per token. It cannot run on a Claude subscription the way Claude Code does. At list price, Claude Opus 5.5 is $4 per million input tokens, $20 per million output and $0.20 per million cache reads. A coding turn is mostly cached history, so the cost line's cache-read count is the number to watch.
+`dizzi run` uses an Anthropic API key (`ANTHROPIC_API_KEY`, or the one the setup guide saved) and is billed per token. It cannot run on a Claude subscription the way Claude Code does. It can run on a ChatGPT plan: sign in from `dizzi providers` (ChatGPT plan) and pick a `chatgpt:` model, which the cost line shows as "ChatGPT plan" (docs/subscriptions.md). At list price, Claude Opus 5.5 is $4 per million input tokens, $20 per million output and $0.20 per million cache reads. A coding turn is mostly cached history, so the cost line's cache-read count is the number to watch.
 
 ## How it is judged
 

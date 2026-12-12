@@ -98,6 +98,9 @@ pub fn manage(
 /// The key to check `c` with: Anthropic's from the environment where it is
 /// set, else the provider's key file.
 fn key_for(home: &Path, c: &Configured) -> Result<Option<String>> {
+    if c.target.key == setup::KeyNeed::SignIn {
+        return dizzi_loop::chatgpt::access_token(home).map(Some);
+    }
     if c.env_key {
         return Ok(anthropic::env_key());
     }
@@ -329,6 +332,26 @@ struct Pending {
     rx: mpsc::Receiver<std::result::Result<Vec<String>, String>>,
     target: Target,
     key: Option<String>,
+    /// A sign-in's URL, once it has opened the browser.
+    url: Option<mpsc::Receiver<String>>,
+}
+
+/// The ChatGPT plan's check: signs in through the browser unless already
+/// signed in (sending the URL on `url`), then lists the plan's models.
+fn sign_in_models(
+    home: &Path,
+    t: &Target,
+    url: &mpsc::Sender<String>,
+) -> std::result::Result<Vec<String>, String> {
+    let say = |e: anyhow::Error| format!("{e:#}");
+    if !dizzi_loop::chatgpt::ready(home).map_err(say)? {
+        dizzi_loop::chatgpt::sign_in(home, &mut |u| {
+            let _ = url.send(u.to_string());
+        })
+        .map_err(say)?;
+    }
+    let token = dizzi_loop::chatgpt::access_token(home).map_err(say)?;
+    providers::list_models(t, Some(&token))
 }
 
 /// What a frame showed: its lines, its cursor and the width it was drawn at.
@@ -354,8 +377,15 @@ pub fn run(mut g: Guide, home: &Path, paint: Option<Palette>) -> Result<Option<P
             shown = Some(now);
         }
         if let Some(p) = &pending {
+            if let Some(u) = p.url.as_ref().and_then(|u| u.try_recv().ok()) {
+                g.busy = Some(format!(
+                    "Continue with ChatGPT in your browser. If it did not open, go to {u}"
+                ));
+                continue;
+            }
             match p.rx.try_recv() {
                 Ok(r) => {
+                    g.busy = None;
                     let p = pending.take().expect("a pending check");
                     let r = r.and_then(|models| {
                         ready(home, &p.target, p.key.as_deref(), models)
@@ -367,6 +397,7 @@ pub fn run(mut g: Guide, home: &Path, paint: Option<Palette>) -> Result<Option<P
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     pending = None;
+                    g.busy = None;
                     g.checked(Err("the check stopped without an answer".into()));
                     continue;
                 }
@@ -385,6 +416,7 @@ pub fn run(mut g: Guide, home: &Path, paint: Option<Palette>) -> Result<Option<P
         if pending.is_some() && !g.checking() {
             // Stopped: the thread's answer is dropped with the channel.
             pending = None;
+            g.busy = None;
         }
         loop {
             effect = match effect {
@@ -392,10 +424,25 @@ pub fn run(mut g: Guide, home: &Path, paint: Option<Palette>) -> Result<Option<P
                 Effect::Check { target, key } => {
                     let (tx, rx) = mpsc::channel();
                     let (t, k) = (target.clone(), key.clone());
-                    thread::spawn(move || {
-                        let _ = tx.send(providers::list_models(&t, k.as_deref()));
+                    let url = if t.key == setup::KeyNeed::SignIn {
+                        let (utx, urx) = mpsc::channel();
+                        let h = home.to_path_buf();
+                        thread::spawn(move || {
+                            let _ = tx.send(sign_in_models(&h, &t, &utx));
+                        });
+                        Some(urx)
+                    } else {
+                        thread::spawn(move || {
+                            let _ = tx.send(providers::list_models(&t, k.as_deref()));
+                        });
+                        None
+                    };
+                    pending = Some(Pending {
+                        rx,
+                        target,
+                        key,
+                        url,
                     });
-                    pending = Some(Pending { rx, target, key });
                     break;
                 }
                 Effect::Remove { name, removal } => {

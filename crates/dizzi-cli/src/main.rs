@@ -80,8 +80,8 @@ enum Cmd {
     /// Dizzi's own agent loop (Phase 2 tracer bullet): a REPL in the
     /// current repo, or one prompt with -p. Calls the Messages API with
     /// ANTHROPIC_API_KEY, billed per token, or with --model provider:model
-    /// OpenAI's Responses API or a Chat Completions host such as a local
-    /// Ollama.
+    /// OpenAI's Responses API (with an API key, or on a ChatGPT plan) or a
+    /// Chat Completions host such as a local Ollama.
     Run {
         /// Run this one prompt, then exit.
         #[arg(short = 'p', long)]
@@ -93,8 +93,9 @@ enum Cmd {
         #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "SESSION")]
         resume: Option<String>,
         /// provider:model, or a bare Anthropic model name. Providers:
-        /// anthropic, openai (key in ~/.dizzi/openai-key), ollama, and
-        /// Chat Completions hosts in ~/.dizzi/providers.toml. [default: claude-opus-5-5]
+        /// anthropic, openai (key in ~/.dizzi/openai-key), chatgpt (a ChatGPT
+        /// plan; sign in with `dizzi providers`), ollama, and Chat Completions
+        /// hosts in ~/.dizzi/providers.toml. [default: claude-opus-5-5]
         #[arg(long)]
         model: Option<String>,
         /// low, medium, high, xhigh or max. [default: high]
