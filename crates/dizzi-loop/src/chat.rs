@@ -358,6 +358,7 @@ impl Model for Chat {
             headers: &self.headers,
             body: &body(req, effort)?,
             what: &self.name,
+            explain: None,
         };
         http::stream(&post, stop, on, &|| Box::new(Events::default()))
     }

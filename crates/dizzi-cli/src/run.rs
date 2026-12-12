@@ -454,10 +454,14 @@ fn k(n: u64) -> String {
 fn dollars(u: &Usage, p: &Pricing) -> String {
     match p.dollars(u) {
         Some(d) => format!("~${d:.2}"),
+        None if *p == Pricing::Plan => PLAN.into(),
         None if u.unreported => "tokens unreported".into(),
         None => "price unknown".into(),
     }
 }
+
+/// What a model on a ChatGPT plan costs, as shown: the plan, not dollars.
+const PLAN: &str = "ChatGPT plan";
 
 /// Which instruction files the system prompt holds, so a missing or cut
 /// one is seen at startup, not discovered from the model's behavior.
@@ -499,8 +503,14 @@ fn searches(u: &Usage) -> String {
 /// model never makes the rest look free or unknown.
 pub fn session_dollars(spent: &[Spent], price: &dyn Fn(&Provider, &str) -> Pricing) -> String {
     let (mut sum, mut priced, mut unknown, mut unreported) = (0.0, 0, false, false);
+    let mut plan = false;
     for s in spent {
-        match price(&s.provider, &s.model).dollars(&s.usage) {
+        let p = price(&s.provider, &s.model);
+        if p == Pricing::Plan {
+            plan = true;
+            continue;
+        }
+        match p.dollars(&s.usage) {
             Some(d) => {
                 sum += d;
                 priced += 1;
@@ -509,11 +519,18 @@ pub fn session_dollars(spent: &[Spent], price: &dyn Fn(&Provider, &str) -> Prici
             None => unknown = true,
         }
     }
-    match (priced, unknown || unreported) {
+    let shown = match (priced, unknown || unreported) {
+        // Only the plan: nothing billed per token.
+        (0, false) if plan => return PLAN.into(),
         (_, false) => format!("~${sum:.2}"),
         (0, true) if unknown => "price unknown".into(),
         (0, true) => "tokens unreported".into(),
         (_, true) => format!("~${sum:.2}+?"),
+    };
+    if plan {
+        format!("{shown} + {PLAN}")
+    } else {
+        shown
     }
 }
 
@@ -825,6 +842,18 @@ pub(crate) fn build_model(home: &Path, provider: &Provider) -> Result<Arc<dyn Mo
             home,
             dizzi_loop::providers::OPENAI,
         )?)),
+        Provider::ChatGPT => {
+            // Fails now, not at the first request, when nothing is signed in.
+            if !dizzi_loop::chatgpt::ready(home)? {
+                anyhow::bail!(
+                    "not signed in to ChatGPT: run `dizzi providers` and choose ChatGPT plan"
+                );
+            }
+            let home = home.to_path_buf();
+            Arc::new(Responses::plan(Box::new(move || {
+                dizzi_loop::chatgpt::access_token(&home)
+            })))
+        }
         Provider::Chat(name) => Arc::new(Chat::new(name, dizzi_loop::providers::load(home, name)?)),
     })
 }
@@ -1967,6 +1996,32 @@ mod tests {
             web_searches: 0,
             unreported: false,
         };
+        assert_eq!(dollars(&u, &Pricing::Plan), "ChatGPT plan");
+        let spent = |p: Provider| Spent {
+            provider: p,
+            model: "m".into(),
+            usage: Usage {
+                input: 1_000_000,
+                ..Usage::default()
+            },
+        };
+        let price = |p: &Provider, m: &str| match p {
+            Provider::ChatGPT => Pricing::Plan,
+            _ => Pricing::Anthropic(m.into()),
+        };
+        assert_eq!(
+            session_dollars(&[spent(Provider::ChatGPT)], &price),
+            "ChatGPT plan",
+            "never $0.00 and never unknown"
+        );
+        let opus = Spent {
+            model: "claude-opus-5-5".into(),
+            ..spent(Provider::Anthropic)
+        };
+        assert_eq!(
+            session_dollars(&[opus, spent(Provider::ChatGPT)], &price),
+            "~$4.00 + ChatGPT plan"
+        );
         let line = cost_line(&u, &Pricing::Anthropic("claude-opus-5-5".into()), "~$0.01");
         assert!(
             line.starts_with("[turn: in 1.5k (cache read 12.0k, written 0) out 200 · ~$0.01"),

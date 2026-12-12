@@ -1,6 +1,6 @@
 # Running dizzi on a Claude or ChatGPT plan
 
-Status: proposed, nothing built. Terms read 2026-12-12 (sources at the end).
+Status: the ChatGPT plan provider is built (`crates/dizzi-loop/src/chatgpt.rs`; sign in from `dizzi providers`, then `--model chatgpt:<model>`). It has not yet run against OpenAI itself: see "Open questions". Terms read 2026-12-12 (sources at the end).
 
 The question: can `dizzi run` use a Claude subscription or a ChatGPT (Codex) plan instead of per-token API keys?
 
@@ -9,7 +9,7 @@ The question: can `dizzi run` use a Claude subscription or a ChatGPT (Codex) pla
 | Plan | dizzi's own loop (`dizzi run`) | dizzi inside the vendor's harness |
 | --- | --- | --- |
 | Claude (Pro, Max, Team, Enterprise) | **No.** Anthropic does not allow it. | **Yes, already built:** dizzid's hooks in Claude Code (`docs/hooks.md`). |
-| ChatGPT (Go, Plus, Pro, Business) | **Yes, sanctioned** (preview): "Sign in with ChatGPT" with plan usage for open-source clients. Needs its own sign-in; not built. | **Yes, already built:** dizzid's hooks in Codex. |
+| ChatGPT (Go, Plus, Pro, Business) | **Yes, sanctioned** (preview): "Sign in with ChatGPT" with plan usage for open-source clients. Built: `dizzi providers` → ChatGPT plan. | **Yes, already built:** dizzid's hooks in Codex. |
 
 ## Claude: use the hooks, do not build a provider
 
@@ -75,7 +75,7 @@ The provider is chosen by `--model`, not a mechanism, so it needs no ablation fl
 
 ## Open questions
 
-1. The wire format for tools in namespaces, and whether top-level `tools` is refused (Responses API reference, then one live request).
+1. The wire format for tools in namespaces, and whether top-level `tools` is refused (Responses API reference, then one live request). Until then dizzi sends its tools top-level, as on the API key route; a refusal comes back as `subscription_sharing_unsupported_capability` naming the field, and is not retried.
 2. Whether dizzid's own sessions (review, sleep) may use the plan, or stay on API keys. Plan usage is "ordinary, individual usage"; background review is a judgment call for the human.
 
 ## Sources

@@ -84,6 +84,9 @@ pub fn parse(text: &str) -> Result<BTreeMap<String, Entry>> {
             Provider::Anthropic => {
                 bail!("[{name}] is not configured here: the Anthropic key is ANTHROPIC_API_KEY or ~/.dizzi/anthropic-key")
             }
+            Provider::ChatGPT => {
+                bail!("[{name}] is not configured here: sign in with `dizzi providers` (ChatGPT plan)")
+            }
         }
     }
     Ok(entries)
@@ -124,6 +127,7 @@ fn entries(home: &Path) -> Result<BTreeMap<String, Entry>> {
 pub fn pricing(home: &Path, provider: &Provider, model: &str) -> Result<Pricing> {
     match provider {
         Provider::Anthropic => Ok(Pricing::Anthropic(model.to_string())),
+        Provider::ChatGPT => Ok(Pricing::Plan),
         p => Ok(resolve(p.name(), entries(home)?.get(p.name()), None)?.pricing(model)),
     }
 }
@@ -174,16 +178,21 @@ pub fn found(home: &Path, anthropic_env: bool) -> Result<Found> {
             keys.insert(name);
         }
     }
+    let chatgpt = crate::chatgpt::load(home)?.map(|c| crate::setup::ChatGpt {
+        ready: c.refresh_token.is_some() && c.plan_granted(),
+        email: c.email,
+    });
     Ok(Found {
         anthropic_env,
         keys,
         entries,
+        chatgpt,
     })
 }
 
 /// Writes `text` to `path`, readable only by its owner, replacing the file
 /// in one step so a crash never leaves half of it.
-fn write_private(path: &Path, text: &str) -> Result<()> {
+pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
     let dir = path.parent().context("a file in a directory")?;
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let name = path.file_name().context("a file name")?.to_string_lossy();
@@ -227,6 +236,13 @@ pub fn save_table(home: &Path, name: &str, t: &Table) -> Result<()> {
 /// Deletes what `r` names for `name`. A file already gone is not an error:
 /// what was asked for is true.
 pub fn remove(home: &Path, name: &str, r: &Removal) -> Result<()> {
+    if name == crate::chatgpt_name() {
+        // Signing out revokes the token; deleting the file would not.
+        return match crate::chatgpt::sign_out(home)? {
+            None => Ok(()),
+            Some(note) => bail!("{note}"),
+        };
+    }
     if r.table {
         let text = crate::setup::without_table(&config_text(home)?, name)?;
         write_private(&home.join(FILE), &text)?;
@@ -332,6 +348,7 @@ mod tests {
         );
         assert_eq!(r.pricing("other"), Pricing::Unknown);
         assert!(parse("[anthropic]\nbase_url = \"x\"").is_err());
+        assert!(parse("[chatgpt]\nbase_url = \"x\"").is_err());
         // OpenAI is built in and sends effort.
         let o = resolve(OPENAI, None, Some("k".into())).unwrap();
         assert!(o.base_url == OPENAI_URL && o.reasoning_effort && !o.free);
@@ -474,6 +491,10 @@ mod tests {
         // OpenAI needs a key at its own URL, but not to be priced.
         let e = load(dir.path(), OPENAI).unwrap_err().to_string();
         assert!(e.contains("openai-key"), "{e}");
+        assert_eq!(
+            pricing(dir.path(), &Provider::ChatGPT, "gpt-x").unwrap(),
+            Pricing::Plan
+        );
         assert_eq!(
             pricing(dir.path(), &Provider::OpenAI, "gpt-x").unwrap(),
             Pricing::Unknown
