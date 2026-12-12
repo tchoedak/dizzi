@@ -89,6 +89,7 @@ Off by default; the chain is the consent. Built on the switch `/model` already m
 
 - Unit tests: classification, the file, `/failover add` arguments, families, `pick`'s every check, the agent failing over mid-turn and resuming there, the turn stopping with each reason, `/failover` editing the file, the reviewer's family from dizzid's config.
 - End to end (2026-12-12): `dizzi run` against two local Chat Completions hosts, one answering 429 `insufficient_quota`. With no chain, `-p` sent one request, printed the stop and exited 1. In the REPL, `/failover add fresh:m` wrote the file, and the next prompt sent one request to the spent host, said the failover, and was answered by the fallback. `/failover` then listed the model that ran out. `--resume` came back on the fallback.
+- Recorded (2026-12-12): `scripts/demo/failover.sh` records a real session that starts on a spent host (`scripts/demo/spent_host.py`), sets up `ollama:qwen3:4b` with `/failover add`, and asks for the README demo's fix; the first request ran out, the fallback fixed the test and the receipt read verified.
 
 ## Open questions
 
