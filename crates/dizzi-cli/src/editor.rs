@@ -57,21 +57,74 @@ pub struct Editor {
     browsing: Option<usize>,
     /// What was being typed before browsing.
     draft: Vec<char>,
-    /// The `/commands` the menu offers, each with the arguments it takes
-    /// (none for a command without one).
-    pub commands: Vec<(String, Vec<String>)>,
+    /// The `/commands` the menu offers.
+    pub commands: Vec<Command>,
     /// The menu entry Up and Down moved to, if any.
     selected: Option<usize>,
 }
 
+/// A `/command` the menu offers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Command {
+    pub name: String,
+    /// It takes an argument: picking it from the menu adds a space and
+    /// shows its choices.
+    pub takes_arg: bool,
+    /// Its arguments to pick from.
+    pub choices: Vec<Choice>,
+    /// A row under its choices: that they are still loading, or why some
+    /// are missing.
+    pub note: Option<String>,
+    /// Enter on the bare command opens its choices instead of running it.
+    pub picker: bool,
+}
+
+impl Command {
+    /// A command with no argument.
+    pub fn bare(name: &str) -> Command {
+        Command {
+            name: name.into(),
+            ..Command::default()
+        }
+    }
+
+    /// A command whose arguments are these words, shown as typed.
+    pub fn with_words(name: &str, words: impl IntoIterator<Item = String>) -> Command {
+        Command {
+            name: name.into(),
+            takes_arg: true,
+            choices: words.into_iter().map(Choice::word).collect(),
+            ..Command::default()
+        }
+    }
+}
+
+/// One argument: `value` is what is inserted, `label` what the row shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    pub value: String,
+    pub label: String,
+}
+
+impl Choice {
+    pub fn word(value: String) -> Choice {
+        Choice {
+            label: value.clone(),
+            value,
+        }
+    }
+}
+
 /// The completions for what is typed: the word being completed starts at
 /// `start` in the buffer, `items` are the candidates and `selected` the one
-/// Up or Down picked.
+/// Up or Down picked. All of `items` stays in the menu; the rows drawn are
+/// a window over it (`crate::prompt`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Menu {
     pub start: usize,
-    pub items: Vec<String>,
+    pub items: Vec<Choice>,
     pub selected: Option<usize>,
+    pub note: Option<String>,
 }
 
 impl Editor {
@@ -115,8 +168,11 @@ impl Editor {
 
     /// The menu for a one-line `/command` with the cursor at its end: the
     /// commands that start with what is typed, or once a command that takes
-    /// an argument and a space are typed, its arguments that start with the
-    /// rest. None when nothing matches or the only match is already typed.
+    /// an argument and a space are typed, its choices whose value starts
+    /// with the rest, then those whose value or label holds it anywhere (any
+    /// case), so `/model sonnet` finds `anthropic:claude-sonnet-...`. None
+    /// when nothing matches and there is no note, or the only match is
+    /// already typed.
     pub fn menu(&self) -> Option<Menu> {
         if self.cursor != self.buf.len()
             || self.buf.first() != Some(&'/')
@@ -125,31 +181,46 @@ impl Editor {
             return None;
         }
         let text = self.text();
-        let (start, word, pool): (usize, &str, Vec<&String>) = match text.split_once(' ') {
-            None => (
-                0,
-                text.as_str(),
-                self.commands.iter().map(|(c, _)| c).collect(),
-            ),
-            Some((cmd, rest)) => {
+        let (start, items, note) = match text.split_once(' ') {
+            None => {
+                let items: Vec<Choice> = self
+                    .commands
+                    .iter()
+                    .filter(|c| c.name.starts_with(&text))
+                    .map(|c| Choice::word(c.name.clone()))
+                    .collect();
+                (0, items, None)
+            }
+            Some((name, rest)) => {
                 let rest = rest.trim_start();
                 if rest.contains(char::is_whitespace) {
                     return None;
                 }
-                let args = &self.commands.iter().find(|(c, _)| c == cmd)?.1;
+                let cmd = self.commands.iter().find(|c| c.name == name)?;
+                let low = rest.to_lowercase();
+                let (mut first, mut then) = (Vec::new(), Vec::new());
+                for c in &cmd.choices {
+                    if c.value.starts_with(rest) {
+                        first.push(c.clone());
+                    } else if c.value.to_lowercase().contains(&low)
+                        || c.label.to_lowercase().contains(&low)
+                    {
+                        then.push(c.clone());
+                    }
+                }
+                first.extend(then);
                 (
                     text.chars().count() - rest.chars().count(),
-                    rest,
-                    args.iter().collect(),
+                    first,
+                    cmd.note.clone(),
                 )
             }
         };
-        let items: Vec<String> = pool
-            .into_iter()
-            .filter(|c| c.starts_with(word))
-            .cloned()
-            .collect();
-        if items.is_empty() || (items.len() == 1 && items[0] == word) {
+        let word: String = self.buf[start..].iter().collect();
+        if items.len() == 1 && items[0].value == word {
+            return None;
+        }
+        if items.is_empty() && note.is_none() {
             return None;
         }
         let selected = self.selected.filter(|i| *i < items.len());
@@ -157,20 +228,16 @@ impl Editor {
             start,
             items,
             selected,
+            note,
         })
     }
 
     /// Replaces the word being completed with `item`; a command that takes
-    /// an argument gets a space, so its arguments show next.
+    /// an argument gets a space, so its choices show next.
     fn accept(&mut self, start: usize, item: &str) {
         self.buf.truncate(start);
         self.buf.extend(item.chars());
-        if start == 0
-            && self
-                .commands
-                .iter()
-                .any(|(c, a)| c == item && !a.is_empty())
-        {
+        if start == 0 && self.commands.iter().any(|c| c.name == item && c.takes_arg) {
             self.buf.push(' ');
         }
         self.cursor = self.buf.len();
@@ -180,7 +247,7 @@ impl Editor {
     pub fn key(&mut self, k: Key) -> Outcome {
         let menu = self.menu();
         match (&k, &menu) {
-            (Key::Up | Key::Down, Some(m)) => {
+            (Key::Up | Key::Down, Some(m)) if !m.items.is_empty() => {
                 let n = m.items.len();
                 self.selected = Some(match (m.selected, &k) {
                     (None, Key::Down) => 0,
@@ -190,13 +257,13 @@ impl Editor {
                 });
                 return Outcome::Edited;
             }
-            (Key::Tab, Some(m)) => {
-                let item = m.items[m.selected.unwrap_or(0)].clone();
+            (Key::Tab, Some(m)) if !m.items.is_empty() => {
+                let item = m.items[m.selected.unwrap_or(0)].value.clone();
                 self.accept(m.start, &item);
                 return Outcome::Edited;
             }
             (Key::Enter { more: false }, Some(m)) if m.selected.is_some() => {
-                let item = m.items[m.selected.unwrap_or(0)].clone();
+                let item = m.items[m.selected.unwrap_or(0)].value.clone();
                 self.accept(m.start, &item);
                 // A command picked from the menu that takes an argument
                 // shows its arguments rather than running bare.
@@ -205,6 +272,21 @@ impl Editor {
                 }
             }
             _ => {}
+        }
+        // Enter on a bare picker command opens its choices.
+        if k == (Key::Enter { more: false }) {
+            let text = self.text();
+            let open = self.cursor == self.buf.len()
+                && self.commands.iter().any(|c| {
+                    c.picker
+                        && c.name == text.trim_end()
+                        && (!c.choices.is_empty() || c.note.is_some())
+                });
+            if open {
+                self.show(format!("{} ", text.trim_end()).chars().collect());
+                self.selected = None;
+                return Outcome::Edited;
+            }
         }
         if !matches!(k, Key::Up | Key::Down) {
             self.selected = None;
@@ -501,17 +583,139 @@ mod tests {
 
     fn with_commands() -> Editor {
         let mut e = Editor::default();
-        let levels = ["low", "medium", "high"].map(String::from).to_vec();
+        let levels = ["low", "medium", "high"].map(String::from);
         e.commands = vec![
-            ("/model".into(), Vec::new()),
-            ("/effort".into(), levels),
-            ("/exit".into(), Vec::new()),
+            Command::bare("/model"),
+            Command::with_words("/effort", levels),
+            Command::bare("/exit"),
         ];
         e
     }
 
     fn items(e: &Editor) -> Vec<String> {
-        e.menu().map(|m| m.items).unwrap_or_default()
+        e.menu()
+            .map(|m| m.items.into_iter().map(|c| c.value).collect())
+            .unwrap_or_default()
+    }
+
+    fn picker(name: &str, choices: &[(&str, &str)], note: Option<&str>) -> Command {
+        Command {
+            name: name.into(),
+            takes_arg: true,
+            choices: choices
+                .iter()
+                .map(|(v, l)| Choice {
+                    value: v.to_string(),
+                    label: l.to_string(),
+                })
+                .collect(),
+            note: note.map(String::from),
+            picker: true,
+        }
+    }
+
+    #[test]
+    fn a_choice_matches_anywhere_in_its_value_or_label_after_the_prefix_matches() {
+        let mut e = Editor {
+            commands: vec![picker(
+                "/model",
+                &[
+                    ("anthropic:claude-opus-5", "anthropic:claude-opus-5"),
+                    (
+                        "anthropic:claude-sonnet-5",
+                        "anthropic:claude-sonnet-5 (current)",
+                    ),
+                    ("ollama:sonnet-ish", "ollama:sonnet-ish"),
+                ],
+                None,
+            )],
+            ..Editor::default()
+        };
+        typed(&mut e, "/model SONNET");
+        assert_eq!(
+            items(&e),
+            ["anthropic:claude-sonnet-5", "ollama:sonnet-ish"]
+        );
+        // A prefix match leads.
+        e.key(Key::KillLine);
+        typed(&mut e, "/model ollama");
+        assert_eq!(items(&e), ["ollama:sonnet-ish"]);
+        // The label is matched too: "current" finds the model in use.
+        e.key(Key::KillLine);
+        typed(&mut e, "/model current");
+        assert_eq!(items(&e), ["anthropic:claude-sonnet-5"]);
+        // Picking inserts the value, never the label.
+        e.key(Key::Down);
+        assert_eq!(
+            e.key(Key::Enter { more: false }),
+            Outcome::Submit("/model anthropic:claude-sonnet-5".into())
+        );
+    }
+
+    #[test]
+    fn enter_on_a_bare_picker_opens_its_choices_and_arrows_pick_one() {
+        let mut e = Editor {
+            commands: vec![picker(
+                "/resume",
+                &[
+                    ("id-new", "id-new  2m ago  fix the parser"),
+                    ("id-old", "id-old  3d ago  add a test"),
+                ],
+                None,
+            )],
+            ..Editor::default()
+        };
+        typed(&mut e, "/resume");
+        assert_eq!(e.key(Key::Enter { more: false }), Outcome::Edited);
+        assert_eq!(e.text(), "/resume ");
+        let m = e.menu().unwrap();
+        assert_eq!(m.items[0].label, "id-new  2m ago  fix the parser");
+        e.key(Key::Down);
+        e.key(Key::Down);
+        assert_eq!(
+            e.key(Key::Enter { more: false }),
+            Outcome::Submit("/resume id-old".into())
+        );
+        // Typing filters by what the row says.
+        typed(&mut e, "/resume parser");
+        assert_eq!(items(&e), ["id-new"]);
+        // An argument already given runs as typed.
+        e.key(Key::KillLine);
+        typed(&mut e, "/resume 2");
+        assert_eq!(
+            e.key(Key::Enter { more: false }),
+            Outcome::Submit("/resume 2".into())
+        );
+    }
+
+    #[test]
+    fn a_note_shows_with_no_choices_and_arrows_then_keep_the_history() {
+        let mut e = Editor {
+            commands: vec![picker("/model", &[], Some("listing models ..."))],
+            ..Editor::default()
+        };
+        typed(&mut e, "earlier");
+        e.key(Key::Enter { more: false });
+        typed(&mut e, "/model");
+        // Opens to show the note.
+        assert_eq!(e.key(Key::Enter { more: false }), Outcome::Edited);
+        let m = e.menu().unwrap();
+        assert!(m.items.is_empty());
+        assert_eq!(m.note.as_deref(), Some("listing models ..."));
+        // No choice to move to: Up walks the history, Tab inserts nothing
+        // it should not.
+        e.key(Key::Up);
+        assert_eq!(e.text(), "earlier");
+        // A picker with nothing and no note runs bare, as before.
+        let mut e = Editor {
+            commands: vec![picker("/resume", &[], None)],
+            ..Editor::default()
+        };
+        typed(&mut e, "/resume");
+        assert_eq!(
+            e.key(Key::Enter { more: false }),
+            Outcome::Submit("/resume".into())
+        );
     }
 
     #[test]
@@ -559,6 +763,29 @@ mod tests {
         e.key(Key::Down);
         assert_eq!(e.key(Key::Enter { more: false }), Outcome::Edited);
         assert_eq!(items(&e), ["low", "medium", "high"]);
+    }
+
+    #[test]
+    fn a_pool_wider_than_the_menu_still_walks_it_whole() {
+        let mut e = Editor::default();
+        let args = (0..12).map(|i| format!("m{i}")).collect::<Vec<_>>();
+        e.commands = vec![Command::with_words("/model", args)];
+        typed(&mut e, "/model m");
+        // The menu holds the whole pool; the rows drawn are a window.
+        assert_eq!(e.menu().map(|m| m.items.len()), Some(12));
+        // The first Down picks the first row, as with every pool.
+        e.key(Key::Down);
+        assert_eq!(e.menu().unwrap().selected, Some(0));
+        // Picking one deep in the pool is not cut by what is drawn.
+        for _ in 0..9 {
+            e.key(Key::Down);
+        }
+        e.key(Key::Tab);
+        assert_eq!(e.text(), "/model m9");
+        // An argument takes no trailing space; typing again rebuilds the
+        // pool, whole.
+        e.key(Key::Backspace);
+        assert_eq!(e.menu().map(|m| m.items.len()), Some(12));
     }
 
     #[test]

@@ -15,27 +15,58 @@ use crossterm::event::{
 use crossterm::terminal::{self, Clear, ClearType};
 use crossterm::{execute, queue};
 
-use crate::editor::{layout, Editor, Key, Menu, Outcome};
+use crate::editor::{layout, Command, Editor, Key, Menu, Outcome};
 use crate::focus::{Line, Style};
 use crate::mascot::{breath, zs};
 use crate::theme::Palette;
 
-/// The menu below the prompt, one entry a row: the picked one marked and
-/// bright, the rest dim, and a hint of the keys after them.
-fn menu_rows(m: &Menu) -> Vec<Line> {
-    let mut rows: Vec<Line> = m
-        .items
+/// The most rows the menu shows; a longer list scrolls with the pick, so
+/// a host with two hundred models does not fill the screen.
+pub const MENU_MAX: usize = 8;
+
+/// The menu below the prompt, one entry a row, each cut to `width`: the
+/// picked one marked and bright, the rest dim, then how many are not shown,
+/// the note, and a hint of the keys. A list longer than `MENU_MAX` draws a
+/// window that keeps the picked row on screen.
+fn menu_rows(m: &Menu, width: usize) -> Vec<Line> {
+    let w = width.saturating_sub(1);
+    let first = match m.selected {
+        Some(i) if m.items.len() > MENU_MAX => i.saturating_sub(MENU_MAX - 1),
+        _ => 0,
+    };
+    let shown = &m.items[first..(first + MENU_MAX).min(m.items.len())];
+    let mut rows: Vec<Line> = shown
         .iter()
         .enumerate()
-        .map(|(i, item)| {
-            if m.selected == Some(i) {
-                Line::new().push(Style::Accent, format!("  › {item}"))
+        .map(|(k, c)| {
+            if m.selected == Some(first + k) {
+                Line::new().push(Style::Accent, format!("  › {}", c.label))
             } else {
-                Line::new().push(Style::Dim, format!("    {item}"))
+                Line::new().push(Style::Dim, format!("    {}", c.label))
             }
+            .fit(w)
         })
         .collect();
-    rows.push(Line::new().push(Style::Faint, "    ↑↓ select · tab completes · enter runs"));
+    if m.items.len() > MENU_MAX {
+        rows.push(
+            Line::new()
+                .push(
+                    Style::Faint,
+                    format!("    {} more · type to narrow", m.items.len() - shown.len()),
+                )
+                .fit(w),
+        );
+    }
+    if let Some(n) = &m.note {
+        rows.push(Line::new().push(Style::Faint, format!("    {n}")).fit(w));
+    }
+    if !m.items.is_empty() {
+        rows.push(
+            Line::new()
+                .push(Style::Faint, "    ↑↓ select · tab completes · enter runs")
+                .fit(w),
+        );
+    }
     rows
 }
 
@@ -266,9 +297,14 @@ impl Terminal {
         }
     }
 
-    /// The `/commands` the prompt completes, with their arguments.
-    pub fn commands(&mut self, commands: Vec<(String, Vec<String>)>) {
+    /// The `/commands` the prompt completes. A menu on screen is drawn
+    /// again with them.
+    pub fn commands(&mut self, commands: Vec<Command>) -> io::Result<()> {
         self.editor.commands = commands;
+        if self.active {
+            self.draw()?;
+        }
+        Ok(())
     }
 
     /// Draws the status row, the message and the menu, and puts the
@@ -301,7 +337,7 @@ impl Terminal {
         )];
         rows.extend(f.rows.iter().map(|r| text_row(r, sent)));
         if let Some(m) = menu {
-            rows.extend(menu_rows(m));
+            rows.extend(menu_rows(m, width));
         }
         // The frame goes out in one write, inside synchronized output where
         // the terminal has it, so a redraw for the z's never shows a
@@ -413,6 +449,50 @@ mod tests {
 
     fn text(l: &Line) -> String {
         l.0.iter().map(|(_, s)| s.as_str()).collect()
+    }
+
+    fn menu(n: usize, selected: Option<usize>) -> Menu {
+        Menu {
+            start: 0,
+            items: (0..n)
+                .map(|i| crate::editor::Choice {
+                    value: format!("m{i}"),
+                    label: format!("m{i} label"),
+                })
+                .collect(),
+            selected,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn a_long_menu_draws_a_window_that_keeps_the_pick_on_screen() {
+        let rows = menu_rows(&menu(MENU_MAX + 4, None), 80);
+        assert_eq!(rows.len(), MENU_MAX + 2, "the window, the count, the hint");
+        assert_eq!(text(&rows[0]), "    m0 label");
+        assert_eq!(text(&rows[MENU_MAX]), "    4 more · type to narrow");
+        let rows = menu_rows(&menu(MENU_MAX + 4, Some(MENU_MAX + 2)), 80);
+        let t = text(&rows[MENU_MAX - 1]);
+        assert_eq!(t, "  › m10 label");
+        assert_eq!(text(&rows[0]), "    m3 label");
+    }
+
+    #[test]
+    fn menu_rows_fit_the_terminal_and_a_note_shows_without_choices() {
+        let mut m = menu(1, Some(0));
+        m.items[0].label = "x".repeat(200);
+        for r in menu_rows(&m, 40) {
+            assert!(r.width() <= 39, "{}", text(&r));
+        }
+        let m = Menu {
+            start: 0,
+            items: Vec::new(),
+            selected: None,
+            note: Some("listing models ...".into()),
+        };
+        let rows = menu_rows(&m, 80);
+        assert_eq!(rows.len(), 1, "the note alone, no key hint");
+        assert_eq!(text(&rows[0]), "    listing models ...");
     }
 
     #[test]
