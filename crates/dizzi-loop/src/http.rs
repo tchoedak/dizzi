@@ -41,6 +41,13 @@ pub fn agent() -> ureq::Agent {
         .build()
 }
 
+/// The statuses a request is sent again on: timeouts, conflicts, rate
+/// limits and server errors. Refusals that explain a status (`Refusal`)
+/// use it too unless they know better.
+pub fn retryable_status(code: u16) -> bool {
+    code == 429 || code == 408 || code == 409 || code >= 500
+}
+
 pub struct Post<'a> {
     pub agent: &'a ureq::Agent,
     pub url: &'a str,
@@ -108,9 +115,7 @@ pub fn stream(
                 }
                 let retryable = match &explained {
                     Some(e) => e.retry,
-                    None => {
-                        (code == 429 || code == 408 || code == 409 || code >= 500) && should_retry
-                    }
+                    None => retryable_status(code) && should_retry,
                 };
                 if !retryable || attempt >= RETRIES {
                     match explained {

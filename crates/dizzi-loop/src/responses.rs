@@ -200,10 +200,12 @@ pub fn plan_refusal(status: u16, body: &str) -> Option<http::Refusal> {
         let (message, retry) = plan_error(code, v["error"]["param"].as_str())?;
         return Some(http::Refusal { message, retry });
     }
+    // A `detail` names why; whether to send again is the status's, as for
+    // any other answer, so a busy or failing route is still retried.
     let detail = v["detail"].as_str()?;
     Some(http::Refusal {
         message: format!("ChatGPT did not admit the request: {detail}"),
-        retry: status == 503,
+        retry: http::retryable_status(status),
     })
 }
 
@@ -739,6 +741,12 @@ mod tests {
         let r = plan_refusal(403, r#"{"detail": "region"}"#).unwrap();
         assert!(!r.retry && r.message.contains("region"));
         assert!(plan_refusal(503, r#"{"detail": "down"}"#).unwrap().retry);
+        // A `detail` on a status the usual rule retries is retried too.
+        for status in [408, 429, 500, 502] {
+            let r = plan_refusal(status, r#"{"detail": "temporarily unavailable"}"#).unwrap();
+            assert!(r.retry, "{status}: {r:?}");
+        }
+        assert!(!plan_refusal(400, r#"{"detail": "bad"}"#).unwrap().retry);
         // Anything else keeps the usual rule.
         assert_eq!(
             plan_refusal(429, r#"{"error": {"code": "rate_limit_exceeded"}}"#),
