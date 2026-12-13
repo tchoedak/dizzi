@@ -178,7 +178,7 @@ pub fn pkce_challenge(verifier: &str) -> String {
     b64url(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()).as_ref())
 }
 
-fn random() -> Result<String> {
+pub(crate) fn random() -> Result<String> {
     use ring::rand::SecureRandom;
     let mut b = [0u8; 32];
     ring::rand::SystemRandom::new()
@@ -356,7 +356,11 @@ fn endpoint<'a>(m: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| anyhow!("the authorization server has no {key}"))
 }
 
-fn token_request(agent: &ureq::Agent, url: &str, form: &[(&str, &str)]) -> Result<Value> {
+pub(crate) fn token_request(
+    agent: &ureq::Agent,
+    url: &str,
+    form: &[(&str, &str)],
+) -> Result<Value> {
     match agent
         .post(url)
         .timeout(Duration::from_secs(30))
@@ -433,14 +437,17 @@ pub fn token(home: &Path, server: &str, server_url: &str) -> Result<Option<Strin
     }
 }
 
-/// Waits for the browser to come back to `/callback`; returns its query.
-fn wait_for_callback(listener: &TcpListener) -> Result<Vec<(String, String)>> {
+/// Waits for the browser to come back to `path`; returns its query.
+pub(crate) fn wait_for_callback(
+    listener: &TcpListener,
+    path: &str,
+) -> Result<Vec<(String, String)>> {
     listener.set_nonblocking(true)?;
     let started = Instant::now();
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
-                if let Some(q) = read_callback(stream)? {
+                if let Some(q) = read_callback(stream, path)? {
                     return Ok(q);
                 }
             }
@@ -455,13 +462,18 @@ fn wait_for_callback(listener: &TcpListener) -> Result<Vec<(String, String)>> {
     }
 }
 
-fn read_callback(mut stream: TcpStream) -> Result<Option<Vec<(String, String)>>> {
+fn read_callback(mut stream: TcpStream, path: &str) -> Result<Option<Vec<(String, String)>>> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut line = String::new();
     BufReader::new(&stream).read_line(&mut line)?;
     let target = line.split_whitespace().nth(1).unwrap_or_default();
-    let Some(query) = target.strip_prefix("/callback") else {
+    // The path exactly, then a query or nothing: `/callbackx` is not it.
+    let query = match target.strip_prefix(path) {
+        Some(q) if q.is_empty() || q.starts_with('?') => Some(q),
+        _ => None,
+    };
+    let Some(query) = query else {
         let _ = stream
             .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return Ok(None);
@@ -481,7 +493,7 @@ fn read_callback(mut stream: TcpStream) -> Result<Option<Vec<(String, String)>>>
 
 /// Opens `url` in the browser. The URL is always printed as well, so a
 /// failure here only costs a copy and paste.
-fn open_browser(url: &str) -> bool {
+pub(crate) fn open_browser(url: &str) -> bool {
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else {
@@ -574,7 +586,7 @@ pub fn login(
     if browser && !open_browser(auth.as_str()) {
         say("(could not open a browser; open the link above)");
     }
-    let query = wait_for_callback(&listener)?;
+    let query = wait_for_callback(&listener, "/callback")?;
     let promised = d.metadata["authorization_response_iss_parameter_supported"] == true;
     let code = check_callback(&query, &state, &d.issuer, promised)?;
     let token_endpoint = endpoint(&d.metadata, "token_endpoint")?.to_string();

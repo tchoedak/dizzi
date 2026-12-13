@@ -72,7 +72,7 @@ Off by default; the chain is the consent. Built on the switch `/model` already m
 - **Checks** (`failover::refusal`), none of which config turns off:
   - not the model that ran out, nor one that ran out earlier this session;
   - the provider can be built (a key) and has a level for the session's effort;
-  - not from free (a model on this machine) to metered without `metered` on the entry; a price that cannot be read counts as metered;
+  - not onto metered billing from a free (a model on this machine) or plan (`chatgpt`) session without `metered` on the entry; a price that cannot be read counts as metered;
   - not the reviewer's family while review is on (`--no-review` or `[review] enabled = false` is off). The reviewer is resolved as dizzid will: `[review.reviewer]`, `auto` by what is on PATH, dizzi's own agent without a model on the last model used (`last.json`). A family that cannot be told (a `command` reviewer, a config that does not read) refuses every fallback, and `/failover` says why;
   - the session's context fits the entry's `context`, when it declares one. Without it there is no check, and a request too large for the model is refused by its provider, loudly.
 - **When none passes**, the turn stops with what ran out and each fallback's reason; with no chain, with how to set one (`/failover add`) and how to switch now (`/model`, `--model`). `dizzi run -p` exits 1.
@@ -81,7 +81,7 @@ Off by default; the chain is the consent. Built on the switch `/model` already m
 ### Differences from the proposal
 
 - `--no-failover` instead of `DIZZI_FAILOVER=off`: every other ablation of `dizzi run` is a flag.
-- Billing has two classes, free and metered. A plan class (subscription to API key) comes with the ChatGPT plan route (`docs/subscriptions.md`), which is not on main.
+- Billing has three classes: free (a model on this machine), plan (the ChatGPT plan provider, `chatgpt`) and metered. Moving onto metered from a free or plan session needs `metered` on the entry; that covers the proposal's "never fall back to an API key" for plans. `chatgpt` is the OpenAI family, and the plan's own limit (`subscription_sharing_usage_limit_exceeded`) is spent usage, in the plan's words.
 - The context check needs the window declared on the entry: dizzi knows no model's window.
 - Family is read from the provider (Anthropic, OpenAI) or, for a host, the model's name (`claude...`, `anthropic/...`, `gpt...`, `openai/...`, `codex...`, `o<digit>...`); anything else is its own family.
 

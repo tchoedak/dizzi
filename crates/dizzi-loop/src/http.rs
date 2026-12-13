@@ -48,6 +48,18 @@ pub struct Post<'a> {
     pub body: &'a Value,
     /// For errors: "the Messages API", "ollama".
     pub what: &'a str,
+    /// The provider's reading of an HTTP error (its status and body),
+    /// where it knows better than the status alone; `None` for the rule
+    /// above.
+    pub explain: Option<fn(u16, &str) -> Option<Refusal>>,
+}
+
+/// What a provider makes of an HTTP error: the sentence to show, and
+/// whether sending again could help.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub message: String,
+    pub retry: bool,
 }
 
 pub fn stream(
@@ -86,17 +98,25 @@ pub fn stream(
                     .and_then(|v| v.trim().parse::<u64>().ok());
                 let should_retry = r.header("x-should-retry") != Some("false");
                 let text = r.into_string().unwrap_or_default();
+                let explained = p.explain.and_then(|f| f(code, &text));
                 if let Some(why) = crate::failover::exhausted(code, &text, retry_after) {
                     return Err(crate::failover::Exhausted {
                         what: p.what.to_string(),
-                        why,
+                        why: explained.map_or(why, |e| e.message),
                     }
                     .into());
                 }
-                let retryable =
-                    (code == 429 || code == 408 || code == 409 || code >= 500) && should_retry;
+                let retryable = match &explained {
+                    Some(e) => e.retry,
+                    None => {
+                        (code == 429 || code == 408 || code == 409 || code >= 500) && should_retry
+                    }
+                };
                 if !retryable || attempt >= RETRIES {
-                    bail!("{} returned {code}: {}", p.what, error_message(&text));
+                    match explained {
+                        Some(e) => bail!("{} returned {code}: {}", p.what, e.message),
+                        None => bail!("{} returned {code}: {}", p.what, error_message(&text)),
+                    }
                 }
                 Duration::from_secs(
                     retry_after
@@ -223,6 +243,7 @@ mod tests {
             headers: &[],
             body: &body,
             what: "the test API",
+            explain: None,
         };
         stream(&p, &AtomicBool::new(false), &mut |_| {}, &|| {
             Box::new(Never)

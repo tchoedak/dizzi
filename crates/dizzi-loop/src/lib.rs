@@ -6,6 +6,7 @@ pub mod agent;
 pub mod anthropic;
 pub mod api;
 pub mod chat;
+pub mod chatgpt;
 pub mod failover;
 pub mod gating;
 pub mod harness;
@@ -24,3 +25,8 @@ pub mod sse;
 pub mod tools;
 pub mod transcript;
 pub mod view;
+
+/// The ChatGPT plan provider's name, as `--model chatgpt:...` takes it.
+pub fn chatgpt_name() -> &'static str {
+    api::Provider::ChatGPT.name()
+}

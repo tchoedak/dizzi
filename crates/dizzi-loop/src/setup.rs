@@ -34,6 +34,8 @@ pub enum KeyNeed {
     Optional,
     /// A server on this machine.
     None,
+    /// No key: the human signs in through the browser (ChatGPT plan).
+    SignIn,
 }
 
 /// A host's table in `providers.toml`.
@@ -80,6 +82,19 @@ impl Target {
             base_url: OPENAI_URL.into(),
             key: KeyNeed::Required,
             key_page: Some("platform.openai.com/api-keys"),
+            table: None,
+        }
+    }
+
+    /// OpenAI on the human's ChatGPT plan, signed in through the browser.
+    pub fn chatgpt() -> Target {
+        Target {
+            name: crate::chatgpt_name().into(),
+            label: "ChatGPT plan".into(),
+            api: Api::Responses,
+            base_url: crate::chatgpt::RESOURCE.into(),
+            key: KeyNeed::SignIn,
+            key_page: None,
             table: None,
         }
     }
@@ -249,6 +264,20 @@ pub fn probe(t: &Target, key: Option<&str>) -> Probe {
 /// these APIs send), newest first where every entry says when it was made.
 pub fn models(body: &str) -> Result<Vec<String>> {
     let v: Value = serde_json::from_str(body).context("the answer is not JSON")?;
+    // A ChatGPT plan's catalog: `models[]` by `slug`, in the server's
+    // order, those meant to be shown.
+    if let Some(Value::Array(m)) = v.get("models") {
+        return m
+            .iter()
+            .filter(|m| m["visibility"] == "list")
+            .map(|m| {
+                m["slug"]
+                    .as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| anyhow!("a model in the list has no slug"))
+            })
+            .collect();
+    }
     let data = match v.get("data") {
         Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(a)) => a,
@@ -369,6 +398,16 @@ pub struct Found {
     pub keys: BTreeSet<String>,
     /// `providers.toml`'s tables.
     pub entries: BTreeMap<String, Entry>,
+    /// The ChatGPT sign-in, if there is one.
+    pub chatgpt: Option<ChatGpt>,
+}
+
+/// What `chatgpt.rs` has saved, as `/providers` shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatGpt {
+    pub email: Option<String>,
+    /// Signed in now (not signed out), with plan use granted.
+    pub ready: bool,
 }
 
 impl Found {
@@ -378,6 +417,7 @@ impl Found {
         !self.anthropic_env
             && !self.keys.contains(ANTHROPIC)
             && !self.keys.contains(OPENAI)
+            && !self.chatgpt.as_ref().is_some_and(|c| c.ready)
             && self.entries.is_empty()
     }
 }
@@ -448,6 +488,23 @@ pub fn configured(f: &Found, anthropic_url: &str, home: &str) -> Result<Vec<Conf
         removal: openai_set_up.then_some(Removal {
             key_file: has_key(OPENAI),
             table: openai_entry.is_some(),
+        }),
+    });
+    let gpt = f.chatgpt.clone().unwrap_or_default();
+    out.push(Configured {
+        target: Target::chatgpt(),
+        set_up: gpt.ready,
+        source: match (&gpt.email, gpt.ready, f.chatgpt.is_some()) {
+            (Some(e), true, _) => format!("signed in as {e}"),
+            (None, true, _) => "signed in".into(),
+            (_, false, true) => "signed out, or plan use not allowed".into(),
+            (_, false, false) => "not signed in".into(),
+        },
+        env_key: false,
+        // Removing signs out (the token is revoked); the registration stays.
+        removal: gpt.ready.then_some(Removal {
+            key_file: true,
+            table: false,
         }),
     });
     let mut ollama = Target::ollama();
@@ -634,7 +691,45 @@ mod tests {
             anthropic_env: env,
             keys: keys.iter().map(|k| k.to_string()).collect(),
             entries: providers::parse(toml).unwrap(),
+            chatgpt: None,
         }
+    }
+
+    #[test]
+    fn chatgpt_is_listed_by_its_sign_in_and_counts_once_ready() {
+        let mut f = found(false, &[], "");
+        let row = |f: &Found| {
+            configured(f, ANTHROPIC_URL, "~/.dizzi")
+                .unwrap()
+                .into_iter()
+                .find(|c| c.target.name == "chatgpt")
+                .unwrap()
+        };
+        let c = row(&f);
+        assert_eq!((c.set_up, c.source.as_str()), (false, "not signed in"));
+        assert_eq!((c.target.key, c.removal), (KeyNeed::SignIn, None));
+        f.chatgpt = Some(ChatGpt {
+            email: Some("a@example.com".into()),
+            ready: true,
+        });
+        assert!(!f.nothing_set_up());
+        let c = row(&f);
+        assert_eq!(
+            (c.set_up, c.source.as_str()),
+            (true, "signed in as a@example.com")
+        );
+        assert!(c.removal.is_some(), "signing out is offered");
+        f.chatgpt = Some(ChatGpt::default());
+        assert!(f.nothing_set_up(), "signed out is not set up");
+        assert_eq!(row(&f).source, "signed out, or plan use not allowed");
+    }
+
+    #[test]
+    fn a_plan_catalog_lists_its_shown_slugs_in_the_servers_order() {
+        let body = r#"{"models": [{"slug": "b", "visibility": "list"},
+            {"slug": "hidden", "visibility": "hide"}, {"slug": "a", "visibility": "list"}]}"#;
+        assert_eq!(models(body).unwrap(), ["b", "a"]);
+        assert!(models(r#"{"models": [{"visibility": "list"}]}"#).is_err());
     }
 
     #[test]
@@ -658,24 +753,31 @@ mod tests {
         let names: Vec<&str> = c.iter().map(|c| c.target.name.as_str()).collect();
         assert_eq!(
             names,
-            ["anthropic", "openai", "ollama", "openrouter", "vllm"]
+            [
+                "anthropic",
+                "openai",
+                "chatgpt",
+                "ollama",
+                "openrouter",
+                "vllm"
+            ]
         );
         // The key in the environment wins and cannot be removed here.
         assert!(c[0].set_up && c[0].env_key && c[0].removal.is_none());
         assert_eq!(c[0].source, "key from ANTHROPIC_API_KEY");
         assert!(!c[1].set_up && c[1].removal.is_none());
-        assert!(!c[2].set_up && c[2].removal.is_none());
-        assert_eq!(c[3].source, "openrouter.ai · key ~/.dizzi/openrouter-key");
-        assert_eq!(c[3].target.key, KeyNeed::Required);
+        assert!(!c[3].set_up && c[3].removal.is_none());
+        assert_eq!(c[4].source, "openrouter.ai · key ~/.dizzi/openrouter-key");
+        assert_eq!(c[4].target.key, KeyNeed::Required);
         assert_eq!(
-            c[3].removal,
+            c[4].removal,
             Some(Removal {
                 key_file: true,
                 table: true
             })
         );
-        assert_eq!(c[4].target.key, KeyNeed::Optional);
-        assert_eq!(c[4].target.base_url, "http://localhost:8000/v1");
+        assert_eq!(c[5].target.key, KeyNeed::Optional);
+        assert_eq!(c[5].target.base_url, "http://localhost:8000/v1");
         let f = found(
             false,
             &["anthropic"],

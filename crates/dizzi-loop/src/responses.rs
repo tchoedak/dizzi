@@ -143,6 +143,70 @@ pub fn body(r: &Request, effort: Option<&str>) -> Result<Value> {
     Ok(b)
 }
 
+/// The body on a ChatGPT plan, whose route refuses `max_output_tokens`
+/// (docs/subscriptions.md); a long answer ends at the model's own limit.
+pub fn plan_body(r: &Request, effort: Option<&str>) -> Result<Value> {
+    let mut b = body(r, effort)?;
+    if let Some(o) = b.as_object_mut() {
+        o.remove("max_output_tokens");
+    }
+    Ok(b)
+}
+
+/// What a ChatGPT plan error code means, and whether sending again could
+/// help. `None` for a code that is not the plan's.
+pub fn plan_error(code: &str, param: Option<&str>) -> Option<(String, bool)> {
+    let usage = crate::chatgpt::USAGE_URL;
+    Some(match code {
+        "subscription_sharing_usage_limit_exceeded" => (
+            format!("the ChatGPT plan's usage limit is reached (for the plan, or for dizzi); see {usage}"),
+            false,
+        ),
+        "subscription_sharing_user_not_eligible" => (
+            "this ChatGPT account or workspace cannot use its plan in dizzi".into(),
+            false,
+        ),
+        "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable" => (
+            "ChatGPT could not check the plan's usage just now".into(),
+            true,
+        ),
+        "subscription_sharing_unsupported_capability" => (
+            format!(
+                "the ChatGPT plan does not support part of this request ({})",
+                param.unwrap_or("no field named")
+            ),
+            false,
+        ),
+        "subscription_sharing_route_not_supported" => {
+            ("the ChatGPT plan does not serve this endpoint".into(), false)
+        }
+        "subscription_sharing_invalid_user" => (
+            "ChatGPT did not accept the sign-in: run `dizzi providers` and choose ChatGPT plan to sign in again".into(),
+            false,
+        ),
+        c if c.starts_with("chatpass_v2_") => (
+            format!("ChatGPT did not authorize this request ({c}): sign in again in `dizzi providers`"),
+            false,
+        ),
+        _ => return None,
+    })
+}
+
+/// An HTTP error on the plan route, read the way OpenAI documents it:
+/// the plan's codes, or an admission `detail` before any response.
+pub fn plan_refusal(status: u16, body: &str) -> Option<http::Refusal> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    if let Some(code) = v["error"]["code"].as_str() {
+        let (message, retry) = plan_error(code, v["error"]["param"].as_str())?;
+        return Some(http::Refusal { message, retry });
+    }
+    let detail = v["detail"].as_str()?;
+    Some(http::Refusal {
+        message: format!("ChatGPT did not admit the request: {detail}"),
+        retry: status == 503,
+    })
+}
+
 /// The `reasoning.effort` for `e`: the API has low through xhigh.
 pub fn effort(e: Effort) -> Result<&'static str> {
     match e {
@@ -295,9 +359,20 @@ impl http::Assembler for Events {
 /// spent usage is `Exhausted`, which the agent fails over on.
 fn failure(code: Option<&str>, message: Option<&str>) -> anyhow::Error {
     if code.is_some_and(crate::failover::exhausted_code) {
+        let why = code
+            .and_then(|c| plan_error(c, None))
+            .map(|(m, _)| m)
+            .unwrap_or_else(|| message.unwrap_or("no message").to_string());
         return crate::failover::Exhausted {
-            what: "openai".into(),
-            why: message.unwrap_or("no message").to_string(),
+            what: "the Responses API".into(),
+            why,
+        }
+        .into();
+    }
+    if let Some((m, retryable)) = code.and_then(|c| plan_error(c, None)) {
+        return StreamError {
+            message: m,
+            retryable,
         }
         .into();
     }
@@ -318,6 +393,8 @@ pub struct Responses {
     url: String,
     headers: Vec<(&'static str, String)>,
     config: HostConfig,
+    /// On a ChatGPT plan: where each request's access token comes from.
+    plan: Option<Box<dyn Fn() -> Result<String> + Send + Sync>>,
 }
 
 impl Responses {
@@ -331,19 +408,51 @@ impl Responses {
             url: format!("{}/responses", config.base_url.trim_end_matches('/')),
             headers,
             config,
+            plan: None,
         }
+    }
+
+    /// OpenAI on the human's ChatGPT plan: `token` gives each request its
+    /// access token (refreshed as needed), and there is no API key.
+    pub fn plan(token: Box<dyn Fn() -> Result<String> + Send + Sync>) -> Self {
+        let mut r = Self::new(HostConfig {
+            base_url: crate::chatgpt::RESOURCE.into(),
+            key: None,
+            reasoning_effort: true,
+            effort_above_high: false,
+            free: false,
+            prices: BTreeMap::new(),
+        });
+        r.plan = Some(token);
+        r
     }
 }
 
 impl Model for Responses {
     fn send(&self, req: &Request, stop: &AtomicBool, on: &mut dyn FnMut(Shown)) -> Result<Value> {
         let effort = self.effort(req.settings.effort)?;
+        let mut headers = self.headers.clone();
+        let body = match &self.plan {
+            Some(token) => {
+                headers.push(("authorization", format!("Bearer {}", token()?)));
+                plan_body(req, effort)?
+            }
+            None => body(req, effort)?,
+        };
         let post = http::Post {
             agent: &self.agent,
             url: &self.url,
-            headers: &self.headers,
-            body: &body(req, effort)?,
-            what: "the Responses API",
+            headers: &headers,
+            body: &body,
+            what: if self.plan.is_some() {
+                "the ChatGPT plan"
+            } else {
+                "the Responses API"
+            },
+            explain: self
+                .plan
+                .as_ref()
+                .map(|_| plan_refusal as fn(u16, &str) -> _),
         };
         http::stream(&post, stop, on, &|| Box::new(Events::default()))
     }
@@ -582,6 +691,146 @@ mod tests {
         );
         let web = vec![json!({"role": "assistant", "content": [{"type": "server_tool_use"}]})];
         assert!(input(&web).is_err());
+    }
+
+    #[test]
+    fn the_plan_body_drops_what_the_plan_route_refuses() {
+        let s = Settings {
+            provider: Provider::ChatGPT,
+            model: "gpt-x".into(),
+            ..Settings::default()
+        };
+        let tools = crate::tools::definitions();
+        let msgs = vec![json!({"role": "user", "content": "hi"})];
+        let r = Request {
+            settings: &s,
+            system: "sys",
+            tools: &tools,
+            messages: &msgs,
+        };
+        let b = plan_body(&r, Some("high")).unwrap();
+        assert!(b.get("max_output_tokens").is_none(), "{b}");
+        assert_eq!((&b["store"], &b["stream"]), (&json!(false), &json!(true)));
+        assert_eq!(
+            b["instructions"], "sys",
+            "instructions, never a system item"
+        );
+        assert_eq!(b["reasoning"]["effort"], "high");
+        assert_eq!(b["tools"], body(&r, Some("high")).unwrap()["tools"]);
+    }
+
+    #[test]
+    fn plan_errors_say_what_to_do_and_a_spent_limit_is_not_retried() {
+        let limit = json!({"error": {"code": "subscription_sharing_usage_limit_exceeded",
+            "message": "x"}})
+        .to_string();
+        let r = plan_refusal(429, &limit).unwrap();
+        assert!(
+            !r.retry && r.message.contains("chatgpt.com/settings/usage"),
+            "{r:?}"
+        );
+        let busy = json!({"error": {"code": "subscription_sharing_usage_unavailable"}}).to_string();
+        assert!(plan_refusal(503, &busy).unwrap().retry);
+        let field = json!({"error": {"code": "subscription_sharing_unsupported_capability",
+            "param": "tools[0]"}})
+        .to_string();
+        let r = plan_refusal(400, &field).unwrap();
+        assert!(!r.retry && r.message.contains("tools[0]"), "{r:?}");
+        let r = plan_refusal(403, r#"{"detail": "region"}"#).unwrap();
+        assert!(!r.retry && r.message.contains("region"));
+        assert!(plan_refusal(503, r#"{"detail": "down"}"#).unwrap().retry);
+        // Anything else keeps the usual rule.
+        assert_eq!(
+            plan_refusal(429, r#"{"error": {"code": "rate_limit_exceeded"}}"#),
+            None
+        );
+        assert_eq!(plan_refusal(500, "not json"), None);
+        // Mid-stream, the same codes read the same way; the spent limit is
+        // `Exhausted`, which is never retried and fails over.
+        let e = failure(Some("subscription_sharing_usage_limit_exceeded"), None);
+        let e = e.downcast_ref::<crate::failover::Exhausted>().unwrap();
+        assert!(e.why.contains("usage limit"), "{e}");
+    }
+
+    /// A server that answers every request with `status` and `body` and
+    /// counts the requests, keeping each one's head.
+    fn serve(status: u16, body: String) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut head, mut len) = (String::new(), 0);
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    head.push_str(&line);
+                }
+                let mut buf = vec![0; len];
+                reader.read_exact(&mut buf).unwrap();
+                tx.send(head).unwrap();
+                write!(stream, "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        (url, rx)
+    }
+
+    #[test]
+    fn a_plan_request_carries_the_fresh_token_and_stops_at_a_spent_limit() {
+        let limit = json!({"error": {"code": "subscription_sharing_usage_limit_exceeded"}});
+        let (url, seen) = serve(429, limit.to_string());
+        let token = format!("t-{}", 7);
+        let t = token.clone();
+        let mut m = Responses::plan(Box::new(move || Ok(t.clone())));
+        m.url = format!("{url}/responses");
+        let s = Settings {
+            provider: Provider::ChatGPT,
+            model: "gpt-x".into(),
+            ..Settings::default()
+        };
+        let tools = json!([]);
+        let msgs = vec![json!({"role": "user", "content": "hi"})];
+        let r = Request {
+            settings: &s,
+            system: "sys",
+            tools: &tools,
+            messages: &msgs,
+        };
+        let stop = AtomicBool::new(false);
+        let e = m.send(&r, &stop, &mut |_| {}).unwrap_err();
+        // A spent limit is `Exhausted`, so the session fails over on it,
+        // in the plan's own words.
+        assert!(e.is::<crate::failover::Exhausted>(), "{e:#}");
+        let e = e.to_string();
+        assert!(
+            e.contains("the ChatGPT plan says the usage is spent") && e.contains("usage limit"),
+            "{e}"
+        );
+        let head = seen.recv().unwrap().to_lowercase();
+        assert!(
+            head.contains(&format!("authorization: bearer {token}")),
+            "{head}"
+        );
+        assert!(
+            seen.try_recv().is_err(),
+            "a spent limit is sent once, not retried"
+        );
+        // A sign-in that fails sends nothing.
+        let none = Responses::plan(Box::new(|| anyhow::bail!("not signed in to ChatGPT")));
+        assert!(none
+            .send(&r, &stop, &mut |_| {})
+            .unwrap_err()
+            .to_string()
+            .contains("not signed in"));
     }
 
     #[test]

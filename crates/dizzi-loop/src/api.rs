@@ -51,6 +51,8 @@ pub enum Pricing {
     PerMillion(Price),
     /// A model on this machine.
     Free,
+    /// Paid by the human's subscription (a ChatGPT plan), not per token.
+    Plan,
     Unknown,
 }
 
@@ -71,7 +73,8 @@ impl Pricing {
                 )
             }
             Pricing::Free => Some(0.0),
-            Pricing::Unknown => None,
+            // Not $0.00: the plan's limits are spent, which is not free.
+            Pricing::Plan | Pricing::Unknown => None,
         }
     }
 }
@@ -94,6 +97,9 @@ pub enum Provider {
     Anthropic,
     /// OpenAI's Responses API.
     OpenAI,
+    /// OpenAI's Responses API on the human's ChatGPT plan, signed in
+    /// through the browser (`chatgpt.rs`).
+    ChatGPT,
     /// A host with an OpenAI-compatible Chat Completions API, by its name in
     /// `~/.dizzi/providers.toml` (`ollama` is built in).
     Chat(String),
@@ -104,6 +110,7 @@ impl Provider {
         match self {
             Provider::Anthropic => "anthropic",
             Provider::OpenAI => "openai",
+            Provider::ChatGPT => "chatgpt",
             Provider::Chat(n) => n,
         }
     }
@@ -112,7 +119,7 @@ impl Provider {
     pub fn caps(&self, model: &str) -> Caps {
         match self {
             Provider::Anthropic => crate::anthropic::caps(model),
-            Provider::OpenAI => crate::responses::CAPS,
+            Provider::OpenAI | Provider::ChatGPT => crate::responses::CAPS,
             Provider::Chat(_) => crate::chat::CAPS,
         }
     }
@@ -126,6 +133,9 @@ impl FromStr for Provider {
         }
         if s == "openai" {
             return Ok(Provider::OpenAI);
+        }
+        if s == "chatgpt" {
+            return Ok(Provider::ChatGPT);
         }
         let valid = !s.is_empty()
             && s.chars()
@@ -383,6 +393,11 @@ mod tests {
             parse_model("openai:gpt-x").unwrap(),
             (Provider::OpenAI, "gpt-x".into())
         );
+        assert_eq!(
+            parse_model("chatgpt:gpt-x").unwrap(),
+            (Provider::ChatGPT, "gpt-x".into())
+        );
+        assert_eq!(Provider::ChatGPT.name(), "chatgpt");
         assert!(parse_model("Bad Name:m").is_err());
         assert!(parse_model("anthropic:").is_err());
         let s = Settings {
@@ -410,6 +425,7 @@ mod tests {
         assert_eq!(p.dollars(&u), Some(4.0));
         assert_eq!(Pricing::Free.dollars(&u), Some(0.0));
         assert_eq!(Pricing::Unknown.dollars(&u), None);
+        assert_eq!(Pricing::Plan.dollars(&u), None, "a plan is not free");
         assert_eq!(
             Pricing::Anthropic("claude-opus-5-5".into()).dollars(&u),
             u.dollars("claude-opus-5-5")

@@ -171,11 +171,12 @@ impl std::fmt::Display for Exhausted {
 impl std::error::Error for Exhausted {}
 
 /// Error codes and types that mean the usage is spent, wherever they come:
-/// OpenAI's quota, a ChatGPT plan's limit, Anthropic's billing error.
+/// OpenAI's quota, a ChatGPT plan's limit (`responses::plan_error` says it
+/// in the plan's words), Anthropic's billing error.
 pub fn exhausted_code(code: &str) -> bool {
     matches!(
         code,
-        "insufficient_quota" | "usage_limit_exceeded" | "billing_error"
+        "insufficient_quota" | "subscription_sharing_usage_limit_exceeded" | "billing_error"
     )
 }
 
@@ -244,7 +245,7 @@ impl std::fmt::Display for Family {
 pub fn family(provider: &Provider, model: &str) -> Family {
     match provider {
         Provider::Anthropic => return Family::Anthropic,
-        Provider::OpenAI => return Family::OpenAI,
+        Provider::OpenAI | Provider::ChatGPT => return Family::OpenAI,
         Provider::Chat(_) => {}
     }
     let name = model.to_lowercase();
@@ -263,13 +264,25 @@ pub fn family(provider: &Provider, model: &str) -> Family {
     }
 }
 
-/// How a model is paid for, cheapest first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// How a model is paid for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Billing {
     /// A model on this machine.
     Free,
+    /// The human's subscription (a ChatGPT plan), not per token.
+    Plan,
     /// Per token, on a key.
     Metered,
+}
+
+impl Billing {
+    fn session(self) -> &'static str {
+        match self {
+            Billing::Free => "free",
+            Billing::Plan => "plan",
+            Billing::Metered => "metered",
+        }
+    }
 }
 
 /// The reviewer the session's turns go to.
@@ -314,11 +327,13 @@ pub fn refusal(c: &Candidate, now: &Now) -> Option<String> {
     if let Err(why) = &c.ready {
         return Some(why.clone());
     }
-    if c.billing > now.billing && !c.entry.metered {
-        return Some(
-            "would move this free session onto metered billing (add it with `metered` to allow)"
-                .into(),
-        );
+    // Onto per-token billing from a session that was not on it is a new
+    // bill: only with the human's `metered`.
+    if c.billing == Billing::Metered && now.billing != Billing::Metered && !c.entry.metered {
+        return Some(format!(
+            "would move this {} session onto metered billing (add it with `metered` to allow)",
+            now.billing.session()
+        ));
     }
     match now.review {
         Review::Off => {}
@@ -432,7 +447,12 @@ mod tests {
             .as_deref(),
             Some("You exceeded your current quota")
         );
-        assert!(exhausted(429, &body("usage_limit_exceeded", ""), None).is_some());
+        assert!(exhausted(
+            429,
+            &body("subscription_sharing_usage_limit_exceeded", ""),
+            None
+        )
+        .is_some());
         assert!(exhausted(402, "", None).is_some());
         let anthropic =
             serde_json::json!({"type": "error", "error": {"type": "invalid_request_error",
@@ -456,6 +476,7 @@ mod tests {
         let chat = Provider::Chat("openrouter".into());
         assert_eq!(family(&Provider::Anthropic, "x"), Family::Anthropic);
         assert_eq!(family(&Provider::OpenAI, "x"), Family::OpenAI);
+        assert_eq!(family(&Provider::ChatGPT, "x"), Family::OpenAI);
         assert_eq!(
             family(&chat, "anthropic/claude-sonnet-5"),
             Family::Anthropic
@@ -530,5 +551,24 @@ mod tests {
             },
         );
         assert_eq!(i, Some(0));
+        // A plan session onto a key needs `metered`; onto another free or
+        // plan model, or from a metered session, it does not.
+        let plan = Now {
+            billing: Billing::Plan,
+            review: &Review::Off,
+            ..now
+        };
+        let (i, skipped) = pick(&cands[3..4], &plan);
+        assert_eq!(i, None);
+        assert!(
+            skipped[0].contains("move this plan session onto metered"),
+            "{skipped:?}"
+        );
+        assert_eq!(pick(&cands[6..7], &plan).0, Some(0));
+        let metered = Now {
+            billing: Billing::Metered,
+            ..plan
+        };
+        assert_eq!(pick(&cands[3..4], &metered).0, Some(0));
     }
 }

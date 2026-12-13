@@ -301,6 +301,7 @@ impl Anthropic {
             headers: &self.headers,
             body,
             what: "the Messages API",
+            explain: None,
         };
         http::stream(&post, stop, on, &|| Box::new(Events::default()))
     }
