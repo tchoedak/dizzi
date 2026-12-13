@@ -93,6 +93,6 @@ Off by default; the chain is the consent. Built on the switch `/model` already m
 
 ## Open questions
 
-1. Is the per-request model already what dizzid's readers (calibration, memory report, review eligibility) key on, or do some read the session's first model? Not checked in this change.
+1. ~~Do dizzid's readers key on each request's model, or the session's first?~~ Checked 2026-12-12: dizzid records no model at all (no contract has a model field; per-model calibration, 2.7, is not built), so nothing can be misattributed. `dizzi run`'s cost (`Agent.spent`, rebuilt on resume) and `dizzi eval harness` take each response's model. `dizzi bench`'s `transcript_metrics` keeps only the last response's model, but bench homes have no chain, so a run never fails over. When calibration is built, it must key on each request's model.
 2. Do ChatGPT plan limits apply per model or per plan? Only per model makes a same-vendor default useful.
 3. ~~Should dizzid's own sessions fail over?~~ No: they run with `--no-failover`.
