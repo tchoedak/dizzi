@@ -12,7 +12,8 @@ use anyhow::Result;
 use dizzi_contracts::{ReviewRequested, SessionStarted, StopRequested, ToolEnded};
 use serde_json::{json, Value};
 
-use crate::api::{spend, Model, Request, Settings, Spent, Usage};
+use crate::api::{parse_model, spend, Model, Provider, Request, Settings, Spent, Usage};
+use crate::failover::{self, Billing, Candidate, Exhausted, Now, Review};
 use crate::gating::OutputGate;
 use crate::harness::Harness;
 use crate::header::{self, Body, Ledger};
@@ -47,6 +48,30 @@ pub enum Origin {
     /// A review's findings: a continuation, as Claude Code's wake is.
     Review,
 }
+
+/// Builds the API for a provider; an error when it has no key.
+pub type BuildModel = Box<dyn Fn(&Provider) -> Result<Arc<dyn Model>> + Send>;
+/// How a provider's model is paid for.
+pub type BillingOf = Box<dyn Fn(&Provider, &str) -> Billing + Send>;
+
+/// What a session fails over with when its usage runs out
+/// (docs/failover.md). The session's `failover` is `None` with
+/// `--no-failover`, the ablation.
+pub struct Failover {
+    /// The chain, read when usage runs out, so an edit by `/failover`
+    /// applies at once.
+    pub chain: Box<dyn Fn() -> Result<Vec<failover::Entry>> + Send>,
+    /// The API for a provider; an error when it has no key.
+    pub build: BuildModel,
+    pub billing: BillingOf,
+    /// The reviewer's family, asked when usage runs out.
+    pub review: Box<dyn Fn() -> Review + Send>,
+    /// Models that ran out this session, as sessions label them.
+    pub tried: Vec<String>,
+}
+
+/// What a turn stopped with when usage ran out and no fallback is set.
+pub const NO_FALLBACKS: &str = "no fallback models are set (`/failover add provider:model` in a session, or ~/.dizzi/failover.toml); /model or --model switches now";
 
 /// How a turn ended.
 #[derive(Debug, Clone, PartialEq)]
@@ -89,6 +114,8 @@ pub struct Agent {
     /// dizzi's tools and the MCP tools, fixed for the session: changing
     /// the list would drop the session's thinking.
     tools: Value,
+    /// `None`: usage running out stops the turn (`--no-failover`).
+    pub failover: Option<Failover>,
 }
 
 /// A new session's own parts (`Agent::start`).
@@ -183,6 +210,7 @@ impl Agent {
             instructions: s.instructions,
             tools: tool_list(&workspace),
             workspace,
+            failover: None,
         })
     }
 
@@ -297,6 +325,7 @@ impl Agent {
             instructions: Vec::new(),
             tools: tool_list(&workspace),
             workspace,
+            failover: None,
         })
     }
 
@@ -349,12 +378,22 @@ impl Agent {
     /// the new model can take (`history::portable`), so a switch back sends
     /// the original again. Recorded, so a resume switches at the same point.
     pub fn switch(&mut self, model: Arc<dyn Model>, settings: Settings) -> Result<()> {
+        self.switch_for(model, settings, None)
+    }
+
+    /// `switch`, recording why when dizzi made it rather than the human.
+    fn switch_for(
+        &mut self,
+        model: Arc<dyn Model>,
+        settings: Settings,
+        reason: Option<&str>,
+    ) -> Result<()> {
         if settings.web != self.settings.web {
             anyhow::bail!(
                 "the web tools are fixed for a session: changing them would drop its thinking"
             );
         }
-        self.transcript.settings(&settings)?;
+        self.transcript.settings(&settings, reason)?;
         self.history
             .set_turn_scoped(settings.caps().turn_scoped_system);
         self.model = model;
@@ -458,7 +497,7 @@ impl Agent {
             if self.workspace.interrupt.raised() {
                 return self.interrupted(&prompt_id, vec![], usage, gate_blocks);
             }
-            let Some(resp) = self.ask(&tools)? else {
+            let Some(resp) = self.request(&tools)? else {
                 return self.interrupted(&prompt_id, vec![], usage, gate_blocks);
             };
             let u = Usage::of(&resp);
@@ -599,7 +638,7 @@ impl Agent {
         if self.workspace.interrupt.raised() {
             return Ok(false);
         }
-        let Some(resp) = self.ask(tools)? else {
+        let Some(resp) = self.request(tools)? else {
             return Ok(false);
         };
         let u = Usage::of(&resp);
@@ -628,6 +667,105 @@ impl Agent {
         self.push_meta(prompt_id, vec![json!({"type": "text", "text": wake})])?;
         self.say("dizzi: napped; continuing from the checkpoint");
         Ok(true)
+    }
+
+    /// One model request; when the model's usage is spent, the same
+    /// request on the first fallback that passes (docs/failover.md), and on
+    /// the next if that one is spent too. Without one, the turn stops with
+    /// what ran out and why no fallback was taken.
+    fn request(&mut self, tools: &Value) -> Result<Option<Value>> {
+        loop {
+            match self.ask(tools) {
+                Err(e) if e.is::<Exhausted>() => match self.fail_over() {
+                    Ok(said) => said.iter().for_each(|l| self.say(l)),
+                    Err(why) => return Err(e.context(why)),
+                },
+                r => return r,
+            }
+        }
+    }
+
+    /// Switches to the first fallback that passes every check, recorded with
+    /// its reason. Returns the lines to tell the human, or why none was
+    /// taken.
+    fn fail_over(&mut self) -> std::result::Result<Vec<String>, String> {
+        let Some(mut f) = self.failover.take() else {
+            return Err("failover is off for this session (--no-failover)".into());
+        };
+        let r = self.fail_over_with(&mut f);
+        self.failover = Some(f);
+        r
+    }
+
+    fn fail_over_with(&mut self, f: &mut Failover) -> std::result::Result<Vec<String>, String> {
+        let chain = (f.chain)().map_err(|e| format!("no failover: {e:#}"))?;
+        if chain.is_empty() {
+            return Err(NO_FALLBACKS.into());
+        }
+        let old = self.settings.model_label();
+        if !f.tried.contains(&old) {
+            f.tried.push(old.clone());
+        }
+        let mut models = Vec::new();
+        let mut candidates = Vec::new();
+        for entry in chain {
+            let (provider, name) = parse_model(&entry.model).map_err(|e| format!("{e:#}"))?;
+            let settings = Settings {
+                provider,
+                model: name,
+                ..self.settings.clone()
+            };
+            let (model, ready) = match (f.build)(&settings.provider) {
+                Ok(m) => {
+                    let ready = m
+                        .effort(settings.effort)
+                        .map(|_| ())
+                        .map_err(|e| format!("{e:#}"));
+                    (Some(m), ready)
+                }
+                Err(e) => (None, Err(format!("cannot be sent to: {e:#}"))),
+            };
+            models.push(model);
+            candidates.push(Candidate {
+                billing: (f.billing)(&settings.provider, &settings.model),
+                entry,
+                settings,
+                ready,
+            });
+        }
+        let review = (f.review)();
+        let now = Now {
+            current: &self.settings,
+            billing: (f.billing)(&self.settings.provider, &self.settings.model),
+            context: self.ledger.context_tokens,
+            tried: &f.tried,
+            review: &review,
+        };
+        let (picked, skipped) = failover::pick(&candidates, &now);
+        let Some(i) = picked else {
+            return Err(format!(
+                "no fallback could be taken: {}",
+                skipped.join("; ")
+            ));
+        };
+        let Some(model) = models[i].take() else {
+            return Err(format!(
+                "{} was picked but never built",
+                candidates[i].entry.model
+            ));
+        };
+        let settings = candidates[i].settings.clone();
+        let new = settings.model_label();
+        let reason = format!("failover: {old} ran out of usage");
+        self.switch_for(model, settings, Some(&reason))
+            .map_err(|e| format!("could not switch to {new}: {e:#}"))?;
+        let mut said = vec![format!(
+            "dizzi failover: {old} ran out of usage; now on {new} (/model switches back)"
+        )];
+        if !skipped.is_empty() {
+            said.push(format!("dizzi failover: skipped {}", skipped.join("; ")));
+        }
+        Ok(said)
     }
 
     /// One model request, shown as it streams. It runs on its own thread so
@@ -922,6 +1060,156 @@ mod tests {
         fn review(&self, _: &ReviewRequested) -> Option<String> {
             None
         }
+    }
+
+    /// A model whose usage is spent: every request is an `Exhausted` error.
+    #[derive(Default)]
+    struct RunsOut {
+        sent: Mutex<usize>,
+    }
+
+    impl Model for RunsOut {
+        fn send(&self, _: &Request, _: &AtomicBool, _: &mut dyn FnMut(Shown)) -> Result<Value> {
+            *self.sent.lock().unwrap() += 1;
+            Err(Exhausted {
+                what: "the Messages API".into(),
+                why: "credit balance is too low".into(),
+            }
+            .into())
+        }
+    }
+
+    /// Failover over `chain` (as `/failover add` takes each), where OpenAI
+    /// is served by `openai` and Ollama by `ollama`; Ollama is free.
+    fn failover_over(
+        chain: &[&str],
+        openai: Arc<dyn Model>,
+        ollama: Arc<dyn Model>,
+        review: Review,
+    ) -> Failover {
+        let chain: Vec<failover::Entry> = chain
+            .iter()
+            .map(|c| failover::Entry::parse_args(c).unwrap())
+            .collect();
+        Failover {
+            chain: Box::new(move || Ok(chain.clone())),
+            build: Box::new(move |p| match p {
+                Provider::OpenAI => Ok(openai.clone()),
+                Provider::Chat(n) if n == "ollama" => Ok(ollama.clone()),
+                p => anyhow::bail!("no key for {}", p.name()),
+            }),
+            billing: Box::new(|p, _| match p {
+                Provider::Chat(_) => Billing::Free,
+                _ => Billing::Metered,
+            }),
+            review: Box::new(move || review.clone()),
+            tried: Vec::new(),
+        }
+    }
+
+    fn agent_on(model: Arc<dyn Model>) -> (tempfile::TempDir, Agent) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("repo")).unwrap();
+        let ws = Workspace::new(&dir.path().join("repo"), false).unwrap();
+        let a = Agent::new(
+            model,
+            Arc::new(Recorder::default()),
+            ws,
+            Settings::default(),
+            None,
+            &dir.path().join("t"),
+            Box::new(crate::view::Plain::new(Box::new(std::io::sink()))),
+        )
+        .unwrap();
+        (dir, a)
+    }
+
+    #[test]
+    fn spent_usage_fails_over_mid_turn_resends_the_request_and_resumes_there() {
+        let spent = Arc::new(RunsOut::default());
+        let next = Scripted::new(vec![
+            reply(
+                "tool_use",
+                json!([{"type": "tool_use", "id": "t1", "name": "read_file", "input": {"path": "missing.rs"}}]),
+            ),
+            reply("end_turn", json!([{"type": "text", "text": "Done."}])),
+        ]);
+        let (_dir, mut a) = agent_on(spent.clone());
+        // The first fallback has no key; the second is taken.
+        a.failover = Some(failover_over(
+            &["anthropic:claude-x", "openai:gpt-b metered"],
+            next.clone(),
+            next.clone(),
+            Review::Off,
+        ));
+        let end = a.turn("go", Origin::Human).unwrap();
+        assert_eq!(end.text, "Done.");
+        assert_eq!(*spent.sent.lock().unwrap(), 1, "spent once, never again");
+        assert_eq!(next.seen.lock().unwrap().len(), 2);
+        assert_eq!(a.settings.model_label(), "openai:gpt-b");
+        assert_eq!(a.failover.as_ref().unwrap().tried, ["claude-opus-5-5"]);
+
+        let text = std::fs::read_to_string(a.transcript_path()).unwrap();
+        assert!(
+            text.contains("\"reason\":\"failover: claude-opus-5-5 ran out of usage\""),
+            "{text}"
+        );
+        let r = crate::resume::replay(&text).unwrap();
+        assert_eq!(r.settings, a.settings);
+        assert_eq!(r.history, a.history);
+    }
+
+    #[test]
+    fn without_a_fallback_that_passes_the_turn_stops_and_says_why() {
+        let spent: Arc<dyn Model> = Arc::new(RunsOut::default());
+        let msg = |a: &mut Agent| format!("{:#}", a.turn("go", Origin::Human).unwrap_err());
+
+        let (_d1, mut a) = agent_on(spent.clone());
+        let e = msg(&mut a);
+        assert!(
+            e.contains("--no-failover") && e.contains("credit balance is too low"),
+            "{e}"
+        );
+
+        let (_d2, mut a) = agent_on(spent.clone());
+        a.failover = Some(failover_over(
+            &[],
+            spent.clone(),
+            spent.clone(),
+            Review::Off,
+        ));
+        let e = msg(&mut a);
+        assert!(e.contains(NO_FALLBACKS), "{e}");
+
+        // The reviewer's family, and free to metered without `metered`.
+        let (_d3, mut a) = agent_on(spent.clone());
+        a.failover = Some(failover_over(
+            &["openai:gpt-b metered"],
+            spent.clone(),
+            spent.clone(),
+            Review::Family(failover::Family::OpenAI),
+        ));
+        let e = msg(&mut a);
+        assert!(e.contains("is the reviewer's family (OpenAI)"), "{e}");
+
+        // Every fallback spent too: each tried once, then the turn stops.
+        let (_d4, mut a) = agent_on(spent.clone());
+        a.failover = Some(failover_over(
+            &["openai:gpt-b metered", "ollama:qwen3"],
+            spent.clone(),
+            spent.clone(),
+            Review::Off,
+        ));
+        let e = msg(&mut a);
+        assert!(
+            e.contains("openai:gpt-b ran out earlier this session"),
+            "{e}"
+        );
+        assert!(e.contains("ollama:qwen3 is the model that ran out"), "{e}");
+        assert_eq!(
+            a.failover.as_ref().unwrap().tried,
+            ["claude-opus-5-5", "openai:gpt-b", "ollama:qwen3"]
+        );
     }
 
     fn reply(stop: &str, content: Value) -> Value {

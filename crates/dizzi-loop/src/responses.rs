@@ -355,8 +355,20 @@ impl http::Assembler for Events {
     }
 }
 
-/// A failure the API reported mid-stream. Its server errors are retried.
+/// A failure the API reported mid-stream. Its server errors are retried;
+/// spent usage is `Exhausted`, which the agent fails over on.
 fn failure(code: Option<&str>, message: Option<&str>) -> anyhow::Error {
+    if code.is_some_and(crate::failover::exhausted_code) {
+        let why = code
+            .and_then(|c| plan_error(c, None))
+            .map(|(m, _)| m)
+            .unwrap_or_else(|| message.unwrap_or("no message").to_string());
+        return crate::failover::Exhausted {
+            what: "the Responses API".into(),
+            why,
+        }
+        .into();
+    }
     if let Some((m, retryable)) = code.and_then(|c| plan_error(c, None)) {
         return StreamError {
             message: m,
@@ -631,6 +643,10 @@ mod tests {
         };
         assert!(fail("server_error").retryable);
         assert!(!fail("invalid_prompt").retryable);
+        let spent = Events::default()
+            .feed(r#"{"type": "error", "code": "insufficient_quota", "message": "quota"}"#)
+            .unwrap_err();
+        assert!(spent.is::<crate::failover::Exhausted>(), "{spent:#}");
         let e = Events::default()
             .feed(r#"{"type": "error", "code": "rate_limit_exceeded", "message": "slow down"}"#)
             .unwrap_err();
@@ -729,10 +745,11 @@ mod tests {
             None
         );
         assert_eq!(plan_refusal(500, "not json"), None);
-        // Mid-stream, the same codes read the same way.
+        // Mid-stream, the same codes read the same way; the spent limit is
+        // `Exhausted`, which is never retried and fails over.
         let e = failure(Some("subscription_sharing_usage_limit_exceeded"), None);
-        let e = e.downcast_ref::<StreamError>().unwrap();
-        assert!(!e.retryable && e.message.contains("usage limit"));
+        let e = e.downcast_ref::<crate::failover::Exhausted>().unwrap();
+        assert!(e.why.contains("usage limit"), "{e}");
     }
 
     /// A server that answers every request with `status` and `body` and
@@ -789,9 +806,13 @@ mod tests {
             messages: &msgs,
         };
         let stop = AtomicBool::new(false);
-        let e = m.send(&r, &stop, &mut |_| {}).unwrap_err().to_string();
+        let e = m.send(&r, &stop, &mut |_| {}).unwrap_err();
+        // A spent limit is `Exhausted`, so the session fails over on it,
+        // in the plan's own words.
+        assert!(e.is::<crate::failover::Exhausted>(), "{e:#}");
+        let e = e.to_string();
         assert!(
-            e.contains("the ChatGPT plan returned 429") && e.contains("usage limit"),
+            e.contains("the ChatGPT plan says the usage is spent") && e.contains("usage limit"),
             "{e}"
         );
         let head = seen.recv().unwrap().to_lowercase();

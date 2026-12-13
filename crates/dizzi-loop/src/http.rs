@@ -1,6 +1,8 @@
 //! A streaming POST to a model API, shared by the providers: retries what
 //! is retryable (408, 409, 429, 5xx, a dropped connection, a stream that
 //! broke off), honors `retry-after`, and gives up at once on an interrupt.
+//! Spent usage (`failover::exhausted`) is never retried: it is an
+//! `Exhausted` error, which the agent fails over on.
 //! What the stream's events mean is the provider's `Assembler`.
 
 use std::io::{BufRead, BufReader};
@@ -97,6 +99,13 @@ pub fn stream(
                 let should_retry = r.header("x-should-retry") != Some("false");
                 let text = r.into_string().unwrap_or_default();
                 let explained = p.explain.and_then(|f| f(code, &text));
+                if let Some(why) = crate::failover::exhausted(code, &text, retry_after) {
+                    return Err(crate::failover::Exhausted {
+                        what: p.what.to_string(),
+                        why: explained.map_or(why, |e| e.message),
+                    }
+                    .into());
+                }
                 let retryable = match &explained {
                     Some(e) => e.retry,
                     None => {
@@ -109,7 +118,11 @@ pub fn stream(
                         None => bail!("{} returned {code}: {}", p.what, error_message(&text)),
                     }
                 }
-                Duration::from_secs(retry_after.unwrap_or(1 << attempt).min(60))
+                Duration::from_secs(
+                    retry_after
+                        .unwrap_or(1 << attempt)
+                        .min(crate::failover::MAX_WAIT_SECS),
+                )
             }
             Err(e) => {
                 if attempt >= RETRIES {
@@ -170,6 +183,100 @@ pub fn error_message(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    /// A server that answers every request with `status`, `headers` and
+    /// `body`; the receiver gets one message per request.
+    fn serve(
+        status: u16,
+        headers: &'static str,
+        body: &'static str,
+    ) -> (String, std::sync::mpsc::Receiver<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut sent = vec![0; length];
+                std::io::Read::read_exact(&mut reader, &mut sent).unwrap();
+                let _ = tx.send(());
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        (url, rx)
+    }
+
+    struct Never;
+    impl Assembler for Never {
+        fn feed(&mut self, _: &str) -> Result<Option<Shown>> {
+            Ok(None)
+        }
+        fn finish(self: Box<Self>) -> Result<Value> {
+            unreachable!("no response in these tests streams")
+        }
+    }
+
+    fn post(url: &str) -> Result<Value> {
+        let agent = agent();
+        let body = serde_json::json!({});
+        let p = Post {
+            agent: &agent,
+            url,
+            headers: &[],
+            body: &body,
+            what: "the test API",
+            explain: None,
+        };
+        stream(&p, &AtomicBool::new(false), &mut |_| {}, &|| {
+            Box::new(Never)
+        })
+    }
+
+    #[test]
+    fn spent_usage_is_sent_once_and_is_an_exhausted_error() {
+        let (url, seen) = serve(
+            429,
+            "",
+            r#"{"error": {"code": "insufficient_quota", "message": "You exceeded your current quota"}}"#,
+        );
+        let e = post(&url).unwrap_err();
+        let x = e
+            .downcast_ref::<crate::failover::Exhausted>()
+            .unwrap_or_else(|| panic!("not exhausted: {e:#}"));
+        assert_eq!(x.why, "You exceeded your current quota");
+        assert_eq!(seen.try_iter().count(), 1, "spent usage is never retried");
+    }
+
+    #[test]
+    fn a_wait_longer_than_a_minute_is_spent_usage_not_a_retry() {
+        let (url, seen) = serve(
+            429,
+            "retry-after: 3600\r\n",
+            r#"{"error": {"message": "slow down"}}"#,
+        );
+        let e = post(&url).unwrap_err();
+        assert!(e.is::<crate::failover::Exhausted>(), "{e:#}");
+        assert!(format!("{e}").contains("rate limited for 3600s"), "{e}");
+        assert_eq!(seen.try_iter().count(), 1);
+    }
 
     #[test]
     fn error_bodies_give_their_message() {

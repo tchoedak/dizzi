@@ -7,6 +7,7 @@ pub mod anthropic;
 pub mod api;
 pub mod chat;
 pub mod chatgpt;
+pub mod failover;
 pub mod gating;
 pub mod harness;
 pub mod header;

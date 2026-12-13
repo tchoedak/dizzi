@@ -162,6 +162,17 @@ impl Accumulator {
                 self.done = true;
                 Ok(None)
             }
+            "error"
+                if ev["error"]["type"]
+                    .as_str()
+                    .is_some_and(crate::failover::exhausted_code) =>
+            {
+                Err(crate::failover::Exhausted {
+                    what: "the Messages API".into(),
+                    why: ev["error"]["message"].as_str().unwrap_or("").to_string(),
+                }
+                .into())
+            }
             "error" => Err(StreamError {
                 message: format!(
                     "the API sent an error mid-stream: {}: {}",
@@ -456,6 +467,10 @@ mod tests {
         let e = decode(&overloaded, &mut |_| {}).unwrap_err();
         let se = e.downcast_ref::<StreamError>().unwrap();
         assert!(se.retryable && se.message.contains("Overloaded"), "{e}");
+
+        let billing = overloaded.replace("overloaded_error", "billing_error");
+        let e = decode(&billing, &mut |_| {}).unwrap_err();
+        assert!(e.is::<crate::failover::Exhausted>(), "{e:#}");
 
         let bad = full.replace("\"text_delta\"", "\"sparkle_delta\"");
         assert!(decode(&bad, &mut |_| {})

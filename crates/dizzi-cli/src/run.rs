@@ -13,10 +13,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use dizzi_client::DaemonClient;
-use dizzi_loop::agent::{Agent, Origin, TurnEnd};
+use dizzi_loop::agent::{Agent, Failover, Origin, TurnEnd};
 use dizzi_loop::anthropic::Anthropic;
 use dizzi_loop::api::{parse_model, Effort, Model, Pricing, Provider, Settings, Spent, Usage};
 use dizzi_loop::chat::Chat;
+use dizzi_loop::failover::{self, Billing, Family, Review};
 use dizzi_loop::gating::GateStats;
 use dizzi_loop::harness::{Daemon, Detached, Harness};
 use dizzi_loop::mcp::{Mcp, McpTool, Started};
@@ -63,6 +64,9 @@ pub struct RunArgs {
     pub web: bool,
     /// Connect to the MCP servers in `mcp.toml` (false: `--no-mcp`).
     pub mcp: bool,
+    /// Go on with a fallback model when usage runs out (false:
+    /// `--no-failover`).
+    pub failover: bool,
     /// Fill the /model and /resume menus from the providers and sessions
     /// (false: `--no-complete`, the pools' ablation).
     pub complete: bool,
@@ -350,6 +354,24 @@ fn changed_settings(
     out
 }
 
+/// A note under the receipt: `!` in the gutter, the text wrapped at spaces
+/// past it, so the terminal never breaks a word.
+fn note_rows(note: &str, width: usize) -> Vec<Line> {
+    const GUTTER: usize = 7;
+    let text = crate::focus::wrap(note, width.saturating_sub(GUTTER + 1));
+    text.lines()
+        .enumerate()
+        .map(|(i, row)| {
+            let mark = if i == 0 { "!" } else { " " };
+            Line::new()
+                .push(Style::Plain, "  ")
+                .push(Style::Yellow, mark)
+                .push(Style::Plain, "    ")
+                .push(Style::Dim, row)
+        })
+        .collect()
+}
+
 /// What the gutter view prints after a turn: the answer only if it did
 /// not stream (a provider that sends it whole), then the receipt, dizzi's
 /// notes and the gate's line, past the gutter.
@@ -388,13 +410,7 @@ fn gutter_end(
         width.saturating_sub(1),
     ));
     for n in fin.notes.iter().filter(|n| *n != "dizzi: interrupted") {
-        lines.push(
-            Line::new()
-                .push(Style::Plain, "  ")
-                .push(Style::Yellow, "!")
-                .push(Style::Plain, "    ")
-                .push(Style::Dim, n.as_str()),
-        );
+        lines.extend(note_rows(n, width));
     }
     if let Some(g) = gate_line(&agent.gate.stats) {
         lines.push(
@@ -903,8 +919,9 @@ fn prompt_label(agent: &Agent) -> String {
     }
 }
 
-/// A REPL command: `/model`, `/effort`, `/theme`, `/new` (or `/clear`),
-/// `/resume` or `/exit`, with what follows it. Anything else, a path that
+/// A REPL command: `/model`, `/effort`, `/providers`, `/failover`,
+/// `/theme`, `/new` (or `/clear`), `/resume` or `/exit`, with what follows
+/// it. Anything else, a path that
 /// starts with `/` included, is a prompt.
 fn command(line: &str) -> Option<(&str, &str)> {
     let line = line.trim();
@@ -913,10 +930,11 @@ fn command(line: &str) -> Option<(&str, &str)> {
 }
 
 /// The REPL's commands, in the order the prompt's menu lists them.
-const COMMANDS: [&str; 8] = [
+const COMMANDS: [&str; 9] = [
     "/model",
     "/effort",
     "/providers",
+    "/failover",
     "/theme",
     "/new",
     "/resume",
@@ -935,6 +953,7 @@ fn completions() -> Vec<MenuCommand> {
                 MenuCommand::with_words(c, Effort::ALL.iter().map(|e| e.as_str().to_string()))
             }
             "/theme" => MenuCommand::with_words(c, THEMES.iter().map(|t| t.name.to_string())),
+            "/failover" => MenuCommand::with_words(c, ["add", "remove", "clear"].map(String::from)),
             "/model" | "/resume" => MenuCommand {
                 name: c.to_string(),
                 takes_arg: true,
@@ -1311,6 +1330,162 @@ fn switch_to(
     Ok(said)
 }
 
+/// What a session fails over with (docs/failover.md): the chain read from
+/// `failover.toml` each time usage runs out, so `/failover` applies at once.
+fn failover_for(home: &Path, review: bool) -> Failover {
+    let h = home.to_path_buf();
+    let (h1, h2, h3) = (h.clone(), h.clone(), h.clone());
+    Failover {
+        chain: Box::new(move || failover::load(&h)),
+        build: Box::new(move |p| build_model(&h1, p)),
+        billing: Box::new(move |p, m| billing(&h2, p, m)),
+        review: Box::new(move || {
+            if review {
+                reviewer_family(&h3)
+            } else {
+                Review::Off
+            }
+        }),
+        tried: Vec::new(),
+    }
+}
+
+/// How `model` is paid for. A price that cannot be read counts as
+/// metered, the case that needs consent.
+fn billing(home: &Path, provider: &Provider, model: &str) -> Billing {
+    match dizzi_loop::providers::pricing(home, provider, model) {
+        Ok(Pricing::Free) => Billing::Free,
+        Ok(Pricing::Plan) => Billing::Plan,
+        _ => Billing::Metered,
+    }
+}
+
+/// The family of the model that reviews this session's turns, as dizzid
+/// will pick it: `[review]` in config.toml, `auto` resolved by what is on
+/// PATH, and dizzi's own agent without a model on the last model used.
+fn reviewer_family(home: &Path) -> Review {
+    use dizzid::config::FixerConfig;
+    let cfg = match dizzid::config::Config::load(home) {
+        Ok(c) => c,
+        Err(e) => return Review::Unknown(format!("config.toml does not read: {e:#}")),
+    };
+    if !cfg.review.enabled {
+        return Review::Off;
+    }
+    let named = |m: &str| match parse_model(m) {
+        Ok((p, name)) => Review::Family(failover::family(&p, &name)),
+        Err(e) => Review::Unknown(format!("review.reviewer.model: {e:#}")),
+    };
+    match cfg.review.reviewer.resolve(dizzid::util::on_path) {
+        FixerConfig::Claude { .. } => Review::Family(Family::Anthropic),
+        FixerConfig::Codex { model: None } => Review::Family(Family::OpenAI),
+        FixerConfig::Codex { model: Some(m) } => Review::Family(failover::family(
+            &Provider::Chat("codex".into()),
+            &m,
+        )),
+        FixerConfig::Dizzi { model: Some(m) } => named(&m),
+        FixerConfig::Dizzi { model: None } => match crate::last::load(home) {
+            Ok(l) => match l.settings() {
+                Ok(s) => Review::Family(failover::family(&s.provider, &s.model)),
+                Err(e) => Review::Unknown(format!("{e:#}")),
+            },
+            Err(e) => Review::Unknown(format!("{e:#}")),
+        },
+        FixerConfig::Command { .. } => Review::Unknown(
+            "review.reviewer is a command; name an agent and model in config.toml, or run with --no-review"
+                .into(),
+        ),
+        FixerConfig::Auto => Review::Unknown("review.reviewer did not resolve".into()),
+    }
+}
+
+/// `/failover`: lists the fallbacks, or edits `failover.toml` with
+/// `add provider:model [metered] [context=N]`, `remove N|provider:model`
+/// or `clear`. Returns what to tell the human.
+fn failover_command(session: Option<&Failover>, home: &Path, arg: &str) -> Result<String> {
+    let mut chain = failover::load(home)?;
+    let (verb, rest) = arg
+        .split_once(char::is_whitespace)
+        .map_or((arg, ""), |(v, r)| (v, r.trim()));
+    let said = match verb {
+        "" => return Ok(failover_listing(session, home, &chain)),
+        "add" => {
+            let e = failover::Entry::parse_args(rest)?;
+            if let Some(i) = chain.iter().position(|c| c.model == e.model) {
+                anyhow::bail!("{} is already fallback {}", e.model, i + 1);
+            }
+            let (provider, _) = parse_model(&e.model)?;
+            build_model(home, &provider)
+                .with_context(|| format!("{} cannot be a fallback", e.model))?;
+            chain.push(e.clone());
+            format!("fallback {}: {}", chain.len(), e.describe())
+        }
+        "remove" => {
+            let i = match rest.parse::<usize>() {
+                Ok(n) if (1..=chain.len()).contains(&n) => n - 1,
+                Ok(n) => anyhow::bail!("there is no fallback {n}; /failover lists them"),
+                Err(_) => {
+                    let m = failover::Entry::parse_args(rest)?.model;
+                    chain
+                        .iter()
+                        .position(|c| c.model == m)
+                        .with_context(|| format!("{m} is not a fallback; /failover lists them"))?
+                }
+            };
+            format!("removed fallback {}: {}", i + 1, chain.remove(i).model)
+        }
+        "clear" if rest.is_empty() => {
+            chain.clear();
+            "no fallbacks: when usage runs out, the turn stops and says so".into()
+        }
+        _ => anyhow::bail!(
+            "{arg:?}: /failover takes add provider:model [metered] [context=N], remove N, or clear"
+        ),
+    };
+    failover::save(home, &chain)?;
+    Ok(match session {
+        Some(_) => said,
+        None => format!("{said}; this session runs with --no-failover, so new sessions use it"),
+    })
+}
+
+/// `/failover` alone: the chain, where it lives, and what would stop a
+/// fallback that depends on the session rather than the model.
+fn failover_listing(session: Option<&Failover>, home: &Path, chain: &[failover::Entry]) -> String {
+    let file = tilde(&failover::path(home));
+    let mut out = if chain.is_empty() {
+        format!("no fallbacks ({file}): when usage runs out, the turn stops and says so")
+    } else {
+        let list: Vec<String> = chain
+            .iter()
+            .enumerate()
+            .map(|(i, e)| format!("{} {}", i + 1, e.describe()))
+            .collect();
+        format!("fallbacks, in order ({file}): {}", list.join(", "))
+    };
+    match session {
+        None => {
+            out.push_str("\nthis session runs with --no-failover: usage running out stops the turn")
+        }
+        Some(f) => {
+            match (f.review)() {
+                Review::Off => {}
+                Review::Family(fam) => out.push_str(&format!(
+                    "\nthe reviewer is {fam}: a fallback in that family is skipped while review is on"
+                )),
+                Review::Unknown(why) => out.push_str(&format!(
+                    "\nno fallback is taken while review is on: the reviewer's family is unknown ({why})"
+                )),
+            }
+            if !f.tried.is_empty() {
+                out.push_str(&format!("\nran out this session: {}", f.tried.join(", ")));
+            }
+        }
+    }
+    out.push_str("\n/failover add provider:model [metered] [context=N] · remove N · clear");
+    out
+}
+
 /// `/providers`: the guide over the session. A model picked there is
 /// switched to as `/model` would; returns what to tell the human, if
 /// anything changed the session.
@@ -1554,6 +1729,12 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     agent.header = args.header;
     agent.gating = args.gating;
     agent.nap_at = args.nap_at;
+    if args.failover {
+        // A chain that does not read stops the run here, not when usage
+        // runs out.
+        failover::load(home).context("fix it, or run with --no-failover")?;
+        agent.failover = Some(failover_for(home, args.review));
+    }
     let nap = args.nap_at.map_or("off".to_string(), |n| {
         if n % 1000 == 0 {
             format!("at {}k", n / 1000)
@@ -1884,6 +2065,14 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
                         remember(home, &last);
                         eprintln!("dizzi: {said}");
                     }
+                    Err(e) => eprintln!("dizzi: {e:#}"),
+                }
+                continue;
+            }
+            Input::Line(l) if command(&l).is_some_and(|(w, _)| w == "/failover") => {
+                let (_, arg) = command(&l).unwrap_or_default();
+                match failover_command(agent.failover.as_ref(), home, arg) {
+                    Ok(said) => eprintln!("dizzi: {said}"),
                     Err(e) => eprintln!("dizzi: {e:#}"),
                 }
                 continue;
@@ -2234,6 +2423,114 @@ mod tests {
         );
         assert!(pick_theme("neon", cur).is_err());
         assert_eq!(command("/theme ink"), Some(("/theme", "ink")));
+    }
+
+    #[test]
+    fn a_long_note_wraps_at_spaces_under_its_mark() {
+        let note = "dizzi failover: skipped openai:gpt-b would move this free session onto metered billing";
+        let rows: Vec<String> = note_rows(note, 40).iter().map(|l| l.render(None)).collect();
+        assert!(rows.len() > 1, "{rows:?}");
+        assert!(rows[0].starts_with("  !    dizzi failover:"), "{rows:?}");
+        for r in &rows[1..] {
+            assert!(r.starts_with("       ") && !r.trim().is_empty(), "{rows:?}");
+        }
+        for r in &rows {
+            assert!(r.chars().count() <= 40, "{r:?} is wider than 40");
+        }
+        // Every word whole: the rows joined give the note back.
+        let joined: Vec<&str> = rows
+            .iter()
+            .flat_map(|r| r.split_whitespace())
+            .skip(1)
+            .collect();
+        assert_eq!(joined.join(" "), note);
+        assert_eq!(note_rows("short", 40).len(), 1);
+    }
+
+    #[test]
+    fn failover_lists_adds_removes_and_clears_the_file() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let session = Failover {
+            review: Box::new(|| Review::Family(Family::Anthropic)),
+            ..failover_for(h, false)
+        };
+        let run = |arg: &str| failover_command(Some(&session), h, arg);
+        assert!(run("").unwrap().starts_with("no fallbacks"));
+        assert_eq!(
+            run("add ollama:qwen3 context=32000").unwrap(),
+            "fallback 1: ollama:qwen3 · context 32000"
+        );
+        // A provider with no key is refused, as /model refuses it.
+        let e = format!("{:#}", run("add openai:gpt-x metered").unwrap_err());
+        assert!(e.contains("openai:gpt-x cannot be a fallback"), "{e}");
+        assert!(run("add ollama:qwen3")
+            .unwrap_err()
+            .to_string()
+            .contains("already fallback 1"));
+        assert!(run("add ollama:big metered").is_ok());
+        let listed = run("").unwrap();
+        assert!(
+            listed.contains("1 ollama:qwen3 · context 32000, 2 ollama:big · metered"),
+            "{listed}"
+        );
+        assert!(listed.contains("the reviewer is Anthropic"), "{listed}");
+        assert_eq!(
+            failover::load(h).unwrap().len(),
+            2,
+            "every edit is written to failover.toml"
+        );
+        assert!(run("remove 3").is_err());
+        assert_eq!(
+            run("remove ollama:qwen3").unwrap(),
+            "removed fallback 1: ollama:qwen3"
+        );
+        assert_eq!(run("remove 1").unwrap(), "removed fallback 1: ollama:big");
+        assert!(run("add ollama:a").is_ok());
+        assert!(run("clear").unwrap().starts_with("no fallbacks"));
+        assert!(failover::load(h).unwrap().is_empty());
+        assert!(run("reorder").is_err());
+        assert!(run("clear all").is_err());
+        // With --no-failover the file is still edited, and the human told.
+        let said = failover_command(None, h, "add ollama:a").unwrap();
+        assert!(said.ends_with("so new sessions use it"), "{said}");
+        assert!(failover_command(None, h, "")
+            .unwrap()
+            .contains("--no-failover"));
+    }
+
+    #[test]
+    fn the_reviewers_family_follows_dizzids_config() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let with = |toml: &str| {
+            std::fs::write(h.join("config.toml"), toml).unwrap();
+            reviewer_family(h)
+        };
+        assert_eq!(with("[review]\nenabled = false\n"), Review::Off);
+        assert_eq!(
+            with("[review.reviewer]\nkind = \"claude\"\n"),
+            Review::Family(Family::Anthropic)
+        );
+        assert_eq!(
+            with("[review.reviewer]\nkind = \"codex\"\n"),
+            Review::Family(Family::OpenAI)
+        );
+        assert_eq!(
+            with("[review.reviewer]\nkind = \"dizzi\"\nmodel = \"ollama:qwen3\"\n"),
+            Review::Family(Family::Other("qwen3".into()))
+        );
+        // Dizzi's own agent without a model runs on the last model used.
+        std::fs::write(h.join(crate::last::FILE), r#"{"model": "openai:gpt-x"}"#).unwrap();
+        assert_eq!(
+            with("[review.reviewer]\nkind = \"dizzi\"\n"),
+            Review::Family(Family::OpenAI)
+        );
+        assert!(matches!(
+            with("[review.reviewer]\nkind = \"command\"\nargv = [\"x\"]\n"),
+            Review::Unknown(_)
+        ));
+        assert!(matches!(with("[review"), Review::Unknown(_)));
     }
 
     #[test]
