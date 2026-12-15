@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>A - Model-first wizard · dizzi failover setup</title>
+<link rel="stylesheet" href="style.css"></head>
+<body>
+<div class="nav"><a href="index.html">← all mockups</a> <b>A - Model-first wizard</b> · <a href="c-suggestion.html">C - Automatic chain</a> · <a href="b-list.html">B - Manage screen</a></div>
+<h1>A - Model-first wizard</h1>
+<p class="lede">The non-automatic door. It starts by asking which model to set failover <b>for</b> - an interaction shaped like <code>/model</code> - and then walks the same questions for the model that follows it in the chain. One pass adds one fallback; running it twice builds a chain of two. Consents stay separate questions. The picker is provider first, ←→ opens that provider's models (most used first, where dizzi can tell), and ★ marks dizzi's recommendation - the algorithm behind it is deliberately not specified here; it is an open question on the index (reasoned before building).</p>
+
+<div class="step"><div class="note"><b>1. The front door.</b><br>Grown out of the run-out stop. Which door you pick decides the rest: C's derive-and-confirm, or this walk-through. Esc keeps today's stop. <code>/failover setup</code> opened mid-session shows the same menu.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+<span class="a">›</span> fix the flaky cache test
+
+<span class="err">✗</span> <span class="b">claude-opus-5-5 ran out of usage.</span> <span class="d">The turn stopped; nothing was sent elsewhere.</span>
+<span class="f">  No fallback chain is set up (~/.dizzi/failover.toml does not exist).</span>
+
+  <span class="h">Set up a fallback chain?</span>
+<span class="a">  › Set up a chain for me</span><span class="d">      dizzi derives it from what is set up; one confirm</span>
+<span class="d">    Set up for a specific model</span><span class="d">  pick the model, then what follows it</span>
+<span class="d">    Not now</span><span class="d">                    add by hand later with /failover add</span>
+<span class="f">    ↑↓ select · enter picks · esc quits</span>
+</pre></div></div>
+
+<div class="step"><div class="note"><b>2. Which model is the chain for?</b><br>The <code>/model</code> shape: providers first, ←→ opens the models, enter goes into the models column. The ★ sits on the model dizzi would recommend - the row it would start on if this were a first-run <code>/model</code> - and moves with the ←→, so the other columns carry no decoys. Footer names it: <code>★ = the model most sessions here start on (30 days) · docs/failover-setup.md</code>, the rule the doc proposes.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+  <span class="h">Set failover for which model?</span>
+<span class="a">  › Anthropic</span><span class="d">   claude-opus-5-5 ★ · claude-sonnet-5-5 · claude-fable-5-2</span>
+<span class="d">    OpenAI</span><span class="d">     gpt-5.5 · gpt-5.5-mini · codex-mini</span>
+<span class="d">    Ollama</span><span class="d">     qwen3-coder:30b · qwen3:8b · llama3.2:3b</span>
+<span class="d">    Another host</span><span class="d">  OpenRouter, Groq, Together, LM Studio, custom</span>
+
+<span class="a">  ←→</span> <span class="d">open a provider's models</span>
+<span class="f">    ↑↓ provider · ←→ models · enter picks the ★ model</span>
+<span class="f">    ★ = the model most sessions here start on (30 days) · docs/failover-setup.md</span>
+</pre></div></div>
+
+<div class="step"><div class="note"><b>3. The models column, entered.</b><br>Anthropic's column open: the ★ model first (dizzi's recommendation, its reason in the footer), then the rest most used first from this home's transcripts - frequency is derivable, with a fallback stated when it cannot be. Enter selects the row the cursor is on, ★ or not; ★ moves only when the column changes.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+  <span class="h">Set failover for which model?</span>
+<span class="a">  › claude-opus-5-5</span><span class="a"> ★</span><span class="d">    12 most-used sessions this month</span>
+<span class="d">    claude-sonnet-5-5</span><span class="d">    8 sessions</span>
+<span class="d">    claude-fable-5-2</span><span class="d">     2 sessions</span>
+
+<span class="a">  ←</span> <span class="d">back to providers ·</span> <span class="a">enter</span> <span class="d">pick for the chain's source</span>
+<span class="f">    ★ the model most sessions here start on (30 days); tie broken by the last model used · docs/failover-setup.md</span>
+</pre></div></div>
+
+<div class="step"><div class="note"><b>4. The source is set; now the follower.</b><br>The record line says what the chain is for. The follower list is ordered by the costs table in <code>docs/failover.md</code>: same vendor and same bill first, free targets next, cross-vendor metered last. The ★ is the first one none of the built checks refuse.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+  <span class="ok">✓</span> <span class="d">for</span>      claude-opus-5-5 (anthropic · metered)
+
+  <span class="h">When it runs out, fall back to?</span>
+<span class="a">  › anthropic:claude-sonnet-5-5</span><span class="d">  metered · same vendor, same bill · ★ dizzi's pick</span>
+<span class="d">    ollama:qwen3-coder:30b</span><span class="d">     free · localhost:11434 answers</span>
+<span class="d">    openai:gpt-5.5</span><span class="d">            metered · asks about billing next</span>
+<span class="d">    Type another</span><span class="d">              provider:model, as /failover add takes it</span>
+
+<span class="f">    ★ the first candidate the costs order (failover-setup.md) puts first that no built check refuses</span>
+</pre></div></div>
+
+<div class="step"><div class="note"><b>5. Another provider in the follower list.</b><br>The provider-first shape again, now for the follower: ←→ between providers, models column inside, ★ on the recommended fallback for a claude-session. Hosts with no model list (a custom URL) go straight to a typed <code>provider:model</code>.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+  <span class="ok">✓</span> <span class="d">for</span>      claude-opus-5-5 (anthropic · metered)
+
+  <span class="h">Fall back to which provider?</span>
+<span class="a">  › OpenAI</span><span class="d">     gpt-5.5 ★ · gpt-5.5-mini · codex-mini</span>
+<span class="d">    Ollama</span><span class="d">     qwen3-coder:30b · qwen3:8b</span>
+<span class="d">    Another host</span><span class="d">  OpenRouter, Groq, Together, LM Studio, custom</span>
+<span class="f">    ↑↓ provider · ←→ models · esc back · enter picks into the column</span>
+</pre></div></div>
+
+<div class="step"><div class="note"><b>6. The metered consent, still its own question.</b><br>The follower is metered and the source is a plan model, so the question fires with <code>refusal</code>'s own wording. Default No: the entry can stay, it just never runs from a plan or free source. Saying Yes is the whole consent.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+  <span class="ok">✓</span> <span class="d">for</span>      claude-opus-5-5 (anthropic · metered)
+  <span class="ok">✓</span> <span class="d">follower</span> openai:gpt-5.5
+  <span class="w">?</span> <span class="w">cost</span>     <span class="w">would move this plan session onto metered billing</span>
+
+  <span class="h">May this follower move you onto metered billing when it runs?</span>
+<span class="a">  › No</span><span class="d">      keeps metered off; pick skips it from a plan or free source</span>
+<span class="d">    Yes</span><span class="d">     writes metered = true</span>
+<span class="f">    ↑↓ select · enter picks · esc goes back</span>
+</pre></div></div>
+
+<div class="step"><div class="note"><b>7. The reviewer's family, still a real question.</b><br>The reviewer resolves to the session model's family, so a same-vendor follower is decorrelated-out by 11.1. The wizard warns with the runtime's line and asks; default Drop. Keeping it is possible (review could be off later) and the file records the choice as a comment, not a flag that turns the check off.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+  <span class="ok">✓</span> <span class="d">follower</span>  anthropic:claude-sonnet-5-5 · metered = true
+  <span class="w">!</span> <span class="w">is the reviewer's family (Anthropic): review would check its own family's work</span>
+
+  <span class="h">Keep a follower review cannot decorrelate from?</span>
+<span class="a">  › Drop it</span><span class="d">        pick refuses it on every turn review is on</span>
+<span class="d">    Keep it</span><span class="d">        stays in the chain with a comment in the file saying why</span>
+<span class="f">    ↑↓ select · enter picks · esc goes back</span>
+</pre></div></div>
+
+<div class="step"><div class="note"><b>8. The context window, only when it cannot be read.</b><br>Optional, and asked last. Free local hosts are sized automatically where the server tells dizzi; a fallback of provider:model with no list goes here. Declaring none means no check: a request past the window is refused loudly by its provider.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+  <span class="ok">✓</span> <span class="d">follower</span>  openai:gpt-5.5 · metered = true
+  <span class="w">?</span> <span class="w">context</span>  <span class="w">no check without it: a request past the window is refused by the host</span>
+
+  <span class="h">How many tokens does openai:gpt-5.5 hold?</span>
+<span class="a">  › 400000</span>
+<span class="d">    128000</span>
+<span class="d">    Do not declare one</span><span class="d">   no context check for this follower</span>
+<span class="f">    ↑↓ select · type a number · enter picks · esc goes back</span>
+</pre></div></div>
+
+<div class="step"><div class="note"><b>9. Confirm: render the file before writing it.</b><br>One pass, one entry, so the confirm is the single <code>[[fallback]]</code> that pass adds - appended under what is already there. The checks re-run against a session like this one. Nothing is written before this screen.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+  <span class="ok">✓</span> <span class="d">for</span>      claude-opus-5-5
+  <span class="ok">✓</span> <span class="d">follower</span> anthropic:claude-sonnet-5-5 · metered = true · context = 400000
+
+  <span class="f">Appends to ~/.dizzi/failover.toml</span>
+  <span class="c">[[fallback]]</span>
+  <span class="c">model = "anthropic:claude-sonnet-5-5"</span>
+  <span class="c">metered = true</span>      <span class="c"># may move a plan session onto metered billing</span>
+  <span class="c">context = 400000</span>
+
+  <span class="h">Write it?</span>
+<span class="a">  › Write it</span>
+<span class="d">    Go back</span>
+<span class="d">    Discard</span>
+<span class="f">    ↑↓ select · enter picks · esc goes back</span>
+</pre></div></div>
+
+<div class="step"><div class="note"><b>10. Back in the session; the offer to continue.</b><br>After the first write the wizard offers the next follower for the same source, or the next source - so a chain grows a link at a time without the menu again. Saying not now ends with the record and the banner line.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+  <span class="ok">✓</span> <span class="d">written</span>  ~/.dizzi/failover.toml · 1 fallback for claude-opus-5-5
+
+  <span class="h">Set up the next follower for claude-opus-5-5?</span>
+<span class="a">  › Yes, pick the next one</span>
+<span class="d">    No, set one up for another model</span>
+<span class="d">    Done for now</span>
+<span class="f">    ↑↓ select · enter picks · esc quits</span>
+</pre></div></div>
+
+<div class="step"><div class="note"><b>11. The second source, same shape.</b><br>Source 1 is in the chain; the picker marks it and lets you add its next follower, or ←→ to another source entirely. The questions are the same as the first pass; only the record line moves on.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+  <span class="ok">✓</span> <span class="d">written</span>  ~/.dizzi/failover.toml · claude-opus-5-5 → anthropic:claude-sonnet-5-5
+
+  <span class="h">Set failover for which model?</span>
+<span class="a">  › Anthropic</span><span class="d">   claude-opus-5-5 ✓ in chain · claude-sonnet-5-5 · claude-fable-5-2</span>
+<span class="d">    OpenAI</span><span class="d">     gpt-5.5 ★ · gpt-5.5-mini · codex-mini</span>
+<span class="d">    Ollama</span><span class="d">     qwen3-coder:30b ★ · qwen3:8b</span>
+<span class="d">    Another host</span><span class="d">  OpenRouter, Groq, Together, LM Studio, custom</span>
+<span class="f">    ↑↓ provider · ←→ models · enter picks the ★ model</span>
+</pre></div></div>
+
+<div class="step"><div class="note"><b>12. The record and the banner.</b><br>Same record block as before. <code>/failover</code> alone still lists the chain; <code>/failover edit</code> opens B. The failed turn is not retried automatically - the next prompt takes the first fallback that passes.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+  <span class="ok">✓</span> <span class="d">chain</span>     <span class="ok">written to ~/.dizzi/failover.toml</span> · 2 fallbacks
+  <span class="ok">✓</span> <span class="d">next</span>      anthropic:claude-sonnet-5-5 (for claude-opus-5-5) · then openai:gpt-5.5 (for gpt-5.5)
+
+<span class="a">[-_-]</span><span class="d">ᶻ</span><span class="b">  dizzi 0.0.3</span><span class="d"> · claude-sonnet-5-5 · sandbox on</span>
+<span class="f">failover on · 2 fallbacks in ~/.dizzi/failover.toml · reviewer family anthropic</span>
+
+<span class="a">[-_-]</span><span class="d">ᶻ</span> <span class="f">claude-opus-5-5 · high</span>                          <span class="f">/ commands · \⏎ newline</span>
+<span class="a">›</span> <span class="cur"> </span>
+</pre></div></div>
+
+<div class="shared"><h2>The same in all takes</h2><ul>
+  <li><b>Front door:</b> the run-out stop with no usable chain grows the menu of index's first line; <code>/failover setup</code> opens the same menu. <code>dizzi run -p</code> never opens a wizard.</li>
+  <li><b>Append, never overwrite:</b> each pass appends one entry under what is already there, in place, comments surviving; a file that does not read is shown, never emptied.</li>
+  <li><b>The checks are the built ones:</b> every refusal shown is <code>failover::refusal</code>'s line; consents (metered, reviewer family) default to No / Drop.</li>
+  <li><b>Ablation:</b> <code>DIZZI_FAILOVER_SETUP=off</code> keeps today's stop text and a bare <code>/failover</code>.</li>
+</ul></div>
+</body></html>
