@@ -43,15 +43,15 @@ pub fn rank(c: &Candidate, now: &Now) -> Rank {
     }
 }
 
-/// The fallback to mark: the first in the costs order that no built check
-/// refuses. Ties go to a declared context window (it was checked), then the
-/// cheaper known output price, then the name. `None` when every candidate
-/// is refused: the wizard then marks nothing rather than a refused row.
-pub fn recommend_fallback(
+/// `candidates` in the costs order, refused ones included: the order the
+/// wizard lists followers in. Ties go to a declared context window (it
+/// was checked), then the cheaper known output price, then the name, so
+/// the order never depends on the order the candidates came in.
+pub fn costs_order(
     candidates: &[Candidate],
     now: &Now,
     out_price: impl Fn(&Candidate) -> Option<f64>,
-) -> Option<usize> {
+) -> Vec<usize> {
     let key = |c: &Candidate| (rank(c, now), c.entry.context.is_none());
     let price = |a: Option<f64>, b: Option<f64>| match (a, b) {
         (Some(a), Some(b)) => a.total_cmp(&b),
@@ -59,17 +59,146 @@ pub fn recommend_fallback(
         (None, Some(_)) => Ordering::Greater,
         (None, None) => Ordering::Equal,
     };
-    candidates
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| refusal(c, now).is_none())
-        .min_by(|(_, a), (_, b)| {
-            key(a)
-                .cmp(&key(b))
-                .then_with(|| price(out_price(a), out_price(b)))
-                .then_with(|| a.entry.model.cmp(&b.entry.model))
-        })
-        .map(|(i, _)| i)
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    order.sort_by(|&i, &j| {
+        let (a, b) = (&candidates[i], &candidates[j]);
+        key(a)
+            .cmp(&key(b))
+            .then_with(|| price(out_price(a), out_price(b)))
+            .then_with(|| a.entry.model.cmp(&b.entry.model))
+    });
+    order
+}
+
+/// The fallback to mark: the first in the costs order that no built check
+/// refuses. `None` when every candidate is refused: the wizard then marks
+/// nothing rather than a refused row.
+pub fn recommend_fallback(
+    candidates: &[Candidate],
+    now: &Now,
+    out_price: impl Fn(&Candidate) -> Option<f64>,
+) -> Option<usize> {
+    costs_order(candidates, now, out_price)
+        .into_iter()
+        .find(|&i| refusal(&candidates[i], now).is_none())
+}
+
+/// Taking `c` would move the session onto metered billing: the wizard
+/// asks for the `metered` consent, defaulting to No.
+pub fn needs_metered(c: &Candidate, now: &Now) -> bool {
+    c.billing == Billing::Metered && now.billing != Billing::Metered
+}
+
+/// Why `c` cannot be taken even with the `metered` consent the wizard
+/// asks for: `refusal`'s own line, so no wording drifts from the runtime.
+pub fn refusal_with_consent(c: &Candidate, now: &Now) -> Option<String> {
+    let mut consented = c.clone();
+    consented.entry.metered = true;
+    refusal(&consented, now)
+}
+
+/// At most this many fallbacks are proposed: the cheap same-bill model,
+/// the free local backstop and one more vendor cover a real run-out.
+pub const MAX_PROPOSED: usize = 3;
+
+/// What "Set up a chain for me" proposes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proposal {
+    /// Indexes into the candidates, in the order to write them.
+    pub chain: Vec<usize>,
+    /// Candidates a built check refuses, each with `refusal`'s line. Shown,
+    /// never hidden.
+    pub dropped: Vec<(usize, String)>,
+}
+
+/// The derivation (docs/failover-setup.md): every candidate checked by
+/// `refusal` (with the `metered` consent assumed, since the confirm asks
+/// for it), the rest in the costs order, cut to `MAX_PROPOSED`. The pool
+/// is only what providers listed: this never invents a model.
+pub fn derive(
+    candidates: &[Candidate],
+    now: &Now,
+    out_price: impl Fn(&Candidate) -> Option<f64>,
+) -> Proposal {
+    let mut p = Proposal {
+        chain: Vec::new(),
+        dropped: Vec::new(),
+    };
+    for i in costs_order(candidates, now, out_price) {
+        match refusal_with_consent(&candidates[i], now) {
+            Some(why) => p.dropped.push((i, why)),
+            None if p.chain.len() < MAX_PROPOSED => p.chain.push(i),
+            None => {}
+        }
+    }
+    p
+}
+
+/// Whether a listed model is one a session can talk to. Providers list
+/// everything their key reaches (OpenAI's list holds embeddings, speech
+/// and image models); those are left out of the followers by name, so a
+/// derivation never proposes one.
+pub fn for_chat(model: &str) -> bool {
+    const NOT_CHAT: [&str; 13] = [
+        "embed",
+        "tts",
+        "whisper",
+        "dall-e",
+        "moderation",
+        "transcribe",
+        "audio",
+        "realtime",
+        "image",
+        "babbage",
+        "davinci",
+        "sora",
+        "rerank",
+    ];
+    let m = model.to_lowercase();
+    !NOT_CHAT.iter().any(|w| m.contains(w))
+}
+
+/// Why a fallback sits where it does, as a row says it.
+pub fn reason(r: Rank) -> &'static str {
+    match r {
+        Rank::SameBill => "same vendor, same bill",
+        Rank::Free => "no bill, stays on this machine",
+        Rank::SameVendorNewBill => "same vendor, a new bill",
+        Rank::CrossVendor => "another vendor, no new bill",
+        Rank::CrossVendorNewBill => "another vendor, a new bill",
+    }
+}
+
+/// Sessions started this long ago or less count toward the source ★.
+pub const START_WINDOW_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// The model a session started on and when, from its transcript's first
+/// line (the `dizzi_session` entry), labelled as sessions label models.
+/// `None` for a line that is not one.
+pub fn session_start(first_line: &str) -> Option<(String, i64)> {
+    let v: serde_json::Value = serde_json::from_str(first_line).ok()?;
+    if v["subtype"] != "dizzi_session" {
+        return None;
+    }
+    let provider = v["provider"].as_str()?;
+    let model = v["model"].as_str()?;
+    let at = dizzi_episodes::prompts::parse_rfc3339(v["timestamp"].as_str()?)?;
+    let label = crate::api::Settings {
+        provider: provider.parse().ok()?,
+        model: model.to_string(),
+        ..crate::api::Settings::default()
+    }
+    .model_label();
+    Some((label, at))
+}
+
+/// The order a models column is shown in: the ★ first, then the most
+/// started, then the provider's own order.
+pub fn usage_order(models: &[String], starts: &[String], star: Option<usize>) -> Vec<usize> {
+    let count = |m: &String| starts.iter().filter(|s| *s == m).count();
+    let mut order: Vec<usize> = (0..models.len()).collect();
+    order.sort_by_key(|&i| (Some(i) != star, std::cmp::Reverse(count(&models[i])), i));
+    order
 }
 
 /// The model to mark when asking which model a chain is for. `models` is
@@ -262,5 +391,116 @@ mod tests {
             Some(1)
         );
         assert_eq!(recommend_source(&models, None, &[], None), None);
+    }
+
+    #[test]
+    fn the_derivation_checks_orders_and_cuts_to_three_never_hiding_a_refusal() {
+        let current = settings("chatgpt:gpt-5.5");
+        let review = Review::Family(Family::Anthropic);
+        let n = now(&current, Billing::Plan, &review);
+        let mut no_key = candidate("openai:gpt-4.1", Billing::Metered);
+        no_key.ready = Err("no key".into());
+        let cands = [
+            candidate("anthropic:claude-sonnet-5-5", Billing::Metered),
+            candidate("openai:gpt-5.5", Billing::Metered),
+            candidate("ollama:qwen3:8b", Billing::Free),
+            candidate("chatgpt:gpt-5.5", Billing::Plan),
+            candidate("chatgpt:gpt-5.5-mini", Billing::Plan),
+            no_key,
+            candidate("groq:kimi-k2", Billing::Metered),
+            candidate("ollama:llama3.2:3b", Billing::Free),
+        ];
+        let p = derive(&cands, &n, |_| None);
+        let names: Vec<&str> = p
+            .chain
+            .iter()
+            .map(|&i| cands[i].entry.model.as_str())
+            .collect();
+        // Same bill, then free (ties by name); the metered ones wait behind.
+        assert_eq!(
+            names,
+            [
+                "chatgpt:gpt-5.5-mini",
+                "ollama:llama3.2:3b",
+                "ollama:qwen3:8b"
+            ]
+        );
+        let dropped: Vec<String> = p
+            .dropped
+            .iter()
+            .map(|(i, w)| format!("{} {w}", cands[*i].entry.model))
+            .collect();
+        let all = dropped.join("\n");
+        for part in [
+            "chatgpt:gpt-5.5 is the model that ran out",
+            "claude-sonnet-5-5 is the reviewer's family (Anthropic)",
+            "openai:gpt-4.1 no key",
+        ] {
+            assert!(all.contains(part), "{part:?} not in\n{all}");
+        }
+        // The metered consent is the confirm's question, not a refusal.
+        assert!(!all.contains("metered billing"), "{all}");
+        assert!(needs_metered(&cands[1], &n) && !needs_metered(&cands[2], &n));
+        // Nothing passes: an empty chain, every refusal kept.
+        let only = [candidate("chatgpt:gpt-5.5", Billing::Plan)];
+        let p = derive(&only, &n, |_| None);
+        assert!(p.chain.is_empty() && p.dropped.len() == 1);
+    }
+
+    #[test]
+    fn a_session_start_is_read_from_the_first_line() {
+        let line = serde_json::json!({"type": "system", "subtype": "dizzi_session",
+            "provider": "openai", "model": "gpt-5.5", "system": "long",
+            "timestamp": "2026-12-01T10:00:00.000Z"})
+        .to_string();
+        let (label, at) = session_start(&line).unwrap();
+        assert_eq!(label, "openai:gpt-5.5");
+        assert_eq!(
+            at,
+            dizzi_episodes::prompts::parse_rfc3339("2026-12-01T10:00:00Z").unwrap()
+        );
+        let anthropic = line.replace("\"openai\"", "\"anthropic\"");
+        assert_eq!(session_start(&anthropic).unwrap().0, "gpt-5.5");
+        assert_eq!(
+            session_start(&line.replace("dizzi_session", "dizzi_settings")),
+            None
+        );
+        assert_eq!(session_start("not json"), None);
+    }
+
+    #[test]
+    fn a_models_column_puts_the_star_first_then_the_most_started() {
+        let models: Vec<String> = ["a", "b", "c", "d"].map(String::from).to_vec();
+        let starts: Vec<String> = ["c", "b", "c", "x"].map(String::from).to_vec();
+        assert_eq!(usage_order(&models, &starts, Some(3)), [3, 2, 1, 0]);
+        assert_eq!(usage_order(&models, &[], None), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn models_not_for_chat_are_told_by_name() {
+        for m in [
+            "text-embedding-3-small",
+            "tts-1",
+            "whisper-1",
+            "dall-e-3",
+            "gpt-image-1",
+            "omni-moderation-latest",
+            "gpt-4o-mini-transcribe",
+            "gpt-4o-realtime-preview",
+            "gpt-audio",
+            "babbage-002",
+            "nomic-embed-text:latest",
+        ] {
+            assert!(!for_chat(m), "{m}");
+        }
+        for m in [
+            "gpt-5.5",
+            "claude-sonnet-5-5",
+            "qwen3:8b",
+            "o4-mini",
+            "codex-mini",
+        ] {
+            assert!(for_chat(m), "{m}");
+        }
     }
 }

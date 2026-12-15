@@ -953,7 +953,13 @@ fn completions() -> Vec<MenuCommand> {
                 MenuCommand::with_words(c, Effort::ALL.iter().map(|e| e.as_str().to_string()))
             }
             "/theme" => MenuCommand::with_words(c, THEMES.iter().map(|t| t.name.to_string())),
-            "/failover" => MenuCommand::with_words(c, ["add", "remove", "clear"].map(String::from)),
+            "/failover" => {
+                let mut words = vec!["add", "remove", "clear"];
+                if crate::failover_term::offered() {
+                    words.push("setup");
+                }
+                MenuCommand::with_words(c, words.into_iter().map(String::from))
+            }
             "/model" | "/resume" => MenuCommand {
                 name: c.to_string(),
                 takes_arg: true,
@@ -967,7 +973,7 @@ fn completions() -> Vec<MenuCommand> {
 
 /// One provider's models for `/model`'s picker: its name with the list, or
 /// why it did not list.
-type Listed = (String, std::result::Result<Vec<String>, String>);
+pub(crate) type Listed = (String, std::result::Result<Vec<String>, String>);
 
 /// `/model`'s choices: `provider:model` for every model listed, sorted,
 /// the one in use (`current`, as `/model` takes it) marked; and a note
@@ -1159,7 +1165,7 @@ fn refresh_menus(
 /// checks them. Ollama is asked without a table too, as the guide asks
 /// it; one that is not running is left out rather than reported, since
 /// nothing was set up to fail.
-fn list_providers(home: &Path) -> Vec<Listed> {
+pub(crate) fn list_providers(home: &Path) -> Vec<Listed> {
     let fail = |e: anyhow::Error| vec![("providers".to_string(), Err(format!("{e:#}")))];
     let found = match dizzi_loop::providers::found(home, dizzi_loop::anthropic::env_key().is_some())
     {
@@ -1352,7 +1358,7 @@ fn failover_for(home: &Path, review: bool) -> Failover {
 
 /// How `model` is paid for. A price that cannot be read counts as
 /// metered, the case that needs consent.
-fn billing(home: &Path, provider: &Provider, model: &str) -> Billing {
+pub(crate) fn billing(home: &Path, provider: &Provider, model: &str) -> Billing {
     match dizzi_loop::providers::pricing(home, provider, model) {
         Ok(Pricing::Free) => Billing::Free,
         Ok(Pricing::Plan) => Billing::Plan,
@@ -1363,7 +1369,7 @@ fn billing(home: &Path, provider: &Provider, model: &str) -> Billing {
 /// The family of the model that reviews this session's turns, as dizzid
 /// will pick it: `[review]` in config.toml, `auto` resolved by what is on
 /// PATH, and dizzi's own agent without a model on the last model used.
-fn reviewer_family(home: &Path) -> Review {
+pub(crate) fn reviewer_family(home: &Path) -> Review {
     use dizzid::config::FixerConfig;
     let cfg = match dizzid::config::Config::load(home) {
         Ok(c) => c,
@@ -1449,6 +1455,31 @@ fn failover_command(session: Option<&Failover>, home: &Path, arg: &str) -> Resul
     })
 }
 
+/// Opens failover setup over the session (`failover_term.rs`): from
+/// `/failover setup`, or from the run-out stop (`ran_out`). What went wrong
+/// is said; the session goes on either way.
+fn failover_setup(agent: &Agent, home: &Path, paint: Option<Palette>, review: bool, ran_out: bool) {
+    let s = agent.settings.clone();
+    let session = crate::failover_wizard::Session {
+        billing: billing(home, &s.provider, &s.model),
+        context: agent.ledger().context_tokens,
+        tried: agent
+            .failover
+            .as_ref()
+            .map_or(Vec::new(), |f| f.tried.clone()),
+        ran_out: ran_out.then(|| s.model_label()),
+        file: tilde(&failover::path(home)),
+        settings: s,
+    };
+    match crate::failover_term::run(home, paint, session, review) {
+        Ok(true) if agent.failover.is_none() => {
+            eprintln!("dizzi: this session runs with --no-failover, so new sessions use the chain")
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("dizzi: failover setup stopped: {e:#}"),
+    }
+}
+
 /// `/failover` alone: the chain, where it lives, and what would stop a
 /// fallback that depends on the session rather than the model.
 fn failover_listing(session: Option<&Failover>, home: &Path, chain: &[failover::Entry]) -> String {
@@ -1483,6 +1514,9 @@ fn failover_listing(session: Option<&Failover>, home: &Path, chain: &[failover::
         }
     }
     out.push_str("\n/failover add provider:model [metered] [context=N] · remove N · clear");
+    if crate::failover_term::offered() {
+        out.push_str(" · setup");
+    }
     out
 }
 
@@ -2069,6 +2103,18 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
                 }
                 continue;
             }
+            Input::Line(l)
+                if command(&l).is_some_and(|(w, a)| w == "/failover" && a == "setup")
+                    && crate::failover_term::offered() =>
+            {
+                match term.as_ref() {
+                    None => eprintln!(
+                        "dizzi: /failover setup is a wizard and needs a terminal; /failover add provider:model works anywhere"
+                    ),
+                    Some(_) => failover_setup(&agent, home, paint, args.review, false),
+                }
+                continue;
+            }
             Input::Line(l) if command(&l).is_some_and(|(w, _)| w == "/failover") => {
                 let (_, arg) = command(&l).unwrap_or_default();
                 match failover_command(agent.failover.as_ref(), home, arg) {
@@ -2137,6 +2183,16 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
             }
             Err(e) => {
                 eprintln!("dizzi: the turn failed: {e:#}");
+                // Usage ran out and no fallback passed: at a terminal, the
+                // stop offers to set a chain up (never under -p, which
+                // returned above).
+                if term.is_some()
+                    && agent.failover.is_some()
+                    && crate::failover_term::offered()
+                    && e.chain().any(|c| c.is::<failover::Exhausted>())
+                {
+                    failover_setup(&agent, home, paint, args.review, true);
+                }
                 continue;
             }
         };

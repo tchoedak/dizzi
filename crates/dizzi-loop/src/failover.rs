@@ -147,10 +147,97 @@ pub fn load(home: &Path) -> Result<Vec<Entry>> {
 
 /// Writes the chain through a temporary file, so a reader never sees half.
 pub fn save(home: &Path, chain: &[Entry]) -> Result<()> {
+    write(home, &render(chain)?)
+}
+
+fn write(home: &Path, text: &str) -> Result<()> {
     let p = path(home);
     let tmp = home.join(format!("{FILE}.tmp"));
-    std::fs::write(&tmp, render(chain)?).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::create_dir_all(home).with_context(|| format!("create {}", home.display()))?;
+    std::fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
     std::fs::rename(&tmp, &p).with_context(|| format!("write {}", p.display()))
+}
+
+/// One fallback as the setup wizard appends it, with comment lines above
+/// it saying why it was kept (`note`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Appended {
+    pub entry: Entry,
+    pub note: Option<String>,
+}
+
+/// The `[[fallback]]` table for `a`, as appended and as the wizard's
+/// confirm shows it.
+pub fn block(a: &Appended) -> String {
+    let mut s = String::new();
+    if let Some(n) = &a.note {
+        for l in n.lines() {
+            s.push_str(&format!("# {l}\n"));
+        }
+    }
+    s.push_str("[[fallback]]\n");
+    s.push_str(&format!(
+        "model = {}\n",
+        toml::Value::String(a.entry.model.clone())
+    ));
+    if a.entry.metered {
+        s.push_str("metered = true\n");
+    }
+    if let Some(c) = a.entry.context {
+        s.push_str(&format!("context = {c}\n"));
+    }
+    s
+}
+
+/// The file's text with `added` appended under what is there, so its
+/// comments and layout survive. `existing` is `None` when there is no
+/// file. A file that does not read is an error, never replaced; so is an
+/// append that would not read back as the old chain followed by `added`
+/// (a model listed twice, say).
+pub fn append_text(existing: Option<&str>, added: &[Appended]) -> Result<String> {
+    let (old, mut text) = match existing {
+        Some(t) => (parse(t)?, t.to_string()),
+        None => (
+            Vec::new(),
+            "# Models a session fails over to, in order, when its usage runs out\n\
+             # (docs/failover.md). /failover setup appends here and keeps comments;\n\
+             # /failover add, remove and clear rewrite the file without them.\n"
+                .to_string(),
+        ),
+    };
+    for a in added {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&block(a));
+    }
+    let want: Vec<Entry> = old
+        .into_iter()
+        .chain(added.iter().map(|a| a.entry.clone()))
+        .collect();
+    let got = parse(&text).context("the appended file would not read")?;
+    if got != want {
+        bail!("the appended file would not read back as the chain plus what was added");
+    }
+    Ok(text)
+}
+
+/// Appends `added` to the chain in `home` in place (`append_text`).
+/// Returns the chain as written.
+pub fn append(home: &Path, added: &[Appended]) -> Result<Vec<Entry>> {
+    let p = path(home);
+    let existing = match std::fs::read_to_string(&p) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
+    };
+    let text =
+        append_text(existing.as_deref(), added).with_context(|| format!("{}", p.display()))?;
+    write(home, &text)?;
+    parse(&text)
 }
 
 /// A provider said the usage is spent: credit, quota or plan limit, or a
@@ -420,6 +507,47 @@ mod tests {
         assert!(format!("{:#}", load(dir.path()).unwrap_err()).contains(FILE));
         save(dir.path(), &[entry("ollama:qwen3")]).unwrap();
         assert_eq!(load(dir.path()).unwrap(), vec![entry("ollama:qwen3")]);
+    }
+
+    #[test]
+    fn append_keeps_the_file_and_adds_under_it() {
+        let a = |m: &str, note: Option<&str>| Appended {
+            entry: entry(m),
+            note: note.map(String::from),
+        };
+        // No file: a header, then the blocks.
+        let t = append_text(None, &[a("openai:gpt-5.5 metered context=400000", None)]).unwrap();
+        assert!(t.starts_with("# Models a session fails over to"), "{t}");
+        assert_eq!(
+            parse(&t).unwrap(),
+            vec![entry("openai:gpt-5.5 metered context=400000")]
+        );
+        // A hand-written file keeps its comments; the note goes above.
+        let hand = "# mine\n[[fallback]]\nmodel = \"ollama:qwen3\" # local";
+        let t = append_text(Some(hand), &[a("claude-sonnet-5-5", Some("kept: why"))]).unwrap();
+        assert!(t.starts_with(hand), "{t}");
+        assert!(t.contains("\n\n# kept: why\n[[fallback]]\nmodel = \"claude-sonnet-5-5\"\n"));
+        assert_eq!(
+            parse(&t).unwrap(),
+            vec![entry("ollama:qwen3"), entry("claude-sonnet-5-5")]
+        );
+        // A file that does not read is never replaced; nor is a duplicate added.
+        assert!(append_text(Some("fallback = 3"), &[a("ollama:x", None)]).is_err());
+        assert!(append_text(Some(hand), &[a("ollama:qwen3", None)])
+            .unwrap_err()
+            .to_string()
+            .contains("would not read"));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(path(dir.path()), "fallback = 3").unwrap();
+        assert!(append(dir.path(), &[a("ollama:x", None)]).is_err());
+        assert_eq!(
+            std::fs::read_to_string(path(dir.path())).unwrap(),
+            "fallback = 3"
+        );
+        std::fs::remove_file(path(dir.path())).unwrap();
+        let chain = append(dir.path(), &[a("ollama:x", None), a("ollama:y", None)]).unwrap();
+        assert_eq!(chain, vec![entry("ollama:x"), entry("ollama:y")]);
+        assert_eq!(load(dir.path()).unwrap(), chain);
     }
 
     #[test]

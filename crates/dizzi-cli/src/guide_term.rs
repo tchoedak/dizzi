@@ -213,7 +213,7 @@ fn ready(home: &Path, target: &Target, key: Option<&str>, models: Vec<String>) -
 }
 
 /// What a key event means to the guide.
-fn key(k: KeyEvent) -> Option<Key> {
+pub(crate) fn key(k: KeyEvent) -> Option<Key> {
     if k.kind != KeyEventKind::Press {
         return None;
     }
@@ -236,10 +236,10 @@ fn key(k: KeyEvent) -> Option<Key> {
 
 /// The terminal while the guide has it: raw, with bracketed paste. Put
 /// back however the guide ends, an error included.
-struct Raw;
+pub(crate) struct Raw;
 
 impl Raw {
-    fn take() -> io::Result<Raw> {
+    pub(crate) fn take() -> io::Result<Raw> {
         terminal::enable_raw_mode()?;
         execute!(io::stderr(), EnableBracketedPaste)?;
         Ok(Raw)
@@ -255,13 +255,13 @@ impl Drop for Raw {
 
 /// The guide's lines on screen, redrawn in place.
 #[derive(Default)]
-struct Frame {
+pub(crate) struct Frame {
     /// The frame row the cursor is on.
     row: usize,
 }
 
 impl Frame {
-    fn width() -> usize {
+    pub(crate) fn width() -> usize {
         match terminal::size() {
             Ok((w, _)) if w > 0 => w as usize,
             _ => 80,
@@ -279,7 +279,7 @@ impl Frame {
         Ok(())
     }
 
-    fn draw(
+    pub(crate) fn draw(
         &mut self,
         lines: &[Line],
         cursor: Option<(usize, usize)>,
@@ -315,7 +315,7 @@ impl Frame {
     }
 
     /// Replaces the frame with `lines`, which stay in the scrollback.
-    fn close(&mut self, lines: &[Line], paint: Option<Palette>) -> io::Result<()> {
+    pub(crate) fn close(&mut self, lines: &[Line], paint: Option<Palette>) -> io::Result<()> {
         let mut buf: Vec<u8> = Vec::new();
         self.erase(&mut buf)?;
         for l in lines {
@@ -355,7 +355,7 @@ fn sign_in_models(
 }
 
 /// What a frame showed: its lines, its cursor and the width it was drawn at.
-type Shown = (Vec<Line>, Option<(usize, usize)>, usize);
+pub(crate) type Shown = (Vec<Line>, Option<(usize, usize)>, usize);
 
 /// Runs `g` to its end: the model picked, or none.
 pub fn run(mut g: Guide, home: &Path, paint: Option<Palette>) -> Result<Option<Picked>> {

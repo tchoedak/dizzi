@@ -1,6 +1,6 @@
 # Failover setup: the recommendation and the derivation
 
-Status: **decided 2026-12-14**; the ranking rules are built (`crates/dizzi-loop/src/failover_setup.rs`), the wizard is not. This holds the two algorithms the setup-wizard mockups (docs/mockups/failover/) deliberately left open: the ★ on a picker row, and "Set up a chain for me". Build order is mockup order: the specific-model wizard (A) first, the derivation (C) second; both behind the ablation flag the mockups state.
+Status: **decided 2026-12-14; built 2026-12-14** except the edit screen (mockup B). The ranking rules and the derivation are `crates/dizzi-loop/src/failover_setup.rs`; the wizard is `crates/dizzi-cli/src/failover_wizard.rs` (pure) and `failover_term.rs` (the probe, the scan, the terminal); appends go through `failover::append`. See "As built" at the end. This holds the two algorithms the setup-wizard mockups (docs/mockups/failover/) deliberately left open: the ★ on a picker row, and "Set up a chain for me". Build order is mockup order: the specific-model wizard (A) first, the derivation (C) second; both behind the ablation flag the mockups state.
 
 ## What dizzi can read today
 
@@ -35,7 +35,7 @@ The row dizzi marks, in order:
 2. Otherwise the home's most-started model: the first model of each session, counted over sessions started in the last 30 days. "Starts a session" is the right quantity because the source question is which model you run, and a resume keeps the model it failed over to - the first model is the one the session chose.
 3. A tie is broken by `last.json` (the last model used), then by the provider's own order.
 
-If transcripts cannot be read quickly (they are scanned lazily and cached; see below), the list falls back to the provider's own order and the footer says so - the mockup already promises this.
+If the sessions cannot be read (see below), the list falls back to the provider's own order and the footer says so - the mockup already promises this.
 
 ## ★ for the follower (what follows it)
 
@@ -55,8 +55,8 @@ The derivation does not replace the checks or the consents; it is a front end on
 
 ## Measured usage
 
-- Metric: sessions started in the last 30 days, keyed by each session's first model. Read from transcripts once, cached in a small file with its timestamp, rescanned when older than a day or when a session is added. Read-only, home-local, shown home-local - nothing leaves the machine (D8).
-- Cost: one lazy scan on first open of the wizard. If the scan is slow or the sessions directory unreadable, the fallback in the source section applies and is stated where the list is shown.
+- Metric: sessions started in the last 30 days, keyed by each session's first model. Read from each transcript's first line (the `dizzi_session` entry: model and start time) when the wizard opens. Not cached: a transcript last written before the window began cannot have started inside it, so only recent files are read, and the cost is bounded by recent activity rather than the home's history. Read-only, home-local, shown home-local - nothing leaves the machine (D8).
+- Cost: one scan per open, on the probe's thread while the door shows. If the sessions directory is unreadable, the fallback in the source section applies and is stated where the list is shown.
 - The same scan orders the models column inside a provider (A step 3), not just the ★.
 
 ## Decisions (answered 2026-12-14)
@@ -76,3 +76,14 @@ Build order: the specific-model wizard, then "Set up a chain for me", then the e
 - No price or ranking data from the network beyond the provider's own model list.
 - No silent defaults upward: every jump past rank 1 in the costs order is visible on the row, and the money ranks are consented.
 - No auto-rebuild of a chain the user wrote by hand: `/failover setup` edits what is there and the confirm says exactly what will be appended.
+
+## As built (2026-12-14)
+
+- Front door: the run-out stop grows the menu at a terminal when the session has failover on and the error is `failover::Exhausted`; `/failover setup` opens it any time. Not under `-p`, not with `DIZZI_FAILOVER_SETUP=off` (today's stop text, and `/failover setup` is refused as an unknown verb).
+- Probe: each set-up provider's model list (what `/model` lists), billing and readiness per model as `pick` builds them, the reviewer's family as dizzid resolves it, the chain, the usage scan, `last.json`. A chain that does not read stops the wizard with the read error; nothing is written.
+- Models not for chat (embeddings, speech, image, moderation; `failover_setup::for_chat`, by name) are left out of the pool: OpenAI's list holds them, and the name tiebreak would otherwise propose one.
+- A: the providers column shows each provider's models with the source ★; Enter takes the ★ where the row holds it, → opens the column (most started first, filter by typing). The follower list is one flat list in the costs order with each row's billing and rank reason, refusals in refusal's words (unpickable), and "Type another". The mockup's provider-first follower picker (step 5) is not built: the flat list filters by typing instead. The window is always asked (no provider says one); empty declares none.
+- C: the session's model is the source, so it is in the pool only when it is what ran out (then refused in refusal's words). The reviewer's family is refused like any other check (the decision text), not kept behind a question as mockup C step 3 drew it; A still asks Drop/Keep. Metered entries ask their consent per entry, and No drops the entry.
+- Appends are in place (`failover::append`): the file's text is kept, the result must read back as the old chain plus the new entries, and a file that does not read is never touched. `/failover add`, `remove` and `clear` still rewrite the file without comments.
+- Not built: the edit screen (mockup B, `/failover edit`).
+- Verified end to end in a real `dizzi run` in a pty against a local host answering 429 `insufficient_quota`, with a running Ollama as the free fallback: the stop offered the menu, "Set up a chain for me" proposed and wrote two Ollama models, and the next prompt failed over to the first; `/failover setup` through the specific-model door wrote one entry with a declared window; with `DIZZI_FAILOVER_SETUP=off` the stop and `/failover` were as before and no file was written.
