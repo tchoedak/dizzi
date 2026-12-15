@@ -1,6 +1,6 @@
 # Failover setup: the recommendation and the derivation
 
-Status: **proposed 2026-12-14**. Nothing here is built. This holds the two algorithms the setup-wizard mockups (docs/mockups/failover/) deliberately left open: the ★ on a picker row, and "Set up a chain for me". Build order is mockup order: the specific-model wizard (A) first, the derivation (C) second; both behind the ablation flag the mockups state.
+Status: **decided 2026-12-14**; the ranking rules are built (`crates/dizzi-loop/src/failover_setup.rs`), the wizard is not. This holds the two algorithms the setup-wizard mockups (docs/mockups/failover/) deliberately left open: the ★ on a picker row, and "Set up a chain for me". Build order is mockup order: the specific-model wizard (A) first, the derivation (C) second; both behind the ablation flag the mockups state.
 
 ## What dizzi can read today
 
@@ -59,15 +59,16 @@ The derivation does not replace the checks or the consents; it is a front end on
 - Cost: one lazy scan on first open of the wizard. If the scan is slow or the sessions directory unreadable, the fallback in the source section applies and is stated where the list is shown.
 - The same scan orders the models column inside a provider (A step 3), not just the ★.
 
-## Open decisions
+## Decisions (answered 2026-12-14)
 
-Numbered so they can be answered by number.
+1. **One chain per home.** `~/.dizzi/failover.toml` stays one ordered chain; no `for = "model"` field. Each person has their own home, and most people want one chain. In the specific-model wizard, picking the model the chain is for only steers the ★ and the order of the fallback list; it does not scope the entry. The mockups' "(for claude-opus-5-5)" labels are not built. If per-model chains are ever wanted: an optional `for` on an entry, entries without it apply to every model, and a session that failed over keeps following its starting model's entries.
+2. **The run-out stop offers the wizard.** When usage runs out and no fallback passes, the stop grows the menu (Set up a chain for me / Set up for a specific model / Not now), only at a terminal and never under `-p`. `/failover setup` opens the same menu.
+3. **The usage scan is on.** It reads local transcripts only (no model call, no network, no tokens), so one flag, `DIZZI_FAILOVER_SETUP=off`, turns off the wizard and the scan together.
+4. **Source ★:** what ran out, else most started over 30 days, tie to `last.json`, then list order; nothing known marks nothing (built: `failover_setup::recommend_source`).
+5. **Follower ★:** price is a tiebreak only (built: `failover_setup::recommend_fallback`).
+6. **"Set up a chain for me" proposes at most 3 fallbacks.**
 
-1. **Cold-start source ★.** I propose most-started-over-30-days (above), with `last.json` as tiebreak, because it reflects what this home actually runs rather than the last thing that happened. Alternative: `last.json` alone, simpler, wrong after one deliberate `/model` switch.
-2. **Price in the follower ★.** I propose as a tiebreak only, never a reason to rank a costlier class lower - the costs list already handles the big money decisions. Alternative: ignore price entirely; the footer would then sometimes point at the expensive same-class option.
-3. **Chain length.** I propose 3. Alternative: as many as pass, which trades a quiet confirm screen for entries the reader will never weigh.
-4. **Ablation flags.** The wizard has `DIZZI_FAILOVER_SETUP=off` (mockups, inspiration 15). The usage scan could take its own `DIZZI_FAILOVER_USAGE=off` (scan off, provider order, footer says so). I lean one flag only: the scan is read-only with a stated fallback, and a second flag is a knob nobody turns. Tenzin's call - it is a privacy-adjacent read of all transcripts in the home.
-5. **Per-source chains.** One ordered chain per home is what `~/.dizzi/failover.toml` is (failover.md as built). A chain per source model is a file-format change and a routing change; I propose not now, and the wizard's wording ("one pass adds one fallback") already does not promise per-source behavior.
+Build order: the specific-model wizard, then "Set up a chain for me", then the edit screen. Each is tried end to end in a real `dizzi run` before the next.
 
 ## What stays out
 
