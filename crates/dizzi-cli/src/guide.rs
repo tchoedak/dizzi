@@ -150,7 +150,10 @@ const PICK: [(&str, &str); 5] = [
         "ChatGPT plan",
         "GPT · sign in with ChatGPT · uses your ChatGPT plan, not per token",
     ),
-    ("Ollama", "models on this machine · free · no key"),
+    (
+        "Ollama",
+        "models on this machine · free · no key · :cloud ones are billed",
+    ),
     (
         "Another host",
         "OpenRouter, Groq, Together, LM Studio, any OpenAI-compatible API",

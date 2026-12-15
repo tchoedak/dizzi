@@ -89,7 +89,7 @@ dizzi starts its daemon, dizzid, the first time it needs it; `dizzi status` says
 | Anthropic | `<model>` or `anthropic:<model>` | API key, billed per token |
 | OpenAI | `openai:<model>` | API key, billed per token |
 | ChatGPT plan | `chatgpt:<model>` | Your ChatGPT subscription: sign in with ChatGPT from `dizzi providers` |
-| Ollama | `ollama:<model>` | Free, on this machine |
+| Ollama | `ollama:<model>` | Free, on this machine. Cloud models (`:cloud`, `-cloud` tags) are billed per token by ollama.com, so they show "price unknown" until priced in `~/.dizzi/providers.toml` |
 | Any Chat Completions host | `<name>:<model>` | That host's key, from `~/.dizzi/providers.toml` |
 
 **Claude subscriptions (Pro, Max, Team, Enterprise) are not supported in `dizzi run`.** Anthropic's terms do not allow third-party tools to use Claude.ai sign-in: subscription OAuth is "intended exclusively for ... ordinary use of Claude Code and other native Anthropic applications", and developers "may not collect, store, or intermediate Claude.ai credentials or session tokens" ([Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)). To use dizzi with a Claude subscription, run Claude Code with dizzi's hooks ([docs/hooks.md](docs/hooks.md)): memory, predictions, the evidence gate, review and intentions all work there. Why, and how the ChatGPT plan works: [docs/subscriptions.md](docs/subscriptions.md).
