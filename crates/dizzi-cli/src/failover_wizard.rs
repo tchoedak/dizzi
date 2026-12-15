@@ -1862,6 +1862,38 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_follower_of_the_reviewers_family_is_asked_about_and_dropped_by_default() {
+        let p = probe(
+            vec![listed(
+                "openai",
+                vec![offer("openai:gpt-5.5", Billing::Metered)],
+            )],
+            Review::Family(Family::Anthropic),
+        );
+        let mut w = Wizard::new(session("openai:gpt-5.5", Billing::Metered, true));
+        w.probed(Ok(p));
+        // The source, then "Type another" (the only row).
+        keys(&mut w, &[Key::Down, Key::Enter, Key::Enter, Key::Enter]);
+        for c in "claude-sonnet-5-5".chars() {
+            w.key(Key::Char(c));
+        }
+        assert_eq!(
+            w.key(Key::Enter),
+            Effect::Resolve("claude-sonnet-5-5".into())
+        );
+        w.resolved(Ok(offer("claude-sonnet-5-5", Billing::Metered)));
+        let t = text(&w);
+        assert!(
+            t.contains("Keep a follower review cannot decorrelate from?"),
+            "{t}"
+        );
+        assert!(t.contains("› Drop it"), "{t}");
+        // Drop, the default, writes nothing and goes back to the list.
+        assert_eq!(w.key(Key::Enter), Effect::None);
+        assert!(text(&w).contains("When it runs out, fall back to?"));
+    }
+
+    #[test]
     fn the_derivation_proposes_with_reasons_and_asks_only_the_consents() {
         let p = probe(
             vec![
