@@ -727,5 +727,5 @@ does: offer two doors: derive a checked chain with one confirm, or pick the mode
 never: write before the confirm; propose a model no provider listed; run without a terminal or under -p; replace a failover.toml that does not read
 fails: a chain that does not read -> the read error is shown, nothing written; sessions that cannot be read -> the provider's order, said in the footer; a write that fails -> back to the confirm with the error, nothing written
 paths: crates/dizzi-cli/src/failover_wizard.rs; crates/dizzi-cli/src/failover_term.rs; crates/dizzi-loop/src/failover_setup.rs
-notes: Built 2026-12-14 (docs/failover-setup.md) except the edit screen (mockup B). DIZZI_FAILOVER_SETUP=off turns off the wizard and the usage scan (its ablation).
+notes: Built 2026-12-14 (docs/failover-setup.md) except the edit screen (mockup B). Since 2026-12-15 (decision 7) local models are always the bottom of a chain and keep the last slot of a proposal; another account comes before the bill that ran out. DIZZI_FAILOVER_SETUP=off turns off the wizard and the usage scan (its ablation).
 -> calls ModelProviderAdapter (list models, refusal, append)

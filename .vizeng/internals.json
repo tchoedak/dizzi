@@ -1978,7 +1978,7 @@
           "crates/dizzi-cli/src/failover_term.rs",
           "crates/dizzi-loop/src/failover_setup.rs"
         ],
-        "notes": "Built 2026-12-14 (docs/failover-setup.md) except the edit screen (mockup B). DIZZI_FAILOVER_SETUP=off turns off the wizard and the usage scan (its ablation)."
+        "notes": "Built 2026-12-14 (docs/failover-setup.md) except the edit screen (mockup B). Since 2026-12-15 (decision 7) local models are always the bottom of a chain and keep the last slot of a proposal; another account comes before the bill that ran out. DIZZI_FAILOVER_SETUP=off turns off the wizard and the usage scan (its ablation)."
       }
     }
   ],

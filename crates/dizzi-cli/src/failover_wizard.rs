@@ -460,14 +460,13 @@ impl Wizard {
             Ok(chain) => {
                 let n = chain.len();
                 let what = match (&self.proposal, &self.source, &self.follower) {
-                    (Some(_), _, _) => {
-                        let names: Vec<&str> = chain
-                            .iter()
-                            .skip(self.probe().chain.len())
-                            .map(|e| e.model.as_str())
-                            .collect();
-                        format!("next {}", names.join(" · then "))
-                    }
+                    // The first is what the next run-out takes; the rest
+                    // are one /failover away, so the line fits a terminal.
+                    (Some(_), _, _) => match chain.get(self.probe().chain.len()) {
+                        Some(e) if n > 1 => format!("next {} · /failover lists all", e.model),
+                        Some(e) => format!("next {}", e.model),
+                        None => String::new(),
+                    },
                     (None, Some((s, _, _)), Some(f)) => format!("{s} → {}", f.label()),
                     _ => String::new(),
                 };
@@ -1726,7 +1725,7 @@ mod tests {
         assert!(t.contains("✓ for      claude-opus-5-5 (metered)"), "{t}");
         assert!(
             t.contains("› claude-sonnet-5-5")
-                && t.contains("same vendor, same bill · ★ dizzi's pick"),
+                && t.contains("same bill: may have run out with it · ★ dizzi's pick"),
             "{t}"
         );
         assert!(
@@ -1923,10 +1922,14 @@ mod tests {
         w.probed(Ok(p));
         w.key(Key::Enter);
         let t = text(&w);
+        // Cloud first, the local model last, whatever the bill.
         assert!(t.contains("1  chatgpt:gpt-5.5-mini"), "{t}");
-        assert!(t.contains("2  ollama:qwen3:8b"), "{t}");
         assert!(
-            t.contains("3  openai:gpt-5.5") && t.contains("metered = ?"),
+            t.contains("2  openai:gpt-5.5") && t.contains("metered = ?"),
+            "{t}"
+        );
+        assert!(
+            t.contains("3  ollama:qwen3:8b") && t.contains("on this machine: the last resort"),
             "{t}"
         );
         assert!(!t.contains("nomic-embed"), "{t}");
@@ -1938,7 +1941,7 @@ mod tests {
             t.contains("chatgpt:gpt-5.5 is the model that ran out"),
             "{t}"
         );
-        assert!(t.contains("› Write without entry 3"), "{t}");
+        assert!(t.contains("› Write without entry 2"), "{t}");
         // The safe shape writes the two that need no consent.
         let mut safe = Wizard::new(session("chatgpt:gpt-5.5", Billing::Plan, true));
         safe.probe = w.probe.clone();
@@ -1948,7 +1951,7 @@ mod tests {
         };
         let names: Vec<&str> = a.iter().map(|x| x.entry.model.as_str()).collect();
         assert_eq!(names, ["chatgpt:gpt-5.5-mini", "ollama:qwen3:8b"]);
-        // Answering Yes writes entry 3 with metered.
+        // Answering Yes writes entry 2 with metered.
         keys(&mut w, &[Key::Down, Key::Enter]);
         assert!(text(&w).contains("May it move you onto metered billing?"));
         keys(&mut w, &[Key::Down, Key::Enter]);
@@ -1961,7 +1964,8 @@ mod tests {
             panic!()
         };
         assert_eq!(a.len(), 3);
-        assert!(a[2].entry.metered && !a[0].entry.metered);
+        assert!(a[1].entry.metered && !a[0].entry.metered && !a[2].entry.metered);
+        assert_eq!(a[2].entry.model, "ollama:qwen3:8b");
         let written: Vec<Entry> = a.iter().map(|x| x.entry.clone()).collect();
         w.wrote(Ok(written));
         assert!(w.finished());
@@ -1971,7 +1975,7 @@ mod tests {
             .flat_map(|l| l.spans().map(|(_, s)| s.to_string()).collect::<Vec<_>>())
             .collect();
         assert!(
-            closing.contains("3 fallbacks · next chatgpt:gpt-5.5-mini · then"),
+            closing.contains("3 fallbacks · next chatgpt:gpt-5.5-mini · /failover lists all"),
             "{closing}"
         );
     }

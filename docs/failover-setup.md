@@ -17,15 +17,15 @@ No new file formats, no network calls beyond the no-cost model lists, no telemet
 
 ## The one rule: the costs list, left to right
 
-docs/failover.md lists the costs of switching: money, data, review decorrelation (11.1), calibration (2.7, 11.2), quality, context and cache, effort and tools. The ordering of every candidate list is that list read left to right. One rank down is one more accepted cost:
+docs/failover.md lists the costs of switching: money, data, review decorrelation (11.1), calibration (2.7, 11.2), quality, context and cache, effort and tools. Two facts reshape that list for a run-out (decision 7, 2026-12-15): usage runs out per account, so a model on the bill that just ran out has most likely run out with it; and a model on this machine is the weakest fallback for real work, so cloud usage is spent before any local model. The order, best first:
 
-1. Same vendor, same bill, smaller or cheaper (plan to the plan's smaller model; a cheap model on the same key). Nothing new is accepted.
-2. Free local (no new bill, data stays on the machine, D8). Family is usually not the reviewer's, so 11.1 holds.
-3. Same vendor, different bill (needs the `metered` consent: a new bill, but same processor and family).
-4. Cross-vendor, free or already-billed (new processor; the `metered` consent is not billed, but data leaves).
-5. Cross-vendor, metered (both a new bill and a new processor; always consented).
+1. Another account, no new kind of bill (a plan session onto another plan; a metered session onto another metered vendor). Data goes to a new processor; no consent is needed.
+2. Same vendor, same bill (the plan's smaller model; another model on the same key). Likely spent with what ran out, but trying it costs one refused request and no money, so it comes before any new bill.
+3. Same vendor, a new bill (needs the `metered` consent; same processor and family).
+4. Another vendor, a new bill (a new bill and a new processor; always consented).
+5. A model on this machine (no bill, the data stays here, D8): always last, whatever its family. Since #96 that means a local model only: Ollama's cloud models are priced, never free.
 
-That order matches what other harnesses do (failover.md's survey): downgrade inside one vendor and one bill freely; never move vendor or onto metered billing without the user saying so. It is a preference order, not a policy: the built checks (`failover::refusal`) still refuse what they refuse, and consent is asked per entry by the wizard whatever the rank.
+Moving vendor or onto metered billing still needs the user saying so: the consents are asked per entry whatever the rank. It is a preference order, not a policy: the built checks (`failover::refusal`) still refuse what they refuse, and consent is asked per entry by the wizard whatever the rank.
 
 ## ★ for the source (which model is the chain for)
 
@@ -39,14 +39,14 @@ If the sessions cannot be read (see below), the list falls back to the provider'
 
 ## ★ for the follower (what follows it)
 
-The first candidate that passes every built check (`failover::refusal` against a session shaped like this one) in the costs order above. Ties are broken by declared context fit (known windows that fit the session's context win), then by out-price (cheaper wins, where the price is known), then by name. The ★ is only a default: the cursor lands there, enter picks it, and the reason is in the footer, in refusal's own words when a check is why the higher-ranked candidate lost.
+The first candidate in the costs order above that passes every built check (`failover::refusal` against a session shaped like this one) once the `metered` consent the wizard asks next is given, as the derivation judges it; otherwise a metered cloud model would lose the ★ to a local one. Ties are broken by declared context fit (known windows that fit the session's context win), then by out-price (cheaper wins, where the price is known), then by name. The ★ is only a default: the cursor lands there, enter picks it, and the reason is in the footer, in refusal's own words when a check is why the higher-ranked candidate lost.
 
 ## The derivation ("Set up a chain for me")
 
 1. **Probe** (read-only): providers with keys, hosts that answer (timeout, one try), plan sign-in, Ollama's pulled models, the reviewer's family, the session's billing and context. Model lists are fetched only for providers with a key already saved, at no token cost.
 2. **Pool**: every model seen in a fetched list or Ollama's pulled list. No invented models: the derivation never proposes a name it has not seen from a provider.
 3. **Filter**: `failover::refusal` per candidate against a Now shaped like this session, so the model that ran out, the reviewer's family (while review is on), unreadable providers and context-misfits never enter as defaults. Every refusal is remembered.
-4. **Order and cut**: the pool ordered by the costs rule, cut to the first 3 that pass. Three cover the real failure chain: the cheap same-bill model, the free local backstop, and one cross-vendor if configured. A chain longer than what one run-out can usefully walk is noise.
+4. **Order and cut**: the pool ordered by the costs rule, cut to the first 3 that pass. Cloud models fill the chain first; when a local model passes, the last slot is kept for the best one, so the chain ends on the machine's backstop. With fewer cloud models, local ones fill what is left, still last. A chain longer than what one run-out can usefully walk is noise.
 5. **Confirm**: the proposal with each entry's reason and each dropped candidate's refusal line (shown, not hidden - the mockup already does this). Consents per entry, defaults No/Drop, nothing written before the confirm.
 
 If the pool is empty or everything is refused, the derivation says exactly what was probed and why nothing was proposed, and points at the specific-model door. It never falls back to guessing names.
@@ -67,6 +67,7 @@ The derivation does not replace the checks or the consents; it is a front end on
 4. **Source ★:** what ran out, else most started over 30 days, tie to `last.json`, then list order; nothing known marks nothing (built: `failover_setup::recommend_source`).
 5. **Follower ★:** price is a tiebreak only (built: `failover_setup::recommend_fallback`).
 6. **"Set up a chain for me" proposes at most 3 fallbacks.**
+7. **Local models are always the bottom of a chain** (2026-12-15): cloud usage is spent before any model on this machine, and another account comes before the bill that ran out. Replaces the original order (same bill first, free local second). A local model keeps the last slot of a proposal when one passes.
 
 Build order: the specific-model wizard, then "Set up a chain for me", then the edit screen. Each is tried end to end in a real `dizzi run` before the next.
 
@@ -86,4 +87,5 @@ Build order: the specific-model wizard, then "Set up a chain for me", then the e
 - C: the session's model is the source, so it is in the pool only when it is what ran out (then refused in refusal's words). The reviewer's family is refused like any other check (the decision text), not kept behind a question as mockup C step 3 drew it; A still asks Drop/Keep. Metered entries ask their consent per entry, and No drops the entry.
 - Appends are in place (`failover::append`): the file's text is kept, the result must read back as the old chain plus the new entries, and a file that does not read is never touched. `/failover add`, `remove` and `clear` still rewrite the file without comments.
 - Not built: the edit screen (mockup B, `/failover edit`).
+- Decision 7 (2026-12-15) verified end to end the same way with a second, healthy cloud host: the proposal put `cloud:glm` first and both Ollama models last, and the next prompt failed over to the cloud model, which answered.
 - Verified end to end in a real `dizzi run` in a pty against a local host answering 429 `insufficient_quota`, with a running Ollama as the free fallback: the stop offered the menu, "Set up a chain for me" proposed and wrote two Ollama models, and the next prompt failed over to the first; `/failover setup` through the specific-model door wrote one entry with a declared window; with `DIZZI_FAILOVER_SETUP=off` the stop and `/failover` were as before and no file was written.

@@ -10,19 +10,24 @@ use std::cmp::Ordering;
 
 use crate::failover::{family, refusal, Billing, Candidate, Now};
 
-/// Where a fallback sits in the costs order.
+/// Where a fallback sits in the costs order, best first. Usage runs out
+/// per account, so another account comes before the one that ran out, and
+/// cloud usage is spent before any model on this machine: local models are
+/// always the bottom of a chain (decided 2026-12-15).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Rank {
-    /// Same vendor, no new bill: nothing new accepted.
+    /// Another vendor, no new kind of bill: the data goes to a new processor.
+    CrossVendor,
+    /// Same vendor, same bill: likely spent with what ran out, but trying
+    /// it costs one refused request and no money.
     SameBill,
-    /// A model on this machine: no bill, and the data stays here (D8).
-    Free,
     /// Same vendor on a new bill.
     SameVendorNewBill,
-    /// Another vendor, no new bill: the data goes to a new processor.
-    CrossVendor,
     /// Another vendor on a new bill.
     CrossVendorNewBill,
+    /// A model on this machine: no bill, the data stays here (D8), and the
+    /// last resort.
+    Free,
 }
 
 /// Moving onto `to` starts paying in a way `from` did not.
@@ -32,11 +37,13 @@ fn new_bill(from: Billing, to: Billing) -> bool {
 
 /// Where `c` sits as a fallback for the session in `now`.
 pub fn rank(c: &Candidate, now: &Now) -> Rank {
+    if c.billing == Billing::Free {
+        return Rank::Free;
+    }
     let same = family(&c.settings.provider, &c.settings.model)
         == family(&now.current.provider, &now.current.model);
     match (same, new_bill(now.billing, c.billing)) {
         (true, false) => Rank::SameBill,
-        _ if c.billing == Billing::Free => Rank::Free,
         (true, true) => Rank::SameVendorNewBill,
         (false, false) => Rank::CrossVendor,
         (false, true) => Rank::CrossVendorNewBill,
@@ -71,8 +78,10 @@ pub fn costs_order(
 }
 
 /// The fallback to mark: the first in the costs order that no built check
-/// refuses. `None` when every candidate is refused: the wizard then marks
-/// nothing rather than a refused row.
+/// refuses once the `metered` consent the wizard asks next is given, as
+/// `derive` judges it; otherwise a metered cloud model would lose the ★ to
+/// a local one. `None` when every candidate is refused: the wizard then
+/// marks nothing rather than a refused row.
 pub fn recommend_fallback(
     candidates: &[Candidate],
     now: &Now,
@@ -80,7 +89,7 @@ pub fn recommend_fallback(
 ) -> Option<usize> {
     costs_order(candidates, now, out_price)
         .into_iter()
-        .find(|&i| refusal(&candidates[i], now).is_none())
+        .find(|&i| refusal_with_consent(&candidates[i], now).is_none())
 }
 
 /// Taking `c` would move the session onto metered billing: the wizard
@@ -97,8 +106,8 @@ pub fn refusal_with_consent(c: &Candidate, now: &Now) -> Option<String> {
     refusal(&consented, now)
 }
 
-/// At most this many fallbacks are proposed: the cheap same-bill model,
-/// the free local backstop and one more vendor cover a real run-out.
+/// At most this many fallbacks are proposed: two cloud models and the local
+/// backstop cover a real run-out.
 pub const MAX_PROPOSED: usize = 3;
 
 /// What "Set up a chain for me" proposes.
@@ -113,8 +122,10 @@ pub struct Proposal {
 
 /// The derivation (docs/failover-setup.md): every candidate checked by
 /// `refusal` (with the `metered` consent assumed, since the confirm asks
-/// for it), the rest in the costs order, cut to `MAX_PROPOSED`. The pool
-/// is only what providers listed: this never invents a model.
+/// for it), the rest in the costs order, cut to `MAX_PROPOSED`. Cloud
+/// models come first; when a local one passes, the last slot is kept for
+/// it, so a chain always ends on the machine's backstop. The pool is only
+/// what providers listed: this never invents a model.
 pub fn derive(
     candidates: &[Candidate],
     now: &Now,
@@ -124,13 +135,25 @@ pub fn derive(
         chain: Vec::new(),
         dropped: Vec::new(),
     };
+    let mut passing = Vec::new();
     for i in costs_order(candidates, now, out_price) {
         match refusal_with_consent(&candidates[i], now) {
             Some(why) => p.dropped.push((i, why)),
-            None if p.chain.len() < MAX_PROPOSED => p.chain.push(i),
-            None => {}
+            None => passing.push(i),
         }
     }
+    let local = |i: &usize| candidates[*i].billing == Billing::Free;
+    let backstop = usize::from(passing.iter().any(local));
+    p.chain = passing
+        .iter()
+        .copied()
+        .filter(|i| !local(i))
+        .take(MAX_PROPOSED - backstop)
+        .collect();
+    // The costs order puts local models last, so they follow the cloud.
+    let room = MAX_PROPOSED - p.chain.len();
+    p.chain
+        .extend(passing.iter().copied().filter(local).take(room));
     p
 }
 
@@ -161,10 +184,10 @@ pub fn for_chat(model: &str) -> bool {
 /// Why a fallback sits where it does, as a row says it.
 pub fn reason(r: Rank) -> &'static str {
     match r {
-        Rank::SameBill => "same vendor, same bill",
-        Rank::Free => "no bill, stays on this machine",
+        Rank::SameBill => "same bill: may have run out with it",
+        Rank::Free => "on this machine: the last resort",
         Rank::SameVendorNewBill => "same vendor, a new bill",
-        Rank::CrossVendor => "another vendor, no new bill",
+        Rank::CrossVendor => "another account, no new kind of bill",
         Rank::CrossVendorNewBill => "another vendor, a new bill",
     }
 }
@@ -282,8 +305,8 @@ mod tests {
             r("anthropic:claude-sonnet-5-5", Billing::Metered),
             Rank::CrossVendorNewBill
         );
-        // A free model of the same family is no new bill either.
-        assert_eq!(r("ollama:gpt-oss:20b", Billing::Free), Rank::SameBill);
+        // A model on this machine is local whatever its family: always last.
+        assert_eq!(r("ollama:gpt-oss:20b", Billing::Free), Rank::Free);
         // From a metered session another metered vendor is no new bill.
         let metered = settings("anthropic:claude-opus-5-5");
         let n = now(&metered, Billing::Metered, &off);
@@ -291,7 +314,16 @@ mod tests {
             rank(&candidate("openai:gpt-5.5", Billing::Metered), &n),
             Rank::CrossVendor
         );
-        assert!(Rank::SameBill < Rank::Free && Rank::CrossVendor < Rank::CrossVendorNewBill);
+        // Another account first, then the account that ran out, then new
+        // bills; local models always last (cloud usage is spent first).
+        let order = [
+            Rank::CrossVendor,
+            Rank::SameBill,
+            Rank::SameVendorNewBill,
+            Rank::CrossVendorNewBill,
+            Rank::Free,
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
     }
 
     #[test]
@@ -305,13 +337,14 @@ mod tests {
             candidate("ollama:qwen3:8b", Billing::Free),
             candidate("anthropic:claude-sonnet-5-5", Billing::Metered),
         ];
-        // Listed last, but the same vendor and bill come first.
-        assert_eq!(recommend_fallback(&cands, &n, none), Some(2));
+        // Another account with no new kind of bill comes first.
+        assert_eq!(recommend_fallback(&cands, &n, none), Some(0));
 
-        // The reviewer's family is refused, so the next class gets the star.
-        let review = Review::Family(Family::Anthropic);
+        // The reviewer's family is refused, so the next class gets the star:
+        // the same bill, still ahead of the local model.
+        let review = Review::Family(Family::OpenAI);
         let n = now(&current, Billing::Metered, &review);
-        assert_eq!(recommend_fallback(&cands, &n, none), Some(1));
+        assert_eq!(recommend_fallback(&cands, &n, none), Some(2));
 
         // The model that ran out is never marked; nothing left marks nothing.
         let n = now(&current, Billing::Metered, &off);
@@ -416,13 +449,14 @@ mod tests {
             .iter()
             .map(|&i| cands[i].entry.model.as_str())
             .collect();
-        // Same bill, then free (ties by name); the metered ones wait behind.
+        // Cloud first in the costs order; the last slot is kept for the
+        // best local model (ties by name), which is always at the bottom.
         assert_eq!(
             names,
             [
                 "chatgpt:gpt-5.5-mini",
-                "ollama:llama3.2:3b",
-                "ollama:qwen3:8b"
+                "openai:gpt-5.5",
+                "ollama:llama3.2:3b"
             ]
         );
         let dropped: Vec<String> = p
@@ -502,5 +536,45 @@ mod tests {
         ] {
             assert!(for_chat(m), "{m}");
         }
+    }
+
+    #[test]
+    fn local_models_are_the_backstop_never_ahead_of_cloud() {
+        let current = settings("chatgpt:gpt-5.5");
+        let off = Review::Off;
+        let n = now(&current, Billing::Plan, &off);
+        let names = |cands: &[Candidate]| -> Vec<String> {
+            derive(cands, &n, |_| None)
+                .chain
+                .iter()
+                .map(|&i| cands[i].entry.model.clone())
+                .collect()
+        };
+        let cloud = [
+            candidate("openai:gpt-5.5", Billing::Metered),
+            candidate("anthropic:claude-sonnet-5-5", Billing::Metered),
+            candidate("groq:kimi-k2", Billing::Metered),
+            candidate("chatgpt:gpt-5.5-mini", Billing::Plan),
+        ];
+        // No local model: three cloud entries.
+        assert_eq!(names(&cloud).len(), 3);
+        // A local one takes the last slot, under the cloud.
+        let mut with_local = cloud.to_vec();
+        with_local.insert(0, candidate("ollama:qwen3:8b", Billing::Free));
+        let got = names(&with_local);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[2], "ollama:qwen3:8b", "{got:?}");
+        // Few cloud entries: the locals fill what is left, still last.
+        let few = [
+            candidate("ollama:qwen3:8b", Billing::Free),
+            candidate("ollama:llama3.2:3b", Billing::Free),
+            candidate("groq:kimi-k2", Billing::Metered),
+        ];
+        assert_eq!(
+            names(&few),
+            ["groq:kimi-k2", "ollama:llama3.2:3b", "ollama:qwen3:8b"]
+        );
+        // The ★ never lands on a local model while a cloud one passes.
+        assert_eq!(recommend_fallback(&few, &n, |_| None), Some(2));
     }
 }
