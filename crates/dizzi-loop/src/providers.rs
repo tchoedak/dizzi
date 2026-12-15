@@ -44,7 +44,9 @@ pub struct Entry {
     /// Forward `xhigh` and `max` reasoning levels too. Off by default:
     /// gateways refuse them.
     pub effort_above_high: Option<bool>,
-    /// Every model is free (a host on this machine).
+    /// The host is on this machine, so its models are free. Defaults to true
+    /// for `ollama` at a loopback URL. Ollama's cloud models (a `cloud` or
+    /// `-cloud` tag) are never free: ollama.com bills them per token.
     pub free: Option<bool>,
     #[serde(default)]
     pub prices: BTreeMap<String, Price>,
@@ -67,13 +69,35 @@ pub struct HostConfig {
 
 impl HostConfig {
     pub fn pricing(&self, model: &str) -> Pricing {
-        if self.free {
+        if self.free && !ollama_cloud(model) {
             return Pricing::Free;
         }
         self.prices
             .get(model)
             .map_or(Pricing::Unknown, |p| Pricing::PerMillion(*p))
     }
+}
+
+/// An Ollama model that a local daemon forwards to ollama.com: its tag is
+/// `cloud` (`gemma4:cloud`) or ends in `-cloud` (`gpt-oss:120b-cloud`).
+fn ollama_cloud(model: &str) -> bool {
+    model
+        .rsplit_once(':')
+        .is_some_and(|(_, tag)| tag == "cloud" || tag.ends_with("-cloud"))
+}
+
+/// Whether `url` points at this machine.
+fn loopback(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 pub fn parse(text: &str) -> Result<BTreeMap<String, Entry>> {
@@ -103,12 +127,13 @@ pub fn resolve(name: &str, entry: Option<&Entry>, key: Option<String>) -> Result
             "no base_url for {name}: add [{name}] with base_url = \"https://.../v1\" to ~/.dizzi/{FILE}"
         ),
     };
+    let free = entry.free.unwrap_or(name == OLLAMA && loopback(&base_url));
     Ok(HostConfig {
         base_url,
         key,
         reasoning_effort: entry.reasoning_effort.unwrap_or(name == OPENAI),
         effort_above_high: entry.effort_above_high.unwrap_or(false),
-        free: entry.free.unwrap_or(name == OLLAMA),
+        free,
         prices: entry.prices,
     })
 }
@@ -320,6 +345,76 @@ mod tests {
     }
 
     #[test]
+    fn ollama_cloud_models_are_never_priced_as_free() {
+        // Ollama's local daemon forwards `:cloud` and `<size>-cloud` tags to
+        // ollama.com, which bills by the token.
+        let o = resolve(OLLAMA, None, None).unwrap();
+        for m in ["glm-5.3-flash:cloud", "gpt-oss:120b-cloud"] {
+            assert_eq!(o.pricing(m), Pricing::Unknown, "{m}");
+        }
+        for m in ["qwen3:4b", "llama3", "cloudy:7b", "cloud"] {
+            assert_eq!(o.pricing(m), Pricing::Free, "{m}");
+        }
+        let entries = parse(
+            r#"
+            [ollama]
+            free = true
+            [ollama.prices."glm-5.3-flash:cloud"]
+            input = 0.5
+            output = 2.0
+            "#,
+        )
+        .unwrap();
+        let o = resolve(OLLAMA, entries.get(OLLAMA), None).unwrap();
+        assert_eq!(
+            o.pricing("glm-5.3-flash:cloud"),
+            Pricing::PerMillion(Price {
+                input: 0.5,
+                output: 2.0,
+                cache_read: None
+            })
+        );
+        // `free = true` means this machine; it does not make a cloud model free.
+        assert_eq!(o.pricing("gpt-oss:120b-cloud"), Pricing::Unknown);
+        assert_eq!(o.pricing("qwen3:4b"), Pricing::Free);
+    }
+
+    #[test]
+    fn ollama_off_this_machine_is_not_free_by_default() {
+        // ollama.com's own API names cloud models without the suffix.
+        let at = |url: &str| {
+            let e = Entry {
+                base_url: Some(url.into()),
+                ..Entry::default()
+            };
+            resolve(OLLAMA, Some(&e), None).unwrap()
+        };
+        assert_eq!(
+            at("https://ollama.com/v1").pricing("gpt-oss:120b"),
+            Pricing::Unknown
+        );
+        assert_eq!(
+            at("http://gpu-box.lan:11434/v1").pricing("qwen3:4b"),
+            Pricing::Unknown
+        );
+        for url in [
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:11434/v1/",
+            "http://[::1]:11434/v1",
+        ] {
+            assert_eq!(at(url).pricing("qwen3:4b"), Pricing::Free, "{url}");
+        }
+        // Said outright, it holds: the human knows the box is theirs.
+        let e = Entry {
+            base_url: Some("http://gpu-box.lan:11434/v1".into()),
+            free: Some(true),
+            ..Entry::default()
+        };
+        let o = resolve(OLLAMA, Some(&e), None).unwrap();
+        assert_eq!(o.pricing("qwen3:4b"), Pricing::Free);
+    }
+
+    #[test]
     fn entries_override_and_price_their_models() {
         let entries = parse(
             r#"
@@ -502,6 +597,10 @@ mod tests {
         assert_eq!(
             pricing(dir.path(), &Provider::Chat(OLLAMA.into()), "m").unwrap(),
             Pricing::Free
+        );
+        assert_eq!(
+            pricing(dir.path(), &Provider::Chat(OLLAMA.into()), "m:cloud").unwrap(),
+            Pricing::Unknown
         );
         std::fs::write(dir.path().join(FILE), "not toml [").unwrap();
         assert!(load(dir.path(), OLLAMA).is_err());
