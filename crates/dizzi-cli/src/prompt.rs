@@ -153,6 +153,9 @@ pub struct Terminal {
     /// Draw the gutter view: the status row as a rule, and a sent message
     /// as the "you" band scrollback keeps.
     pub gutter: bool,
+    /// The z's breathe forever instead of going still (the ablation,
+    /// `DIZZI_BREATH=forever`).
+    pub breathe_forever: bool,
     /// The last key, or when the prompt was shown: the z's rest after it.
     quiet_since: Option<Instant>,
     /// The breath frame on screen.
@@ -292,7 +295,7 @@ impl Terminal {
     /// The breath frame now: still without color, or without a face.
     fn breath_now(&self) -> usize {
         match (self.paint, self.face.is_empty(), self.quiet_since) {
-            (Some(_), false, Some(t)) => breath(t.elapsed()),
+            (Some(_), false, Some(t)) => breath(t.elapsed(), self.breathe_forever),
             _ => 0,
         }
     }
