@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>C - Automatic chain · dizzi failover setup</title>
+<link rel="stylesheet" href="style.css"></head>
+<body>
+<div class="nav"><a href="index.html">← all mockups</a> <a href="a-inline.html">A - Model-first wizard</a> · <b>C - Automatic chain</b> · <a href="b-list.html">B - Manage screen</a></div>
+<h1>C - Automatic chain</h1>
+<p class="lede">"Set up a chain for me": dizzi probes what is set up - keys, hosts, the reviewer's family, the session's billing class - derives a checked chain, and asks one confirm. The checks and consents are exactly A's; the difference is who does the typing. The derivation algorithm is deliberately not in these mockups: it is the open question the index lists to reason through and document before building.</p>
+
+<div class="step"><div class="note"><b>1. The door.</b><br>Same front door as A step 1; the first item is the automatic path. Esc keeps today's stop.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+<span class="a">›</span> fix the flaky cache test
+
+<span class="err">✗</span> <span class="b">claude-opus-5-5 ran out of usage.</span> <span class="d">The turn stopped; nothing was sent elsewhere.</span>
+<span class="f">  No fallback chain is set up (~/.dizzi/failover.toml does not exist).</span>
+
+  <span class="h">Set up a fallback chain?</span>
+<span class="a">  › Set up a chain for me</span><span class="d">      dizzi derives it from what is set up; one confirm</span>
+<span class="d">    Set up for a specific model</span><span class="d">  pick the model, then what follows it (A)</span>
+<span class="d">    Not now</span><span class="d">                    add by hand later with /failover add</span>
+<span class="f">    ↑↓ select · enter picks · esc quits</span>
+</pre></div></div>
+
+<div class="step"><div class="note"><b>2. The probe.</b><br>Nothing is asked that the machine can answer: keys on disk and in the env, hosts that answer, the reviewer's family as dizzid resolves it, the billing class. The probe reads only - no write, no request here; a model-list check runs only for a key that is not already known good.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/openai-session - dizzi</span></div><pre>
+  <span class="a">[o_o]</span> <span class="d">looking at what is set up ...</span>
+
+  <span class="ok">✓</span> <span class="d">ollama</span>     <span class="d">localhost:11434 answers · 3 models pulled</span>
+  <span class="ok">✓</span> <span class="d">anthropic</span>  <span class="d">key saved · family anthropic</span>
+  <span class="ok">✓</span> <span class="d">chatgpt</span>    <span class="d">plan provider signed in</span>
+  <span class="err">✗</span> <span class="d">openai</span>     <span class="d">no key</span>
+  <span class="f">reviewer    </span> <span class="d">family anthropic · resolved from [review.reviewer]</span>
+  <span class="f">session     </span> <span class="d">billing plan (chatgpt) · context 184281 tokens used</span>
+</pre></div></div>
+
+<div class="step"><div class="note"><b>3. The proposal.</b><br>The derived chain, each entry with the reason it sits in that position: same vendor and same bill first, free next, cross-vendor metered only behind consent, the reviewer's family last and warned. The ★ is the recommended entry.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+  <span class="h">dizzi proposes this chain</span>
+<span class="a">  › 1  chatgpt:gpt-5.5-mini</span><span class="d">     plan · same vendor as the session ★</span>
+<span class="d">    2  ollama:qwen3-coder:30b</span><span class="d">  free · the server answers · window 30k</span>
+<span class="d">    3  anthropic:claude-sonnet-5-5</span><span class="d"> metered · the reviewer's family</span>
+
+<span class="w">    ⚠</span> <span class="w">is the reviewer's family (Anthropic)</span>
+<span class="d">       kept only with a Yes at the confirm step; pick refuses it</span>
+<span class="d">       live while review is on.</span>
+</pre></div></div>
+
+<div class="step"><div class="note"><b>4. The one confirm.</b><br>The only question. Each entry shows its flags and warnings; toggling them is a key on the row - no consent is defaulted to yes, and leaving nothing toggled writes nothing. Nothing is written before this screen.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+  <span class="h">Confirm the chain</span>
+<span class="a">  › 1  chatgpt:gpt-5.5-mini</span><span class="d">      plan · no flags</span>
+<span class="d">    2  ollama:qwen3-coder:30b</span><span class="d">   free · context = 32768</span>
+<span class="d">    3  anthropic:claude-sonnet-5-5</span><span class="d"> metered = ? · the reviewer's family</span>
+
+  <span class="f">Writes ~/.dizzi/failover.toml (does not exist yet).</span>
+  <span class="f">Left on 3: is the reviewer's family (Anthropic): review would check</span>
+  <span class="f">its own family's work - kept only with a Yes here.</span>
+
+  <span class="h">Write this chain?</span>
+<span class="a">  › Write without entry 3</span><span class="d">          the safe shape; add it later by hand</span>
+<span class="d">    Write with entry 3 (metered = true)</span><span class="d">  both consents in one go</span>
+<span class="d">    Go back</span>
+<span class="d">    Not now</span>
+<span class="f">    ↑↓ select · enter picks · esc quits</span>
+</pre></div></div>
+
+<div class="step"><div class="note"><b>4b. Entry 3's two answers.</b><br>Entry 3 needs both consents (billing and reviewer's family), so picking "Write with entry 3" opens its two questions inline rather than burying the consents in one menu label. Saying No to either drops the entry, and the menu said what would be dropped.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+  <span class="h">entry 3 · anthropic:claude-sonnet-5-5</span>
+
+  <span class="h">May dizzi move you onto metered billing?</span>
+<span class="a">  › No</span><span class="d">      not written as metered = true; pick refuses it from a plan source</span>
+<span class="d">    Yes</span><span class="d">     write metered = true</span>
+
+  <span class="h">and keep it although it is the reviewer's family?</span>
+<span class="a">  › Drop it</span><span class="d">      pick refuses it live while review is on</span>
+<span class="d">    Keep with a note</span><span class="d">  kept with a comment in the file saying why</span>
+</pre></div></div>
+
+<div class="step"><div class="note"><b>5. The record in the scrollback.</b><br>Same record block as A's, one probe line added. <code>/failover</code> alone still lists the chain; <code>/failover edit</code> opens B.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+  <span class="ok">✓</span> <span class="d">chain</span>     <span class="ok">written to ~/.dizzi/failover.toml</span> · 2 fallbacks
+  <span class="ok">✓</span> <span class="d">next</span>      chatgpt:gpt-5.5-mini · then ollama:qwen3-coder:30b
+  <span class="ok">✓</span> <span class="d">probed</span>    chatgpt (plan) · ollama (free · 3 models) · anthropic (reviewer family) · openai (no key)
+
+<span class="a">[-_-]</span><span class="d">ᶻ</span> <span class="f">claude-opus-5-5 · high</span>                          <span class="f">/ commands · \⏎ newline</span>
+<span class="a">›</span> <span class="cur"> </span>
+</pre></div></div>
+
+<div class="shared"><h2>The same in all takes</h2><ul>
+  <li><b>Front door:</b> the run-out stop with no usable chain, and <code>/failover setup</code> at any time. <code>dizzi run -p</code> never opens a wizard.</li>
+  <li><b>Write rules as A's:</b> written once on confirm, in place, never emptied by a bad read; a derived chain never overwrites an existing one unless the confirm screen says so.</li>
+  <li><b>The checks are the built ones:</b> the proposal is filtered by <code>failover::refusal</code>, and what it refuses shows with its own line, not hidden.</li>
+  <li><b>Consent stays explicit:</b> metered and the reviewer's family each get their own question; a derived chain never silently includes metered targets - a metered entry appears only behind its explicit Yes.</li>
+  <li><b>Ablation:</b> <code>DIZZI_FAILOVER_SETUP=off</code> keeps today's stop text and a bare <code>/failover</code>.</li>
+</ul></div>
+</body></html>

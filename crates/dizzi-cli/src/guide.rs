@@ -1120,7 +1120,7 @@ impl Guide {
     }
 }
 
-fn heading(out: &mut Vec<Line>, text: impl Into<String>) {
+pub(crate) fn heading(out: &mut Vec<Line>, text: impl Into<String>) {
     out.push(
         Line::new()
             .push(Style::Plain, "  ")
@@ -1128,14 +1128,20 @@ fn heading(out: &mut Vec<Line>, text: impl Into<String>) {
     );
 }
 
-fn hint(out: &mut Vec<Line>, text: &str) {
+pub(crate) fn hint(out: &mut Vec<Line>, text: &str) {
     out.push(Line::new().push(Style::Faint, format!("    {text}")));
 }
 
 /// `text` after `marker`, wrapped at spaces to `width` columns, each
 /// further row indented under the text's start. A word wider than a row is
 /// left to the frame to cut.
-fn para(out: &mut Vec<Line>, marker: (Style, &str), style: Style, text: &str, width: usize) {
+pub(crate) fn para(
+    out: &mut Vec<Line>,
+    marker: (Style, &str),
+    style: Style,
+    text: &str,
+    width: usize,
+) {
     use unicode_width::UnicodeWidthStr;
     let lead = marker.1.width();
     let room = width.saturating_sub(lead).max(20);
@@ -1163,7 +1169,7 @@ fn para(out: &mut Vec<Line>, marker: (Style, &str), style: Style, text: &str, wi
 
 /// A menu: the picked row marked and bright, the rest dim; each label
 /// padded to `pad` columns before its description.
-fn menu(out: &mut Vec<Line>, items: &[(String, String)], at: usize, pad: usize) {
+pub(crate) fn menu(out: &mut Vec<Line>, items: &[(String, String)], at: usize, pad: usize) {
     for (i, (label, desc)) in items.iter().enumerate() {
         let label = format!("{label:<pad$}");
         out.push(if i == at {
@@ -1179,7 +1185,7 @@ fn menu(out: &mut Vec<Line>, items: &[(String, String)], at: usize, pad: usize) 
 }
 
 /// A line to type on; returns where its cursor goes.
-fn input(out: &mut Vec<Line>, label: &str, text: &str) -> (usize, usize) {
+pub(crate) fn input(out: &mut Vec<Line>, label: &str, text: &str) -> (usize, usize) {
     let l = Line::new()
         .push(Style::Accent, format!("  {label} › "))
         .push(Style::Plain, text.to_string());

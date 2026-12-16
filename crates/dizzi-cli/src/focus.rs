@@ -182,6 +182,17 @@ impl Line {
         self.0.iter().map(|(_, s)| s.width()).sum()
     }
 
+    /// The line's spans, in order.
+    pub fn spans(&self) -> impl Iterator<Item = (Style, &str)> {
+        self.0.iter().map(|(st, s)| (*st, s.as_str()))
+    }
+
+    /// `other`'s spans after these.
+    pub fn push_line(mut self, other: Line) -> Self {
+        self.0.extend(other.0);
+        self
+    }
+
     /// The line painted in band `b` out to the terminal's edge.
     pub fn band(mut self, b: Band) -> Self {
         self.0.push((Style::Band(b), String::new()));

@@ -1945,6 +1945,41 @@
         ],
         "notes": "Built 2026-12-03 (docs/agent-loop.md, \"Setting up a provider\"). DIZZI_SETUP=off turns the first-run guide off (its ablation)."
       }
+    },
+    {
+      "id": "failover-setup",
+      "shape": "box",
+      "label": "FailoverSetupOrchestrator",
+      "color": "blue",
+      "group": "loop",
+      "card": {
+        "role": "Orchestrator",
+        "purpose": "Failover setup at a terminal (docs/failover-setup.md): /failover setup and the run-out stop, when no fallback passed.",
+        "does": [
+          "offer two doors: derive a checked chain with one confirm, or pick the model the chain is for and then its follower, one entry per pass (failover_wizard.rs, a pure state machine)",
+          "probe on a thread while the door shows: each set-up provider's models, billing and readiness, the reviewer's family, the chain, the models recent sessions started on",
+          "order followers by the costs list and mark the ★ with failover_setup's rules; show every refusal in failover::refusal's own words",
+          "ask the metered and reviewer-family consents as their own questions, defaulting to No and Drop",
+          "append in place with failover::append, keeping the file's comments"
+        ],
+        "never": [
+          "write before the confirm",
+          "propose a model no provider listed",
+          "run without a terminal or under -p",
+          "replace a failover.toml that does not read"
+        ],
+        "fails": [
+          "a chain that does not read -> the read error is shown, nothing written",
+          "sessions that cannot be read -> the provider's order, said in the footer",
+          "a write that fails -> back to the confirm with the error, nothing written"
+        ],
+        "paths": [
+          "crates/dizzi-cli/src/failover_wizard.rs",
+          "crates/dizzi-cli/src/failover_term.rs",
+          "crates/dizzi-loop/src/failover_setup.rs"
+        ],
+        "notes": "Built 2026-12-14 (docs/failover-setup.md) except the edit screen (mockup B). Since 2026-12-15 (decision 7) local models are always the bottom of a chain and keep the last slot of a proposal; another account comes before the bill that ran out. DIZZI_FAILOVER_SETUP=off turns off the wizard and the usage scan (its ablation)."
+      }
     }
   ],
   "edges": [
@@ -2707,6 +2742,22 @@
       "to": "provider-config",
       "rel": "reads",
       "label": "keys, hosts",
+      "arrow": "end"
+    },
+    {
+      "id": "e-fs1",
+      "from": "agent-loop",
+      "to": "failover-setup",
+      "rel": "calls",
+      "label": "run-out stop, /failover setup",
+      "arrow": "end"
+    },
+    {
+      "id": "e-fs2",
+      "from": "failover-setup",
+      "to": "model-adapter",
+      "rel": "calls",
+      "label": "list models, refusal, append",
       "arrow": "end"
     }
   ]

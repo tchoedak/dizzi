@@ -1,0 +1,49 @@
+/* Shared look for the failover-setup mockups: dizzi's default "ink" theme
+   (crates/dizzi-cli/src/theme.rs) on a black terminal, same base as the
+   provider-setup mockups. */
+:root {
+  --bg: #000; --fg: #e8e8e8;
+  --accent: #ffd400; --dim: #cfcfcf; --faint: #9a9a9a;
+  --ok: #4ce07a; --err: #ff7070; --warn: #ffa94d; --heading: #6cc7ff;
+  --code-bg: #2a2a2a; --sel: #1d1d1d;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; padding: 40px 48px 80px; background: #17181b; color: #d9d9de;
+  font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+}
+h1 { font-size: 26px; margin: 0 0 6px; color: #fff; }
+h2 { font-size: 17px; margin: 0 0 4px; color: #fff; }
+p.lede { color: #a9abb3; max-width: 860px; margin: 0 0 28px; }
+a { color: var(--heading); }
+.nav { margin-bottom: 28px; font-size: 14px; color: #8b8d96; }
+.nav a { margin-right: 14px; }
+.step { display: grid; grid-template-columns: 300px auto; gap: 28px; margin: 0 0 40px; align-items: start; }
+.step .note { padding-top: 34px; color: #a9abb3; font-size: 14px; }
+.step .note b { color: #fff; }
+.step .note code { background: #26272c; padding: 1px 5px; border-radius: 4px; font-size: 13px; color: #e6e6e6; }
+.term {
+  background: var(--bg); color: var(--fg); border-radius: 10px; overflow: hidden;
+  box-shadow: 0 10px 40px rgba(0,0,0,.45), 0 0 0 1px #2b2c31; width: 92ch; max-width: 100%;
+}
+.term .bar { height: 30px; background: #1f2024; display: flex; align-items: center; padding: 0 12px; gap: 7px; }
+.term .bar i { width: 12px; height: 12px; border-radius: 50%; background: #3a3b40; display: block; }
+.term .bar span { margin-left: 10px; font: 12px ui-monospace, Menlo, monospace; color: #77797f; }
+.term pre {
+  margin: 0; padding: 14px 18px 16px; white-space: pre; overflow-x: auto;
+  font: 13.5px/1.45 "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+}
+.a { color: var(--accent); } .d { color: var(--dim); } .f { color: var(--faint); }
+.ok { color: var(--ok); } .err { color: var(--err); } .w { color: var(--warn); }
+.h { color: var(--heading); } .b { font-weight: 700; color: #fff; }
+.c { color: #fff; background: var(--code-bg); }
+.sel { background: var(--sel); display: inline-block; width: 100%; }
+.cur { background: var(--accent); color: #000; }
+.cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; max-width: 1200px; }
+.card { background: #1f2024; border: 1px solid #2d2e34; border-radius: 10px; padding: 20px 22px; }
+.card h2 a { color: #fff; text-decoration: none; }
+.card ul { padding-left: 18px; margin: 10px 0 0; color: #a9abb3; font-size: 14px; }
+.card .tag { display: inline-block; font-size: 12px; color: #000; background: var(--accent); border-radius: 4px; padding: 0 6px; margin-bottom: 8px; }
+.shared { max-width: 1200px; margin-top: 36px; background: #1f2024; border: 1px solid #2d2e34; border-radius: 10px; padding: 18px 22px; }
+.shared li { color: #a9abb3; font-size: 14px; margin: 4px 0; }
+.shared code { background: #26272c; padding: 1px 5px; border-radius: 4px; font-size: 13px; color: #e6e6e6; }

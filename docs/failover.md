@@ -67,7 +67,7 @@ Off by default; the chain is the consent. Built on the switch `/model` already m
   context = 400000    # the model's window
   ```
 
-- **`/failover`** in a session: alone, lists the chain, where it lives, the reviewer's family and what ran out this session. `/failover add provider:model [metered] [context=N]` appends (refused when the provider cannot be built, as `/model` refuses it, or the model is listed already); `remove N` or `remove provider:model`; `clear`. Every edit writes the file. Order is the order added.
+- **`/failover`** in a session: alone, lists the chain, where it lives, the reviewer's family and what ran out this session. `/failover add provider:model [metered] [context=N]` appends (refused when the provider cannot be built, as `/model` refuses it, or the model is listed already); `remove N` or `remove provider:model`; `clear`. Every edit writes the file. Order is the order added. `/failover setup` opens the setup wizard (docs/failover-setup.md), which the run-out stop also offers at a terminal; it appends in place, keeping the file's comments.
 - **On spent usage** (`Agent::request`): the model that ran out joins the session's "ran out" list, and the first fallback that passes `failover::pick` gets the same request. The switch is recorded as a `dizzi_settings` entry with `"reason": "failover: <model> ran out of usage"` (so a resume comes back on the fallback), and said on its own line with any fallbacks skipped and why. The session stays on it; `/model` switches back. A fallback that runs out too fails over to the next.
 - **Checks** (`failover::refusal`), none of which config turns off:
   - not the model that ran out, nor one that ran out earlier this session;

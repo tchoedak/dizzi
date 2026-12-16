@@ -8,6 +8,8 @@ mod eval;
 mod eval_harness;
 mod eval_memory;
 mod eval_review;
+mod failover_term;
+mod failover_wizard;
 mod focus;
 mod guide;
 mod guide_term;

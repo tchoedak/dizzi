@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>B - Manage screen · dizzi failover setup</title>
+<link rel="stylesheet" href="style.css"></head>
+<body>
+<div class="nav"><a href="index.html">← all mockups</a> <a href="a-inline.html">A - Model-first wizard</a> · <b>B - Manage screen</b> · <a href="c-suggestion.html">C - Automatic chain</a></div>
+<h1>B - Manage screen</h1>
+<p class="lede">A chain screen on the terminal's alternate screen: the whole chain as dizzi will read it, each entry's readiness beside it. Reached with <code>/failover edit</code> (a command this set proposes) or from either door's confirm screen. Esc closes it and the scrollback comes back exactly as it was. The panel edits <code>~/.dizzi/failover.toml</code> as a config; because the chain is read when usage runs out, the open session picks an edit up on the next run-out with no reload step.</p>
+<div class="step"><div class="note"><b>1. The chain screen.</b><br>The file's entries on the left in order; the selected entry's detail on the right. Status is per entry, live, and is the line <code>failover::refusal</code> would say - the same words the run-out stop prints.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+<span class="f">╭─ </span><span class="a">[-_-]</span><span class="d">ᶻ</span><span class="b"> dizzi · failover chain </span><span class="f">────────────────────────────────────────────────────</span><span class="f">╮</span>
+<span class="f">│</span><span class="sel"><span class="a"> › 1 </span><span class="a">openai:gpt-5.5</span></span><span class="f">   </span><span class="f"></span><span class="f">│</span><span class="h">openai:gpt-5.5</span><span class="f">                                      </span><span class="ok">✓ passes </span><span class="f">│</span>
+<span class="f">│</span><span class="f">   3 ollama:qwen3:8b</span><span class="f">  </span><span class="f">│</span><span class="f">                                                             </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                      </span><span class="f">│</span><span class="d">billing  ┃ metered (a key on the machine)</span><span class="f">                    </span><span class="f">│</span>
+<span class="f">│</span><span class="f">+ Add a fallback</span><span class="f">      </span><span class="f">│</span><span class="d">metered  ┃ true · a plan session may be moved</span><span class="f">                </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                      </span><span class="f">│</span><span class="d">context  ┃ 400000 · sessions past it are skipped</span><span class="f">             </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                      </span><span class="f">│</span><span class="d">ready    ┃ key saved · a level for effort high</span><span class="f">               </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                      </span><span class="f">│</span><span class="f">                                                             </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                      </span><span class="f">│</span><span class="h">From this plan session</span><span class="f">                                       </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                      </span><span class="f">│</span><span class="f">passes (metered = true is on). From a free</span><span class="f">                   </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                      </span><span class="f">│</span><span class="f">session it would move one onto metered billing</span><span class="f">               </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                      </span><span class="f">│</span><span class="f">unless the same flag is on there.</span><span class="f">                            </span><span class="f">│</span>
+<span class="f">├──────────────────────┴─────────────────────────────────────────────────────────────┤</span>
+<span class="f"> ↑↓ entry · enter edit · a add · d remove · esc back</span><span class="f">                                 </span><span class="f">│</span>
+<span class="f">╰────────────────────────────────────────────────────────────────────────────────────╯</span>
+</pre></div></div>
+<div class="step"><div class="note"><b>2. Adding an entry.</b><br>One form, tab between fields. Metered's default is No and flipping it on is the consent: an explicit toggle with its consequence spelled out beneath, never folded into "save". Context is optional; a non-number is refused in place.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+<span class="f">╭─ </span><span class="a">[-_-]</span><span class="d">ᶻ</span><span class="b"> dizzi · failover chain </span><span class="f">────────────────────────────────────────────────────</span><span class="f">╮</span>
+<span class="f">│</span><span class="sel"><span class="a"> › 1 </span><span class="a">openai:gpt-5.5</span></span><span class="f">   </span><span class="f"></span><span class="f">│</span><span class="h">New fallback</span><span class="f">                                                 </span><span class="f">│</span>
+<span class="f">│</span><span class="f">   3 ollama:qwen3:8b</span><span class="f">  </span><span class="f">│</span><span class="f">                                                             </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                      </span><span class="f">│</span><span class="a">Model    ┃</span><span class="a"> chatgpt:gpt-5.5-mini</span><span class="cur"> </span><span class="f">                             </span><span class="f">│</span>
+<span class="f">│</span><span class="f">+ Add a fallback</span><span class="f">      </span><span class="f">│</span><span class="a">         ┃</span><span class="d"> openai:gpt-5.5 · ollama:qwen3:8b · …</span><span class="f">              </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                      </span><span class="f">│</span><span class="a">Position ┃</span><span class="f"> append · tried after what is here</span><span class="f">                 </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                      </span><span class="f">│</span><span class="a">Metered  ┃</span><span class="a"> [ No ]</span><span class="f"> / Yes · from a plan or free</span><span class="f">                </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                      </span><span class="f">│</span><span class="f">         ┃ session this is a new bill: only with Yes</span><span class="f">         </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                      </span><span class="f">│</span><span class="a">Context  ┃</span><span class="f"> empty (tokens; empty = no check)</span><span class="f">                  </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                      </span><span class="f">│</span><span class="d">Family   ┃ plan · the reviewer&#x27;s family is openai,</span><span class="f">           </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                      </span><span class="f">│</span><span class="d">         ┃ so this entry passes review&#x27;s check.</span><span class="f">              </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                      </span><span class="f">│</span><span class="f">                                                             </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                      </span><span class="f">│</span><span class="inv"> Add to the chain </span><span class="f"> [ Discard ]</span><span class="f">                               </span><span class="f">│</span>
+<span class="f">├──────────────────────┴─────────────────────────────────────────────────────────────┤</span>
+<span class="f"> tab next field · enter add · esc discard</span><span class="f">                                            </span><span class="f">│</span>
+<span class="f">╰────────────────────────────────────────────────────────────────────────────────────╯</span>
+</pre></div></div>
+<div class="step"><div class="note"><b>2b. The model field's completion.</b><br>From the providers' model lists where they exist; typed free-form is allowed and checked on add. The class next to each name is the billing <code>pick</code> keys on.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+<span class="f">│</span><span class="h">New fallback</span><span class="f">                                                </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                                                            </span><span class="f">│</span>
+<span class="f">│</span><span class="a">Model    ┃</span><span class="a"> op</span><span class="cur"> </span><span class="f">                                              </span><span class="f">│</span>
+<span class="f">│</span><span class="f">         ┃</span><span class="a"> › openai:gpt-5.5</span><span class="f">        metered</span><span class="f">                  </span><span class="f">│</span>
+<span class="f">│</span><span class="d">         ┃  openai:gpt-5.5-mini   metered</span><span class="f">                   </span><span class="f">│</span>
+<span class="f">│</span><span class="d">         ┃  chatgpt:gpt-5.5-mini  plan</span><span class="f">                      </span><span class="f">│</span>
+<span class="f">│</span><span class="d">         ┃  ollama:qwen3:8b       free</span><span class="f">                      </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                                                            </span><span class="f">│</span>
+<span class="f">│</span><span class="f">checked when added: a provider that cannot be</span><span class="f">               </span><span class="f">│</span>
+<span class="f">│</span><span class="f">built (no key, no server) is refused before add</span><span class="f">             </span><span class="f">│</span>
+</pre></div></div>
+<div class="step"><div class="note"><b>3. A duplicate is refused.</b><br>The same rule <code>/failover add</code> enforces: a model already in the chain is not added, the form stays open, nothing was written.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+<span class="f">│</span><span class="h">New fallback</span><span class="f">                                                </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                                                            </span><span class="f">│</span>
+<span class="f">│</span><span class="a">Model    ┃</span><span class="a"> ollama:qwen3:8b</span><span class="cur"> </span><span class="f">                                 </span><span class="f">│</span>
+<span class="f">│</span><span class="a">Metered  ┃</span><span class="f"> [ No ] / Yes</span><span class="f">                                     </span><span class="f">│</span>
+<span class="f">│</span><span class="a">Context  ┃</span><span class="f"> 32768</span><span class="f">                                            </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                                                            </span><span class="f">│</span>
+<span class="f">│</span><span class="f">         </span><span class="err">✗ ollama:qwen3:8b is in the chain already</span><span class="f">          </span><span class="f">│</span>
+<span class="f">│</span><span class="f">         the entry is not added; nothing was written</span><span class="f">        </span><span class="f">│</span>
+</pre></div></div>
+<div class="step"><div class="note"><b>4. The reviewer-family warning.</b><br>From this session's reviewer (openai) an openai-family entry is the decorrelation 11.1 warns about. The panel asks the way A does: keep needs an answer, and the file records it as a comment, not a flag that turns the check off - the runtime re-refuses it live on each run-out.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+<span class="f">│</span><span class="h">openai:codex-mini</span><span class="f">                                  </span><span class="w">? warned </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                                                            </span><span class="f">│</span>
+<span class="f">│</span><span class="d">metered  ┃ false · a plan or free session is</span><span class="f">                </span><span class="f">│</span>
+<span class="f">│</span><span class="d">         ┃ never moved onto billing by it</span><span class="f">                   </span><span class="f">│</span>
+<span class="f">│</span><span class="d">context  ┃ 128000 · sessions past it are skipped</span><span class="f">            </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                                                            </span><span class="f">│</span>
+<span class="f">│</span><span class="w">! is the reviewer&#x27;s family (OpenAI): review</span><span class="f">                 </span><span class="f">│</span>
+<span class="f">│</span><span class="w">would check its own family&#x27;s work on every turn.</span><span class="f">            </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                                                            </span><span class="f">│</span>
+<span class="f">│</span><span class="inv"> Keep with a note </span><span class="f"> [ Drop the entry ]</span><span class="f">                       </span><span class="f">│</span>
+<span class="f">│</span><span class="f">the note is a comment in the file; pick still</span><span class="f">               </span><span class="f">│</span>
+<span class="f">│</span><span class="f">refuses the entry live while review is on.</span><span class="f">                  </span><span class="f">│</span>
+</pre></div></div>
+<div class="step"><div class="note"><b>5. Removing an entry.</b><br><code>d</code> on any row asks once, with the refusal the runtime would print if the entry stayed. No undo: the write is one in-place edit, and the transcript keeps what ran out this session.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+<span class="f">│</span><span class="h">Remove ollama:qwen3:8b?</span><span class="f">                                     </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                                                            </span><span class="f">│</span>
+<span class="f">│</span><span class="f">pick would skip it today: holds 32768 tokens</span><span class="f">                </span><span class="f">│</span>
+<span class="f">│</span><span class="f">and the session has 184281. Removing it is</span><span class="f">                  </span><span class="f">│</span>
+<span class="f">│</span><span class="f">one write to the file.</span><span class="f">                                      </span><span class="f">│</span>
+<span class="f">│</span><span class="f">                                                            </span><span class="f">│</span>
+<span class="f">│</span><span class="inv"> Remove </span><span class="f"> [ Keep ]</span><span class="f">                                           </span><span class="f">│</span>
+</pre></div></div>
+<div class="step"><div class="note"><b>6. Back in the session.</b><br>The panel drew on the alternate screen, so the scrollback has no record of its edits; <code>/failover</code> alone re-derives the record from the file, as it does today, plus the reviewer's family and what ran out this session.</div>
+<div class="term"><div class="bar"><i></i><i></i><i></i><span>~/projects/app - dizzi</span></div><pre>
+<span class="a">›</span> /failover
+
+  <span class="h">Failover</span>
+  <span class="f">chain    </span> <span class="a">~/.dizzi/failover.toml</span> <span class="d">· 3 entries</span>
+  <span class="f">reviewer </span> <span class="d">family openai · resolved from [review.reviewer]</span>
+  <span class="f">ran out  </span> <span class="d">claude-opus-5-5, 14 minutes ago</span>
+  <span class="f">1</span> <span class="d">openai:gpt-5.5 · metered · context 400000</span>
+  <span class="f">2</span> <span class="d">openai:codex-mini · context 128000</span>
+  <span class="f">3</span> <span class="d">ollama:qwen3:8b · context 32768</span>
+
+<span class="a">›</span> <span class="cur"> </span>
+</pre></div></div>
+<div class="shared"><h2>The same in all three takes</h2><ul>
+  <li><b>Reached by:</b> <code>/failover edit</code> (proposed here) or from either door's confirm screen. The run-out stop and <code>/failover setup</code> open the two doors; <code>dizzi run -p</code> never opens a wizard: it prints today's stop with nothing to press.</li>
+  <li><b>Write rules as A's:</b> the file is written in place, once per confirmed change, and a file that does not read is never emptied - the panel shows the read error and offers a fresh file only by saying so.</li>
+  <li><b>The checks are the built ones.</b> The panel quotes <code>failover::refusal</code>'s lines; it introduces no wording that can drift from the runtime.</li>
+  <li><b>Consent stays explicit:</b> metered is a toggle that defaults to No, and the reviewer-family warning carries its own answer; neither is folded into a save.</li>
+  <li><b>Ablation:</b> <code>DIZZI_FAILOVER_SETUP=off</code> keeps today's stop text and a bare <code>/failover</code>. (<code>--no-failover</code> and bench homes with no file already do not run the chain.)</li>
+</ul></div>
+</body></html>

@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>dizzi · failover setup · mockups</title>
+<link rel="stylesheet" href="style.css"></head>
+<body>
+<h1>Failover setup - pick one</h1>
+<p class="lede">The setup wizard has two doors and one edit screen. Both doors grow out of the run-out stop (when no usable chain exists) and open from <code>/failover setup</code>: <b>Set up a chain for me</b>, where dizzi derives the chain and asks one confirm, and <b>Set up for a specific model</b>, where you steer: a <code>/model</code>-shaped pick first, then its fallback. All are drawn in dizzi's default <code>ink</code> theme with the REPL's real faces, menus and banner. Every refusal quoted is the line <code>failover::refusal</code> already produces.</p>
+
+<div class="cards">
+  <div class="card"><span class="tag">recommended</span><h2><a href="a-inline.html">A - Model-first wizard →</a></h2>
+    <ul>
+      <li>Starts by asking which model the chain is for, almost a <code>/model</code> interaction</li>
+      <li>Picker: providers first, ←→ opens models most used first, ★ on dizzi's recommendation</li>
+      <li>Consents (metered, reviewer's family) are separate questions, never defaulted to yes</li>
+      <li>Leaves the full record in the scrollback</li>
+    </ul></div>
+  <div class="card"><h2><a href="c-suggestion.html">C - Automatic chain →</a></h2>
+    <ul>
+      <li>"Set up a chain for me": dizzi probes keys, hosts, the reviewer's family, proposes a checked chain</li>
+      <li>Often one Enter; every entry carries its reason inline</li>
+      <li>Derivation reasoned in <code>docs/failover-setup.md</code> (proposed); decisions open below</li>
+    </ul></div>
+  <div class="card"><h2><a href="b-list.html">B - Manage screen →</a></h2>
+    <ul>
+      <li>An alternate-screen panel over <code>~/.dizzi/failover.toml</code>: the chain as the file reads it, per-entry live status</li>
+      <li>For editing an existing chain: reorder, remove, fix dead entries</li>
+      <li>Reached with <code>/failover edit</code> (a command this set proposes) or from either confirm screen</li>
+    </ul></div>
+</div>
+
+<div class="shared"><h2>The same in all takes</h2><ul>
+  <li><b>Front door:</b> the run-out stop with no usable chain grows a menu - <b>Set up a chain for me</b> / <b>Set up for a specific model</b> / Not now - and <code>/failover setup</code> opens the same menu at any time. <code>dizzi run -p</code> never opens a wizard.</li>
+  <li><b>Append, never overwrite:</b> with a chain already present the wizard edits it; the file is written in place so hand-written comments survive, and a file that does not read is never emptied - the read error is shown instead.</li>
+  <li><b>The checks are the built ones.</b> Every refusal shown is <code>failover::refusal</code>'s own line; the mockups introduce no wording that can drift from the runtime.</li>
+  <li><b>Consent is explicit and separate:</b> moving a free or plan session onto metered billing, and keeping a reviewer-family entry, each get their own question defaulting to No / Drop. Nothing is written until the confirm step.</li>
+  <li><b>Ablation:</b> <code>DIZZI_FAILOVER_SETUP=off</code> keeps today's stop text and a bare <code>/failover</code> (inspiration 15). <code>--no-failover</code> and bench homes, which have no file, already never run the chain.</li>
+  <li><b>Unchanged elsewhere:</b> the chain is still read when usage runs out, so an edit applies to running sessions at once; <code>/failover add</code> and friends keep working; dizzid's own sessions keep <code>--no-failover</code>; a bench run never fails over.</li>
+</ul></div>
+
+<div class="shared"><h2>Open before building</h2><ul>
+  <li><b>Dizzi's recommendation (the ★):</b> which model is recommended, and why, is not specified in these mockups on purpose. Reasoned in <code>docs/failover-setup.md</code> (proposed): the costs order, the source rule, the follower rule and the derivation, with numbered decisions to answer before building.</li>
+  <li><b>"Most used first":</b> derivable from a home's transcripts as the doc proposes (first model per session, 30 days, cached, read-only); with the fallback to provider order stated where the list is shown.</li>
+  <li><b>One chain per home:</b> <code>~/.dizzi/failover.toml</code> is one ordered list; picking a source model orders its first entry, it does not create a per-model chain. Per-source chains would be a file format change.</li>
+</ul></div>
+</body></html>
