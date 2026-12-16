@@ -1947,11 +1947,15 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         );
     }
     let (tx, rx) = mpsc::channel::<Input>();
+    let breathe_forever =
+        crate::mascot::breathe_forever(std::env::var("DIZZI_BREATH").ok().as_deref())
+            .map_err(anyhow::Error::msg)?;
     // At a terminal, the line editor reads the prompt; otherwise (a pipe, a
     // script) each line is one prompt.
     let mut term = std::io::stdin().is_terminal().then(|| {
         let mut t = crate::prompt::Terminal::default();
         t.label = label(&agent, &screen);
+        t.breathe_forever = breathe_forever;
         if screen.focus.is_some() {
             t.face = Face::Idle.glyph();
             t.paint = paint;

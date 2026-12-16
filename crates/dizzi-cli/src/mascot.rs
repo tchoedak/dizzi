@@ -69,12 +69,37 @@ const BREATH: [[Option<Style>; 3]; 6] = {
     ]
 };
 
+/// Whole breaths the z's take after `BREATH_PAUSE` before they go still,
+/// about a minute. A still prompt writes nothing, so a terminal host that
+/// keeps only the last few megabytes of output (Agent Desk keeps 2 MiB)
+/// still has the conversation after a long idle; breathing forever wrote
+/// ~750 B/s and pushed it all out in under an hour.
+pub const BREATHS: u32 = 11;
+
 /// The breath's frame after `idle` without a key: the still one until
-/// `BREATH_PAUSE`, then one every `BREATH_STEP`.
-pub fn breath(idle: Duration) -> usize {
-    match idle.checked_sub(BREATH_PAUSE) {
-        None => 0,
-        Some(d) => (d.as_millis() / BREATH_STEP.as_millis()) as usize % BREATH.len(),
+/// `BREATH_PAUSE`, then one every `BREATH_STEP` for `BREATHS` breaths, then
+/// the still one for good. `forever` (the ablation, `DIZZI_BREATH=forever`)
+/// never stops.
+pub fn breath(idle: Duration, forever: bool) -> usize {
+    let Some(d) = idle.checked_sub(BREATH_PAUSE) else {
+        return 0;
+    };
+    let step = (d.as_millis() / BREATH_STEP.as_millis()) as usize;
+    if !forever && step >= BREATH.len() * BREATHS as usize {
+        return 0;
+    }
+    step % BREATH.len()
+}
+
+/// Whether the z's breathe forever (`DIZZI_BREATH=forever`, the ablation)
+/// rather than going still after `BREATHS`.
+pub fn breathe_forever(env: Option<&str>) -> Result<bool, String> {
+    match env.map(str::trim).unwrap_or("") {
+        "" | "bounded" => Ok(false),
+        "forever" => Ok(true),
+        other => Err(format!(
+            "DIZZI_BREATH={other} is not a setting; use bounded (the default) or forever"
+        )),
     }
 }
 
@@ -115,12 +140,12 @@ mod tests {
     #[test]
     fn the_zs_rest_after_a_key_then_breathe_in_a_fixed_three_columns() {
         let ms = Duration::from_millis;
-        assert_eq!(breath(ms(0)), 0);
-        assert_eq!(breath(BREATH_PAUSE - ms(1)), 0);
-        assert_eq!(breath(BREATH_PAUSE), 0);
-        assert_eq!(breath(BREATH_PAUSE + BREATH_STEP), 1);
-        assert_eq!(breath(BREATH_PAUSE + BREATH_STEP * 2), 2);
-        assert_eq!(breath(BREATH_PAUSE + BREATH_STEP * 6), 0);
+        assert_eq!(breath(ms(0), false), 0);
+        assert_eq!(breath(BREATH_PAUSE - ms(1), false), 0);
+        assert_eq!(breath(BREATH_PAUSE, false), 0);
+        assert_eq!(breath(BREATH_PAUSE + BREATH_STEP, false), 1);
+        assert_eq!(breath(BREATH_PAUSE + BREATH_STEP * 2, false), 2);
+        assert_eq!(breath(BREATH_PAUSE + BREATH_STEP * 6, false), 0);
         for n in 0..BREATH.len() {
             assert_eq!(zs(n).width(), 3, "frame {n}");
         }
@@ -135,5 +160,28 @@ mod tests {
                 (Style::Plain, " ".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn the_zs_go_still_after_a_bounded_number_of_breaths_unless_ablated() {
+        let cycle = BREATH_STEP * BREATH.len() as u32;
+        let end = BREATH_PAUSE + cycle * BREATHS;
+        // The last breath still runs, frame by frame.
+        assert_eq!(breath(end - BREATH_STEP, false), BREATH.len() - 1);
+        // Then the still frame, for good: nothing changes, so the prompt
+        // writes nothing while it waits.
+        for later in [end, end + BREATH_STEP, end + Duration::from_secs(12 * 3600)] {
+            assert_eq!(breath(later, false), 0);
+        }
+        // About a minute of breathing, not a moment and not forever.
+        assert!(end >= Duration::from_secs(45) && end <= Duration::from_secs(90));
+        // The ablation (`DIZZI_BREATH=forever`) keeps the old loop.
+        assert_eq!(breath(end + BREATH_STEP, true), 1);
+        assert_eq!(breath(end + BREATH_STEP * 2, true), 2);
+        assert_eq!(breathe_forever(None), Ok(false));
+        assert_eq!(breathe_forever(Some("")), Ok(false));
+        assert_eq!(breathe_forever(Some("forever")), Ok(true));
+        let e = breathe_forever(Some("always")).unwrap_err();
+        assert!(e.contains("bounded") && e.contains("forever"), "{e}");
     }
 }
