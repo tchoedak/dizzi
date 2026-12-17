@@ -314,9 +314,11 @@ pub fn list_models(t: &Target, key: Option<&str>) -> std::result::Result<Vec<Str
         }
         Err(ureq::Error::Transport(e)) => {
             return Err(match e.kind() {
+                // The raw BadHeader error includes the credential.
+                ureq::ErrorKind::BadHeader => format!("invalid request header for {}", t.host()),
                 ureq::ErrorKind::ConnectionFailed => crate::setup::unreachable(t),
                 _ => format!("could not reach {}: {e}", t.host()),
-            })
+            });
         }
     };
     let models = crate::setup::models(&body)
@@ -539,6 +541,14 @@ mod tests {
             }
         });
         (url, rx)
+    }
+
+    #[test]
+    fn model_listing_never_echoes_a_malformed_header() {
+        let key = format!("private{}\nvalue", std::process::id());
+        let t = Target::custom("h", "http://127.0.0.1:1/v1");
+        let error = list_models(&t, Some(&key)).unwrap_err();
+        assert_eq!(error, "invalid request header for 127.0.0.1:1");
     }
 
     #[test]
