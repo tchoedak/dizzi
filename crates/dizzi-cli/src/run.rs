@@ -1180,6 +1180,10 @@ pub(crate) fn list_providers(home: &Path) -> Vec<Listed> {
         Ok(l) => l,
         Err(e) => return fail(e),
     };
+    list_configured(home, list)
+}
+
+fn list_configured(home: &Path, list: Vec<dizzi_loop::setup::Configured>) -> Vec<Listed> {
     let joins: Vec<_> = list
         .into_iter()
         .filter(|c| c.set_up || c.target.name == dizzi_loop::providers::OLLAMA)
@@ -1187,13 +1191,9 @@ pub(crate) fn list_providers(home: &Path) -> Vec<Listed> {
             let home = home.to_path_buf();
             thread::spawn(move || -> Option<Listed> {
                 let name = c.target.name.clone();
-                let key = if c.env_key {
-                    dizzi_loop::anthropic::env_key()
-                } else {
-                    match dizzi_loop::providers::read_key(&home, &name) {
-                        Ok(k) => k,
-                        Err(e) => return Some((name, Err(format!("{e:#}")))),
-                    }
+                let key = match crate::guide_term::key_for(&home, &c) {
+                    Ok(k) => k,
+                    Err(e) => return Some((name, Err(format!("{e:#}")))),
                 };
                 match dizzi_loop::providers::list_models(&c.target, key.as_deref()) {
                     Err(_) if !c.set_up => None,
@@ -2233,6 +2233,58 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failover_listing_uses_only_the_chatgpt_access_token() {
+        use dizzi_loop::{chatgpt, providers, setup};
+        use std::io::{BufRead, BufReader, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let token = format!("access{}", std::process::id());
+        let credentials = chatgpt::Credentials {
+            access_token: Some(token.clone()),
+            refresh_token: Some(format!("refresh{}", std::process::id())),
+            expires_at: Some(u64::MAX),
+            scopes: vec![chatgpt::PLAN_SCOPE.into()],
+            ..Default::default()
+        };
+        std::fs::write(
+            chatgpt::key_path(home),
+            serde_json::to_string_pretty(&credentials).unwrap(),
+        )
+        .unwrap();
+        let found = providers::found(home, false).unwrap();
+        let mut plan = setup::configured(&found, "", "~")
+            .unwrap()
+            .into_iter()
+            .find(|c| c.target.key == setup::KeyNeed::SignIn)
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        plan.target.base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let headers: Vec<_> = BufReader::new(&stream)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|l| !l.is_empty())
+                .collect();
+            let body = r#"{"models":[{"slug":"m1","visibility":"list"}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            headers
+        });
+        let listed = list_configured(home, vec![plan]);
+        assert_eq!(listed[0].1.as_ref().unwrap(), &["m1"]);
+        assert!(server
+            .join()
+            .unwrap()
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(&format!("authorization: Bearer {token}"))));
+    }
 
     #[test]
     fn the_cost_line_shows_tokens_and_dollars() {

@@ -95,9 +95,8 @@ pub fn manage(
     run(g, home, paint)
 }
 
-/// The key to check `c` with: Anthropic's from the environment where it is
-/// set, else the provider's key file.
-fn key_for(home: &Path, c: &Configured) -> Result<Option<String>> {
+/// Use the sign-in access token, Anthropic environment override, or saved API key.
+pub(crate) fn key_for(home: &Path, c: &Configured) -> Result<Option<String>> {
     if c.target.key == setup::KeyNeed::SignIn {
         return dizzi_loop::chatgpt::access_token(home).map(Some);
     }
