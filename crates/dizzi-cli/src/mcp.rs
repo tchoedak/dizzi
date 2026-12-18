@@ -4,6 +4,8 @@
 //! `login` and `logout` handle OAuth. Header and environment values are
 //! never printed: they are often tokens.
 
+pub mod manager;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

@@ -111,8 +111,7 @@ pub struct Agent {
     /// The instruction files in the system prompt, the human's first. Empty
     /// for a resumed session, whose recorded prompt is reused.
     pub instructions: Vec<Loaded>,
-    /// dizzi's tools and the MCP tools, fixed for the session: changing
-    /// the list would drop the session's thinking.
+    /// Cached request tools, rebuilt between turns by /mcp.
     tools: Value,
     /// `None`: usage running out stops the turn (`--no-failover`).
     pub failover: Option<Failover>,
@@ -329,6 +328,33 @@ impl Agent {
         })
     }
 
+    /// Between turns only. Record a changed tool surface before swapping the
+    /// dispatcher and cached request definitions. Reconnects may only change clients.
+    pub fn replace_mcp(&mut self, mcp: crate::mcp::Mcp) -> Result<()> {
+        if self.workspace.read_only {
+            anyhow::bail!("MCP is off in read-only sessions");
+        }
+        if self.workspace.mcp.tools != mcp.tools {
+            let mut system = self.system.clone();
+            if let Some(note) = self.workspace.mcp.prompt_note() {
+                system = system.replacen(&format!(" {note}"), "", 1);
+            }
+            if let Some(note) = mcp.prompt_note() {
+                let root = format!(
+                    "\n\nThe workspace root is {}.",
+                    self.workspace.root.display()
+                );
+                let end = system.find(&root).map_or(system.len(), |i| i + root.len());
+                system.insert_str(end, &format!(" {note}"));
+            }
+            self.transcript.mcp(&system, &mcp.tools)?;
+            self.system = system;
+        }
+        self.workspace.mcp = mcp;
+        self.tools = tool_list(&self.workspace);
+        Ok(())
+    }
+
     /// Takes up another session in place (`/resume` in the REPL): its id,
     /// transcript, system prompt, history, ledger, cost and settings, on
     /// `model`, as `resume` rebuilds them. The flags, workspace, MCP
@@ -342,7 +368,7 @@ impl Agent {
         ran_here(&r, &self.workspace)?;
         if r.mcp != self.workspace.mcp.tools {
             anyhow::bail!(
-                "session {} ran with other MCP tools than this one, and they are fixed for a session; resume it with dizzi run --resume {}",
+                "session {} ran with other MCP tools than this one, use /mcp to match them or resume it with dizzi run --resume {}",
                 r.session_id,
                 r.session_id
             );
@@ -1781,6 +1807,41 @@ mod tests {
             (2, Some("second")),
             "the turn went to the reopened session's transcript"
         );
+    }
+
+    #[test]
+    fn live_mcp_changes_reach_the_next_request_and_replay_including_removal() {
+        let model = Scripted::new(
+            (0..2)
+                .map(|_| reply("end_turn", json!([{"type":"text","text":"ok"}])))
+                .collect(),
+        );
+        let (_dir, mut a) = agent(model.clone(), Arc::new(Recorder::default()));
+        let replay = |a: &Agent| {
+            crate::resume::replay(&std::fs::read_to_string(a.transcript_path()).unwrap()).unwrap()
+        };
+        let original = a.system.clone();
+        let mut mcp = crate::mcp::Mcp::none();
+        mcp.tools.push(crate::mcp::McpTool {
+            name: "mcp__s__t".into(), server: "s".into(), tool: "t".into(),
+            definition: json!({"name":"mcp__s__t","description":"test","input_schema":{"type":"object"}}),
+        });
+        a.replace_mcp(mcp).unwrap();
+        a.turn("first", Origin::Human).unwrap();
+        assert!(model.seen.lock().unwrap()[0]["tools"]
+            .to_string()
+            .contains("mcp__s__t"));
+        assert!(a.system.contains("s (1)"));
+        assert_eq!(replay(&a).system, a.system);
+        assert_eq!(replay(&a).mcp, a.workspace.mcp.tools);
+        a.replace_mcp(crate::mcp::Mcp::none()).unwrap();
+        a.turn("second", Origin::Human).unwrap();
+        assert!(!model.seen.lock().unwrap()[1]["tools"]
+            .to_string()
+            .contains("mcp__s__t"));
+        assert_eq!(replay(&a).system, original);
+        assert!(replay(&a).mcp.is_empty());
+        assert_eq!(replay(&a).prompts, 2);
     }
 
     #[test]

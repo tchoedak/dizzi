@@ -1048,6 +1048,7 @@
         "paths": [
           "crates/dizzi-loop/src/agent.rs",
           "crates/dizzi-cli/src/run.rs",
+          "crates/dizzi-cli/src/mcp/manager.rs",
           "crates/dizzi-loop/src/history.rs",
           "crates/dizzi-loop/src/resume.rs",
           "crates/dizzi-loop/src/interrupt.rs",
@@ -1770,7 +1771,7 @@
       "group": "world",
       "card": {
         "role": "Adapter",
-        "purpose": "Sole wrapper of the MCP servers dizzi run connects to: their tools offered next to dizzi's own, fixed for a session.",
+        "purpose": "Sole wrapper of the MCP servers dizzi run connects to: their tools offered next to dizzi's own, refreshed between turns by /mcp.",
         "does": [
           "start stdio servers or reach Streamable HTTP ones, all at once at session start",
           "probe server/discover (2026-07-28), else the initialize handshake (2025-11-25 and earlier)",
@@ -2660,6 +2661,22 @@
       "to": "mcp-config",
       "rel": "reads",
       "label": "servers",
+      "arrow": "end"
+    },
+    {
+      "id": "e-mcp5",
+      "from": "agent-loop",
+      "to": "mcp-config",
+      "rel": "writes",
+      "label": "/mcp edits",
+      "arrow": "end"
+    },
+    {
+      "id": "e-mcp6",
+      "from": "agent-loop",
+      "to": "mcp-import",
+      "rel": "calls",
+      "label": "/mcp import",
       "arrow": "end"
     },
     {

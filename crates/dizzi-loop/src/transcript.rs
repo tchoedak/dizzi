@@ -70,7 +70,7 @@ impl Transcript {
 
     /// What a resume needs that no message carries: the system prompt as
     /// sent, the settings and the workspace. The first entry of a session.
-    /// The MCP tools are recorded too, since they are fixed for the session.
+    /// The initial MCP tools are recorded too.
     pub fn session(
         &mut self,
         system: &str,
@@ -86,6 +86,14 @@ impl Transcript {
             e["mcp"] = serde_json::to_value(mcp)?;
         }
         self.write(e)
+    }
+
+    /// The next request's MCP definitions and corresponding system prompt.
+    pub fn mcp(&mut self, system: &str, tools: &[crate::mcp::McpTool]) -> Result<()> {
+        self.write(
+            json!({"type":"system", "subtype":"dizzi_mcp", "isMeta":true,
+            "system":system, "mcp":tools}),
+        )
     }
 
     /// A switch of model or effort (or both), from the next request on.

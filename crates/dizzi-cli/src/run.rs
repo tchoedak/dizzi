@@ -39,8 +39,7 @@ const MAX_WAKES: usize = 3;
 
 /// The line under the banner. It fits 80 columns, so it never wraps mid-word
 /// in a terminal of common width; `/model` or `/effort` alone says more.
-const HELP: &str =
-    "Ctrl-C interrupts · /model /effort /providers /new /resume · Ctrl-C twice quits";
+const HELP: &str = "Ctrl-C interrupts · /model /effort /providers /mcp /new /resume · twice quits";
 
 /// Two Ctrl-Cs at the prompt this close together quit.
 const QUIT_WINDOW: Duration = Duration::from_secs(2);
@@ -116,7 +115,7 @@ impl Screen {
 }
 
 /// The session's MCP servers: those in `mcp.toml` for a new session, the
-/// recorded tools for a resumed one (the list is fixed for a session, so
+/// latest recorded tools for a resumed one (only /mcp changes the list;
 /// `--no-mcp` cannot drop it). A required server that did not start stops
 /// the run here.
 fn start_mcp(
@@ -126,11 +125,12 @@ fn start_mcp(
     on: bool,
 ) -> Result<(Mcp, Vec<Started>)> {
     let (mcp, started) = match recorded {
-        Some(r) if !r.is_empty() && !on => anyhow::bail!(
-            "this session started with MCP tools, which are fixed for a session; resume it without --no-mcp"
-        ),
+        Some(r) if !r.is_empty() && !on => {
+            anyhow::bail!("this session has recorded MCP tools; resume it without --no-mcp")
+        }
         Some(r) if !r.is_empty() => {
-            let cfg = dizzi_loop::mcp::config::load(home)?;
+            let mut cfg = dizzi_loop::mcp::config::load(home)?;
+            cfg.servers.retain(|_, s| s.enabled && s.applies_in(root));
             Mcp::resume(r.clone(), &cfg, home, &dizzi_loop::mcp::env_var)
         }
         Some(_) => (Mcp::none(), Vec::new()),
@@ -140,6 +140,11 @@ fn start_mcp(
             Mcp::start(&cfg, home, root, &dizzi_loop::mcp::env_var)
         }
     };
+    check_required(&started)?;
+    Ok((mcp, started))
+}
+
+pub(crate) fn check_required(started: &[Started]) -> Result<()> {
     if let Some(s) = started.iter().find(|s| s.required && s.result.is_err()) {
         anyhow::bail!(
             "the MCP server {} is required and did not start: {}",
@@ -147,7 +152,7 @@ fn start_mcp(
             s.result.as_ref().err().map_or("", String::as_str)
         );
     }
-    Ok((mcp, started))
+    Ok(())
 }
 
 /// The startup line for MCP: each server's tools, or why it is not there.
@@ -919,7 +924,7 @@ fn prompt_label(agent: &Agent) -> String {
     }
 }
 
-/// A REPL command: `/model`, `/effort`, `/providers`, `/failover`,
+/// A REPL command: `/model`, `/effort`, `/providers`, `/mcp`, `/failover`,
 /// `/theme`, `/new` (or `/clear`), `/resume` or `/exit`, with what follows
 /// it. Anything else, a path that
 /// starts with `/` included, is a prompt.
@@ -930,10 +935,11 @@ fn command(line: &str) -> Option<(&str, &str)> {
 }
 
 /// The REPL's commands, in the order the prompt's menu lists them.
-const COMMANDS: [&str; 9] = [
+const COMMANDS: [&str; 10] = [
     "/model",
     "/effort",
     "/providers",
+    "/mcp",
     "/failover",
     "/theme",
     "/new",
@@ -1728,7 +1734,7 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         Some(f) => f.view(),
         None => Box::new(Plain::new(Box::new(std::io::stdout()))),
     };
-    let (mcp, started) = start_mcp(
+    let (mcp, mut started) = start_mcp(
         home,
         &workspace.root,
         resumed.as_ref().map(|r| &r.mcp),
@@ -2124,6 +2130,20 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
                 match failover_command(agent.failover.as_ref(), home, arg) {
                     Ok(said) => eprintln!("dizzi: {said}"),
                     Err(e) => eprintln!("dizzi: {e:#}"),
+                }
+                continue;
+            }
+            Input::Line(l) if command(&l).is_some_and(|(w, _)| w == "/mcp") => {
+                if !args.mcp || agent.workspace.read_only {
+                    eprintln!("dizzi: /mcp is off with --no-mcp or --read-only");
+                } else if term.is_none() {
+                    eprintln!(
+                        "dizzi: /mcp needs a terminal; use dizzi mcp list or dizzi mcp check"
+                    );
+                } else if let Err(e) =
+                    crate::mcp::manager::manage(&mut agent, home, &mut started, paint)
+                {
+                    eprintln!("dizzi: /mcp: {e:#}");
                 }
                 continue;
             }
@@ -2647,6 +2667,7 @@ mod tests {
 
     #[test]
     fn only_the_commands_are_commands() {
+        assert_eq!(command("/mcp"), Some(("/mcp", "")));
         assert_eq!(command(" /model "), Some(("/model", "")));
         assert_eq!(
             command("/model openai:gpt-x"),
