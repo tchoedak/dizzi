@@ -14,6 +14,11 @@ use std::path::Path;
 
 struct Ui(Option<Palette>);
 
+/// Keys to save (`Some`) or delete (`None`), written only with the config.
+type Keys = Vec<(String, Option<String>)>;
+
+const BEARER: &str = "Authorization";
+
 impl Ui {
     // Empty rows means a single-line field. Bracketed paste never confirms.
     fn ask(&self, title: &str, rows: &[String], masked: bool) -> Result<Option<(usize, String)>> {
@@ -97,7 +102,52 @@ impl Ui {
             ],
         )? == Some(1))
     }
-    fn add(&self, cfg: &mut Config, root: &Path, http: bool) -> Result<bool> {
+    /// Asks for a key and the header it goes in, and points `server` at it.
+    fn key(&self, name: &str, server: &mut Server, keys: &mut Keys) -> Result<bool> {
+        let header = match self.pick(
+            &format!("Where does {name} take its key?"),
+            &[
+                "Authorization: Bearer <key>".into(),
+                "Another header · e.g. X-API-Key".into(),
+            ],
+        )? {
+            None => return Ok(false),
+            Some(0) => BEARER.to_string(),
+            Some(_) => {
+                let Some(h) = self.field("Header name · e.g. X-API-Key")? else {
+                    return Ok(false);
+                };
+                if !config::valid_header(&h) {
+                    bail!("A header name is letters, digits, - and _")
+                }
+                h
+            }
+        };
+        let Some((_, key)) = self.ask(
+            "Paste the key · saved to ~/.dizzi (0600), never in mcp.toml",
+            &[],
+            true,
+        )?
+        else {
+            return Ok(false);
+        };
+        let key = config::check_secret(&key)?;
+        // The saved key replaces whatever else set this header.
+        server
+            .headers
+            .retain(|h, _| !h.eq_ignore_ascii_case(&header));
+        server
+            .env_headers
+            .retain(|h, _| !h.eq_ignore_ascii_case(&header));
+        if header.eq_ignore_ascii_case(BEARER) {
+            server.bearer_token_env_var = None;
+        }
+        server.secret_header = Some(header);
+        keys.retain(|(n, _)| n != name);
+        keys.push((name.to_owned(), Some(key)));
+        Ok(true)
+    }
+    fn add(&self, cfg: &mut Config, root: &Path, http: bool, keys: &mut Keys) -> Result<bool> {
         let Some(name) = self.field("Server name · letters, digits, - or _")? else {
             return Ok(false);
         };
@@ -116,20 +166,34 @@ impl Ui {
                 return Ok(false);
             };
             server.url = Some(url);
-            let Some((_, var)) = self.ask(
-                "Bearer variable NAME only (not the token) · blank for OAuth or none",
-                &[],
-                true,
-            )?
-            else {
-                return Ok(false);
-            };
-            if !var.is_empty() {
-                // A pasted token can itself look like a valid variable name.
-                if env_var(&var).map_or(true, |value| value.is_empty()) {
-                    bail!("Bearer variable unset or empty. Export it before starting Dizzi, then enter only its name.");
+            server.check()?;
+            match self.pick(
+                &format!("How does {name} authenticate?"),
+                &[
+                    "API key or token · entered here, saved privately".into(),
+                    "OAuth sign-in or none · sign in from its menu after".into(),
+                    "Bearer token from an environment variable".into(),
+                ],
+            )? {
+                None => return Ok(false),
+                Some(0) => {
+                    if !self.key(&name, &mut server, keys)? {
+                        return Ok(false);
+                    }
                 }
-                server.bearer_token_env_var = Some(var);
+                Some(1) => {}
+                Some(_) => {
+                    let Some((_, var)) =
+                        self.ask("Variable NAME only (not the token)", &[], true)?
+                    else {
+                        return Ok(false);
+                    };
+                    // A pasted token can itself look like a valid variable name.
+                    if env_var(&var).map_or(true, |value| value.is_empty()) {
+                        bail!("Bearer variable unset or empty. Export it before starting Dizzi, then enter only its name, or enter the key itself instead.");
+                    }
+                    server.bearer_token_env_var = Some(var);
+                }
             }
         } else {
             let Some(command) = self.field("Executable only · e.g. npx")? else {
@@ -212,6 +276,7 @@ impl Ui {
         cfg: &mut Config,
         name: &str,
         signed_out: &mut Option<String>,
+        keys: &mut Keys,
     ) -> Result<bool> {
         let s = &cfg.servers[name];
         let toggle = if s.enabled { "Disable" } else { "Enable" };
@@ -222,7 +287,14 @@ impl Ui {
             "Remove".into(),
         ];
         if s.url.is_some() {
-            choices.extend(["Sign in with OAuth".into(), "Sign out".into()]);
+            choices.extend([
+                "Sign in with OAuth".into(),
+                "Sign out".into(),
+                "Set API key".into(),
+            ]);
+            if s.secret_header.is_some() {
+                choices.push("Forget API key".into());
+            }
         }
         match self.pick(&format!("{name} · {}", super::describe(s)), &choices)? {
             None => return Ok(false),
@@ -257,18 +329,42 @@ impl Ui {
             }
             Some(3) => {
                 if !self.confirm(&format!(
-                    "Remove {name} from mcp.toml? Saved OAuth credentials are kept."
+                    "Remove {name} from mcp.toml? Its saved API key is deleted; saved OAuth credentials are kept."
                 ))? {
                     return Ok(false);
                 }
                 cfg.servers.remove(name);
+                keys.push((name.to_owned(), None));
             }
             Some(4) => super::login_cmd(home, name, true)?,
-            Some(_) => {
+            Some(5) => {
                 if !self.confirm(&format!("Forget OAuth credentials for {name}?"))? {
                     return Ok(false);
                 }
                 super::logout_cmd(home, name)?;
+                *signed_out = Some(name.to_owned());
+            }
+            Some(6) => {
+                let mut server = s.clone();
+                if !self.key(name, &mut server, keys)? {
+                    return Ok(false);
+                }
+                server.check()?;
+                if !self.confirm(&format!("Save the key for {name}?"))? {
+                    return Ok(false);
+                }
+                cfg.servers.insert(name.to_owned(), server);
+            }
+            Some(_) => {
+                if !self.confirm(&format!("Forget the saved API key for {name}?"))? {
+                    return Ok(false);
+                }
+                cfg.servers
+                    .get_mut(name)
+                    .expect("listed server")
+                    .secret_header = None;
+                keys.push((name.to_owned(), None));
+                // Without its key it may refuse to connect, as on sign out.
                 *signed_out = Some(name.to_owned());
             }
         }
@@ -343,6 +439,7 @@ pub fn manage(
         };
         let mut cfg = original.clone();
         let mut signed_out = None;
+        let mut keys = Keys::new();
         let action = match i.checked_sub(count) {
             None => ui.server(
                 agent,
@@ -350,9 +447,10 @@ pub fn manage(
                 &mut cfg,
                 original.servers.keys().nth(i).expect("listed server"),
                 &mut signed_out,
+                &mut keys,
             ),
-            Some(0) => ui.add(&mut cfg, root, false),
-            Some(1) => ui.add(&mut cfg, root, true),
+            Some(0) => ui.add(&mut cfg, root, false, &mut keys),
+            Some(1) => ui.add(&mut cfg, root, true, &mut keys),
             Some(2) => ui.import(&mut cfg),
             Some(3) => Ok(true),
             _ => return Ok(()),
@@ -368,33 +466,98 @@ pub fn manage(
         if config::load(home)? != original {
             bail!("mcp.toml changed while editing; reopen /mcp")
         }
-        eprintln!("MCP: connecting enabled servers…");
-        let (mcp, status) = Mcp::start(&cfg, home, root, &env_var);
-        if let Err(e) = check_reload(started, &status, signed_out.as_deref()) {
-            eprintln!(
-                "MCP: {}. Keeping the previous connections and configuration.",
-                clean(&e.to_string())
-            );
-            continue;
+        // The servers read their keys from disk as they connect: write them
+        // first, and put the old ones back unless the config is saved too.
+        let before = write_keys(home, &keys)?;
+        let applied = apply(agent, home, &cfg, &original, started, signed_out.as_deref());
+        if !matches!(applied, Ok(true)) {
+            write_keys(home, &before)?;
         }
-        if cfg != original {
-            if config::load(home)? != original {
-                bail!("mcp.toml changed while connecting; reopen /mcp")
-            }
-            config::save(home, &cfg)?;
-        }
-        agent.replace_mcp(mcp)?;
-        *started = status;
-        eprintln!(
-            "MCP: {} tools available next turn",
-            agent.workspace.mcp.tools.len()
-        );
+        applied?;
     }
+}
+
+/// Reconnects with `cfg` and saves it. False if the reconnect lost a live
+/// server, and nothing was changed.
+fn apply(
+    agent: &mut Agent,
+    home: &Path,
+    cfg: &Config,
+    original: &Config,
+    started: &mut Vec<Started>,
+    signed_out: Option<&str>,
+) -> Result<bool> {
+    eprintln!("MCP: connecting enabled servers…");
+    let (mcp, status) = Mcp::start(cfg, home, &agent.workspace.root, &env_var);
+    if let Err(e) = check_reload(started, &status, signed_out) {
+        eprintln!(
+            "MCP: {}. Keeping the previous connections and configuration.",
+            clean(&e.to_string())
+        );
+        return Ok(false);
+    }
+    if cfg != original {
+        if config::load(home)? != *original {
+            bail!("mcp.toml changed while connecting; reopen /mcp")
+        }
+        config::save(home, cfg)?;
+    }
+    agent.replace_mcp(mcp)?;
+    *started = status;
+    eprintln!(
+        "MCP: {} tools available next turn",
+        agent.workspace.mcp.tools.len()
+    );
+    Ok(true)
+}
+
+/// Saves or deletes each key; what was there before, to put back. A
+/// failure part way puts back what it had written.
+fn write_keys(home: &Path, keys: &Keys) -> Result<Keys> {
+    let mut before = Keys::new();
+    for (name, key) in keys {
+        let old = config::load_secret(home, name)?;
+        let written = match key {
+            Some(k) => config::save_secret(home, name, k),
+            None => config::forget_secret(home, name).map(|_| ()),
+        };
+        if let Err(e) = written {
+            write_keys(home, &before)?;
+            return Err(e);
+        }
+        before.insert(0, (name.clone(), old));
+    }
+    Ok(before)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn written_keys_can_be_put_back_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let (old, new) = (
+            format!("o{}", std::process::id()),
+            format!("n{}", std::process::id()),
+        );
+        config::save_secret(home, "a", &old).unwrap();
+        let before = write_keys(
+            home,
+            &vec![
+                ("a".into(), Some(new.clone())),
+                ("b".into(), Some(new.clone())),
+                ("a".into(), None),
+            ],
+        )
+        .unwrap();
+        assert_eq!(config::load_secret(home, "a").unwrap(), None);
+        assert_eq!(config::load_secret(home, "b").unwrap(), Some(new));
+        write_keys(home, &before).unwrap();
+        assert_eq!(config::load_secret(home, "a").unwrap(), Some(old));
+        assert_eq!(config::load_secret(home, "b").unwrap(), None);
+    }
     #[test]
     fn failed_reconnect_preserves_live_optional_servers_but_not_intentional_removals() {
         let live = [Started {

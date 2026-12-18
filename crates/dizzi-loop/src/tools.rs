@@ -882,7 +882,8 @@ pub fn check_processes(pids: &[u32]) -> Result<Vec<(u32, ProcessState)>, String>
 /// Seatbelt profile: everything allowed except writing files outside the
 /// workspace, temporary directories and tool caches.
 /// Where dizzi keeps its credentials (`<provider>-key`, MCP logins as
-/// `mcp-<server>-key`, and `mcp.toml`, which can hold tokens): commands may
+/// `mcp-<server>-key`, keys saved by /mcp as `mcp-<server>.header-key`, and
+/// `mcp.toml`, which can hold tokens): commands may
 /// not read them, even though the sandbox otherwise allows reads anywhere.
 pub fn key_dirs() -> Vec<PathBuf> {
     match std::env::var("HOME") {
@@ -1374,7 +1375,7 @@ mod tests {
                 .output()
                 .unwrap()
         };
-        for name in ["anthropic-key", "openrouter-key"] {
+        for name in ["anthropic-key", "openrouter-key", "mcp-docs.header-key"] {
             let secret = keys.join(name);
             fs::write(&secret, "s").unwrap();
             let denied = cat(&secret);

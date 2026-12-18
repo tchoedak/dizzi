@@ -248,6 +248,9 @@ fn describe(s: &config::Server) -> String {
     if !headers.is_empty() {
         parts.push(format!("headers {} (values hidden)", headers.join(" ")));
     }
+    if let Some(h) = &s.secret_header {
+        parts.push(format!("saved key in {h}"));
+    }
     if s.oauth.is_some() {
         parts.push("oauth".into());
     }
@@ -367,7 +370,7 @@ pub fn login_cmd(home: &Path, name: &str, browser: bool) -> Result<()> {
         .servers
         .get(name)
         .with_context(|| format!("no server {name} in {}", tilde(&config::path(home))))?;
-    let config::Transport::Http { url, headers } = s.transport(&env_var)? else {
+    let config::Transport::Http { url, headers } = s.resolve(home, name, &env_var)? else {
         bail!(
             "{name} is a stdio server; it takes its credentials from its environment, not a login"
         );
