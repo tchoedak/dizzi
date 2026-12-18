@@ -16,7 +16,7 @@ struct Ui(Option<Palette>);
 
 impl Ui {
     // Empty rows means a single-line field. Bracketed paste never confirms.
-    fn ask(&self, title: &str, rows: &[String]) -> Result<Option<(usize, String)>> {
+    fn ask(&self, title: &str, rows: &[String], masked: bool) -> Result<Option<(usize, String)>> {
         let _raw = Raw::take()?;
         let mut frame = Frame::default();
         let mut at = 0usize;
@@ -28,7 +28,14 @@ impl Ui {
                 lines.push(
                     Line::new()
                         .push(Style::Accent, "› ")
-                        .push(Style::Plain, &text)
+                        .push(
+                            Style::Plain,
+                            if masked && !text.is_empty() {
+                                "••••••••"
+                            } else {
+                                &text
+                            },
+                        )
                         .push(Style::Accent, "▏"),
                 );
             } else {
@@ -76,10 +83,10 @@ impl Ui {
         }
     }
     fn pick(&self, title: &str, rows: &[String]) -> Result<Option<usize>> {
-        Ok(self.ask(title, rows)?.map(|v| v.0))
+        Ok(self.ask(title, rows, false)?.map(|v| v.0))
     }
     fn field(&self, title: &str) -> Result<Option<String>> {
-        Ok(self.ask(title, &[])?.map(|v| v.1))
+        Ok(self.ask(title, &[], false)?.map(|v| v.1))
     }
     fn confirm(&self, title: &str) -> Result<bool> {
         Ok(self.pick(
@@ -109,12 +116,19 @@ impl Ui {
                 return Ok(false);
             };
             server.url = Some(url);
-            let Some(var) =
-                self.field("Bearer token environment variable NAME · blank for OAuth or none")?
+            let Some((_, var)) = self.ask(
+                "Bearer variable NAME only (not the token) · blank for OAuth or none",
+                &[],
+                true,
+            )?
             else {
                 return Ok(false);
             };
             if !var.is_empty() {
+                // A pasted token can itself look like a valid variable name.
+                if env_var(&var).map_or(true, |value| value.is_empty()) {
+                    bail!("Bearer variable unset or empty. Export it before starting Dizzi, then enter only its name.");
+                }
                 server.bearer_token_env_var = Some(var);
             }
         } else {

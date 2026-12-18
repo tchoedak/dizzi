@@ -230,15 +230,15 @@ impl Server {
             .map(|(k, v)| Ok((k.clone(), x(v)?)))
             .collect::<Result<_>>()?;
         for (h, v) in &self.env_headers {
-            let value = var(v)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow!("header {h} is read from ${v}, which is not set"))?;
+            let value = var(v).filter(|s| !s.is_empty()).ok_or_else(|| {
+                anyhow!("env_headers: a header environment variable is unset or empty")
+            })?;
             headers.insert(h.clone(), value);
         }
         if let Some(v) = &self.bearer_token_env_var {
             let token = var(v)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow!("the bearer token is read from ${v}, which is not set"))?;
+                .ok_or_else(|| anyhow!("bearer_token_env_var: variable unset or empty; use a variable name, not a token"))?;
             headers.insert("Authorization".into(), format!("Bearer {token}"));
         }
         Ok(Transport::Http { url, headers })
@@ -254,7 +254,7 @@ pub fn expand(s: &str, var: &dyn Fn(&str) -> Option<String>) -> Result<String> {
         let after = &rest[i + 2..];
         let end = after
             .find('}')
-            .ok_or_else(|| anyhow!("unclosed ${{ in {s:?}"))?;
+            .ok_or_else(|| anyhow!("unclosed variable reference in MCP configuration"))?;
         let inner = &after[..end];
         let (name, default) = match inner.split_once(":-") {
             Some((n, d)) => (n, Some(d)),
@@ -262,12 +262,12 @@ pub fn expand(s: &str, var: &dyn Fn(&str) -> Option<String>) -> Result<String> {
         };
         let valid = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         if !valid {
-            bail!("${{{inner}}} is not a variable");
+            bail!("invalid variable reference in MCP configuration");
         }
         match (var(name).filter(|v| !v.is_empty()), default) {
             (Some(v), _) => out.push_str(&v),
             (None, Some(d)) => out.push_str(d),
-            (None, None) => bail!("${name} is not set"),
+            (None, None) => bail!("an MCP environment variable is not set"),
         }
         rest = &after[end + 1..];
     }
@@ -392,7 +392,7 @@ mod tests {
         assert!(expand("${MISSING}", &v)
             .unwrap_err()
             .to_string()
-            .contains("$MISSING is not set"));
+            .contains("environment variable is not set"));
         assert!(expand("${HOST", &v).is_err());
         assert!(expand("${a b}", &v).is_err());
     }
@@ -458,7 +458,41 @@ workspaces = ["/work/repo"]
             .transport(&env(&[("HOST", "h.example")]))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("$TOKEN, which is not set"), "{err}");
+        assert!(err.contains("bearer_token_env_var") && !err.contains("TOKEN"));
+    }
+
+    #[test]
+    fn credential_errors_never_echo_configured_input() {
+        let input = format!("canary_{}", std::process::id());
+        let base = Server {
+            url: Some("https://example.invalid/mcp".into()),
+            ..Server::default()
+        };
+        for server in [
+            Server {
+                bearer_token_env_var: Some(input.clone()),
+                ..base.clone()
+            },
+            Server {
+                env_headers: BTreeMap::from([("X-Team".into(), input.clone())]),
+                ..base.clone()
+            },
+            Server {
+                headers: BTreeMap::from([("X-Team".into(), format!("${{{input}}}"))]),
+                ..base.clone()
+            },
+            Server {
+                headers: BTreeMap::from([("X-Team".into(), format!("${{{input}"))]),
+                ..base.clone()
+            },
+            Server {
+                headers: BTreeMap::from([("X-Team".into(), format!("${{{input}!}}"))]),
+                ..base
+            },
+        ] {
+            let err = server.transport(&env(&[])).unwrap_err();
+            assert!(!format!("{err:#}").contains(&input));
+        }
     }
 
     #[test]
