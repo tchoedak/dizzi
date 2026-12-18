@@ -24,7 +24,7 @@ pub struct Resumed {
     pub total: Usage,
     /// `total` by model.
     pub spent: Vec<Spent>,
-    /// The MCP tools the session started with; it offers exactly these.
+    /// The latest recorded MCP tools, including any /mcp changes.
     pub mcp: Vec<crate::mcp::McpTool>,
     /// Human prompts so far.
     pub prompts: usize,
@@ -177,6 +177,14 @@ pub fn replay(transcript: &str) -> Result<Resumed> {
                 r.ledger.context(Usage::context_of(message));
                 r.total.add(u);
                 spend(&mut r.spent, &r.settings, u);
+            }
+            (Some("system"), Some("mcp")) => {
+                r.mcp = serde_json::from_value(e["mcp"].clone())
+                    .with_context(|| format!("line {n}: MCP tools"))?;
+                r.system = e["system"]
+                    .as_str()
+                    .with_context(|| format!("line {n}: missing MCP system prompt"))?
+                    .to_owned();
             }
             (Some("system"), Some("settings")) => {
                 r.settings = settings_of(&e).with_context(|| format!("line {n}"))?;

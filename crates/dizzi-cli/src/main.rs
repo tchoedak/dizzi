@@ -145,7 +145,7 @@ enum Cmd {
         #[arg(long)]
         no_web: bool,
         /// Do not connect to the MCP servers in ~/.dizzi/mcp.toml (MCP's
-        /// ablation). A session resumes with the MCP tools it started with.
+        /// ablation). Also disables /mcp in the session.
         #[arg(long)]
         no_mcp: bool,
         /// When the model's usage runs out, stop the turn instead of going

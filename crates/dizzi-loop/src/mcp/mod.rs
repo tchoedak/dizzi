@@ -1,10 +1,8 @@
 //! MCP: servers the human configured (`~/.dizzi/mcp.toml`), their tools
 //! offered to the model next to dizzi's own (docs/agent-loop.md, "MCP").
 //!
-//! The tool list is fixed for a session, like the web tools: changing it
-//! would drop the session's thinking. A session records the MCP tools it
-//! started with, and a resume offers exactly those, connecting the servers
-//! again behind them.
+//! A resume offers the latest recorded MCP tools and reconnects the servers.
+//! Only explicit /mcp changes between turns refresh the tool list.
 
 pub mod client;
 pub mod config;
