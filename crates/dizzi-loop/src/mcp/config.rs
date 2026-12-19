@@ -1,8 +1,10 @@
 //! `~/.dizzi/mcp.toml`: the MCP servers `dizzi run` connects to. Written by
 //! the human or by `dizzi mcp import`, which absorbs servers from Claude
 //! Code and Codex. It can hold tokens (headers, env), so it is written 0600
-//! and the bash sandbox may not read it. The rules here are pure apart from
-//! `load` and `save`.
+//! and the bash sandbox may not read it. A key entered in /mcp is kept apart
+//! from it, in `mcp-<server>.header-key`, and only the header it goes in is
+//! named here. The rules here are pure apart from `load`, `save`, the
+//! `*_secret` functions and `Server::resolve`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -65,6 +67,10 @@ pub struct Server {
     /// Sent as `Authorization: Bearer $VAR`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bearer_token_env_var: Option<String>,
+    /// The header that carries the key saved by /mcp in
+    /// `mcp-<server>.header-key` (`Authorization` sends `Bearer <key>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_header: Option<String>,
     /// A pre-registered OAuth client, or a fixed callback port.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth: Option<OAuth>,
@@ -115,7 +121,8 @@ pub enum Transport {
     },
     Http {
         url: String,
-        /// Static headers, with `env_headers` and the bearer token resolved.
+        /// Static headers, with `env_headers`, the bearer token and the
+        /// saved key resolved.
         headers: BTreeMap<String, String>,
     },
 }
@@ -188,9 +195,10 @@ impl Server {
                 let http = !self.headers.is_empty()
                     || !self.env_headers.is_empty()
                     || self.bearer_token_env_var.is_some()
+                    || self.secret_header.is_some()
                     || self.oauth.is_some();
                 if http {
-                    bail!("is a stdio server with HTTP settings (headers, bearer token or oauth)");
+                    bail!("is a stdio server with HTTP settings (headers, bearer token, saved key or oauth)");
                 }
             }
             (None, Some(u)) => {
@@ -201,14 +209,47 @@ impl Server {
                 if !self.args.is_empty() || !self.env.is_empty() || self.cwd.is_some() {
                     bail!("is an HTTP server with stdio settings (args, env or cwd)");
                 }
+                if let Some(h) = &self.secret_header {
+                    if !valid_header(h) {
+                        bail!("secret_header must be a header name, such as X-API-Key");
+                    }
+                    let mut others = self.headers.keys().chain(self.env_headers.keys());
+                    let bearer = self.bearer_token_env_var.is_some()
+                        && h.eq_ignore_ascii_case("Authorization");
+                    if bearer || others.any(|o| o.eq_ignore_ascii_case(h)) {
+                        bail!("header {h} has a saved key and another value");
+                    }
+                }
             }
         }
         Ok(())
     }
 
-    /// The transport, `${VAR}` expanded with `var`. An unset variable with
-    /// no default is an error, never an empty value.
-    pub fn transport(&self, var: &dyn Fn(&str) -> Option<String>) -> Result<Transport> {
+    /// The transport, with the saved key read from `home` if it has one.
+    pub fn resolve(
+        &self,
+        home: &Path,
+        name: &str,
+        var: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Transport> {
+        let secret = match &self.secret_header {
+            None => None,
+            Some(_) => Some(
+                load_secret(home, name)?
+                    .ok_or_else(|| anyhow!("its saved key is missing; set it again in /mcp"))?,
+            ),
+        };
+        self.transport(var, secret.as_deref())
+    }
+
+    /// The transport, `${VAR}` expanded with `var` and `secret` the saved
+    /// key for `secret_header`. An unset variable with no default, or a
+    /// `secret_header` without a key, is an error, never an empty value.
+    pub fn transport(
+        &self,
+        var: &dyn Fn(&str) -> Option<String>,
+        secret: Option<&str>,
+    ) -> Result<Transport> {
         self.check()?;
         let x = |s: &str| expand(s, var);
         if let Some(c) = &self.command {
@@ -240,6 +281,15 @@ impl Server {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow!("bearer_token_env_var: variable unset or empty; use a variable name, not a token"))?;
             headers.insert("Authorization".into(), format!("Bearer {token}"));
+        }
+        if let Some(h) = &self.secret_header {
+            let key = check_secret(secret.ok_or_else(|| anyhow!("secret_header: no saved key"))?)?;
+            let value = if h.eq_ignore_ascii_case("Authorization") {
+                format!("Bearer {key}")
+            } else {
+                key
+            };
+            headers.insert(h.clone(), value);
         }
         Ok(Transport::Http { url, headers })
     }
@@ -273,6 +323,64 @@ pub fn expand(s: &str, var: &dyn Fn(&str) -> Option<String>) -> Result<String> {
     }
     out.push_str(rest);
     Ok(out)
+}
+
+/// A header name: letters, digits, `-` and `_`.
+pub fn valid_header(h: &str) -> bool {
+    !h.is_empty()
+        && h.len() <= 64
+        && h.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// A key as entered: trimmed, a pasted `Bearer ` dropped, one word of
+/// printable ASCII. Errors never echo it.
+pub fn check_secret(key: &str) -> Result<String> {
+    let key = key.trim();
+    let key = match key.get(..7) {
+        Some(p) if p.eq_ignore_ascii_case("bearer ") => key[7..].trim_start(),
+        _ => key,
+    };
+    if key.is_empty() {
+        bail!("the key is empty");
+    }
+    if !key.chars().all(|c| c.is_ascii_graphic()) {
+        bail!("a key is one word of printable characters; paste just the key");
+    }
+    Ok(key.to_string())
+}
+
+/// Where /mcp keeps `server`'s key. The `.` cannot be in a server name, so
+/// it never meets an OAuth login file (`mcp-<server>-key`); the `-key` end
+/// keeps it from the bash sandbox.
+pub fn secret_path(home: &Path, server: &str) -> PathBuf {
+    home.join(format!("mcp-{server}.header-key"))
+}
+
+/// `server`'s saved key; none if there is no file.
+pub fn load_secret(home: &Path, server: &str) -> Result<Option<String>> {
+    let p = secret_path(home, server);
+    match fs::read_to_string(&p) {
+        Ok(t) => Ok(Some(t.trim().to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", p.display())),
+    }
+}
+
+/// Saves `server`'s key (checked), 0600, replacing the file in one step.
+pub fn save_secret(home: &Path, server: &str, key: &str) -> Result<()> {
+    let key = check_secret(key)?;
+    crate::providers::write_private(&secret_path(home, server), &format!("{key}\n"))
+}
+
+/// Deletes `server`'s key. Whether there was one.
+pub fn forget_secret(home: &Path, server: &str) -> Result<bool> {
+    let p = secret_path(home, server);
+    match fs::remove_file(&p) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("delete {}", p.display())),
+    }
 }
 
 /// A server name usable in a tool name (`mcp__<server>__<tool>`).
@@ -446,7 +554,7 @@ workspaces = ["/work/repo"]
         };
         let token = format!("t-{}", std::process::id());
         let ok = s
-            .transport(&env(&[("HOST", "h.example"), ("TOKEN", &token)]))
+            .transport(&env(&[("HOST", "h.example"), ("TOKEN", &token)]), None)
             .unwrap();
         let Transport::Http { url, headers } = ok else {
             panic!("not http")
@@ -455,7 +563,7 @@ workspaces = ["/work/repo"]
         assert_eq!(headers["X-Team"], "core");
         assert_eq!(headers["Authorization"], format!("Bearer {token}"));
         let err = s
-            .transport(&env(&[("HOST", "h.example")]))
+            .transport(&env(&[("HOST", "h.example")]), None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("bearer_token_env_var") && !err.contains("TOKEN"));
@@ -490,9 +598,100 @@ workspaces = ["/work/repo"]
                 ..base
             },
         ] {
-            let err = server.transport(&env(&[])).unwrap_err();
+            let err = server.transport(&env(&[]), None).unwrap_err();
             assert!(!format!("{err:#}").contains(&input));
         }
+    }
+
+    #[test]
+    fn a_saved_key_goes_in_its_header_and_is_never_empty_or_echoed() {
+        let key = format!("k{}", std::process::id());
+        let bearer = Server {
+            url: Some("https://h.example/mcp".into()),
+            secret_header: Some("Authorization".into()),
+            ..Server::default()
+        };
+        let headers = |s: &Server, k: Option<&str>| match s.transport(&env(&[]), k).unwrap() {
+            Transport::Http { headers, .. } => headers,
+            Transport::Stdio { .. } => panic!("not http"),
+        };
+        assert_eq!(
+            headers(&bearer, Some(&key))["Authorization"],
+            format!("Bearer {key}")
+        );
+        let pasted = format!("  bearer {key}\n");
+        assert_eq!(
+            headers(&bearer, Some(&pasted))["Authorization"],
+            format!("Bearer {key}")
+        );
+        let custom = Server {
+            secret_header: Some("X-API-Key".into()),
+            ..bearer.clone()
+        };
+        assert_eq!(headers(&custom, Some(&key))["X-API-Key"], key);
+        assert!(bearer.transport(&env(&[]), None).is_err());
+        assert!(bearer.transport(&env(&[]), Some(" ")).is_err());
+        let spaced = format!("{key} {key}");
+        let err = format!(
+            "{:#}",
+            custom.transport(&env(&[]), Some(&spaced)).unwrap_err()
+        );
+        assert!(!err.contains(&key), "{err}");
+    }
+
+    #[test]
+    fn a_saved_key_header_is_http_only_and_has_one_value() {
+        let http = "[servers.x]\nurl = \"https://b\"\n";
+        assert!(Config::parse(&format!("{http}secret_header = \"X-API-Key\"\n")).is_ok());
+        for bad in [
+            "[servers.x]\ncommand = \"a\"\nsecret_header = \"X-API-Key\"\n".to_string(),
+            format!("{http}secret_header = \"X API\"\n"),
+            format!("{http}secret_header = \"\"\n"),
+            format!("{http}secret_header = \"x-api-key\"\nheaders = {{ X-API-Key = \"v\" }}\n"),
+            format!("{http}secret_header = \"X-Org\"\nenv_headers = {{ X-Org = \"ORG\" }}\n"),
+            format!("{http}secret_header = \"authorization\"\nbearer_token_env_var = \"T\"\n"),
+        ] {
+            assert!(Config::parse(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn saved_keys_are_private_apart_from_logins_and_missing_ones_fail() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let key = format!("k{}", std::process::id());
+        // "a-header" and "a" are both valid names: their files must differ.
+        assert_ne!(
+            secret_path(home, "a"),
+            crate::mcp::oauth::key_path(home, "a-header")
+        );
+        assert!(secret_path(home, "a").to_string_lossy().ends_with("-key"));
+        assert_eq!(load_secret(home, "a").unwrap(), None);
+        assert!(save_secret(home, "a", "").is_err());
+        save_secret(home, "a", &format!("Bearer {key}")).unwrap();
+        assert_eq!(
+            load_secret(home, "a").unwrap().as_deref(),
+            Some(key.as_str())
+        );
+        let mode = fs::metadata(secret_path(home, "a"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let s = Server {
+            url: Some("https://h.example/mcp".into()),
+            secret_header: Some("X-API-Key".into()),
+            ..Server::default()
+        };
+        let Transport::Http { headers, .. } = s.resolve(home, "a", &env(&[])).unwrap() else {
+            panic!("not http")
+        };
+        assert_eq!(headers["X-API-Key"], key);
+        assert!(forget_secret(home, "a").unwrap());
+        assert!(!forget_secret(home, "a").unwrap());
+        let err = format!("{:#}", s.resolve(home, "a", &env(&[])).unwrap_err());
+        assert!(err.contains("missing") && err.contains("/mcp"), "{err}");
     }
 
     #[test]

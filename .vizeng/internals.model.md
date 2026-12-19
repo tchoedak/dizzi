@@ -668,16 +668,16 @@ purpose: Sole wrapper of the MCP servers dizzi run connects to: their tools offe
 does: start stdio servers or reach Streamable HTTP ones, all at once at session start; probe server/discover (2026-07-28), else the initialize handshake (2025-11-25 and earlier); list tools, call them, render results as text (protocol.rs pure); OAuth sign-in: protected resource and issuer discovery, registration, PKCE, resource and iss checks, refresh
 never: run a server's tools inside the bash sandbox; send dizzi's API keys to a stdio server; take a 401 for an older server
 effects: child processes (own process group; stderr to ~/.dizzi/mcp-logs/); HTTPS to MCP and authorization servers; a loopback listener during login; tokens in ~/.dizzi/mcp-<server>-key (0600)
-fails: server fails to start -> left out and named on the startup line; required -> dizzi run refuses to start; 401 -> 'needs a login: dizzi mcp login <server>'; call fails, times out or is interrupted -> error result with the reason
+fails: server fails to start -> left out and named on the startup line; required -> dizzi run refuses to start; 401 -> 'needs a login: dizzi mcp login <server>', or with a saved key 'set a new one in /mcp'; call fails, times out or is interrupted -> error result with the reason
 paths: crates/dizzi-loop/src/mcp/mod.rs; crates/dizzi-loop/src/mcp/client.rs; crates/dizzi-loop/src/mcp/transport.rs; crates/dizzi-loop/src/mcp/protocol.rs; crates/dizzi-loop/src/mcp/oauth.rs
 notes: Built 2026-12-02 (docs/agent-loop.md, MCP). Tools are named as Claude Code names them, so dizzid records them as the same episodes. --no-mcp is the ablation.
 
 ## McpConfigStore [Store]
 group: loop
-purpose: Sole owner of ~/.dizzi/mcp.toml: the MCP servers, their scopes and tool filters.
-does: load, check and save the config (0600, replaced in one step); expand ${VAR} and ${VAR:-default}; say which servers apply in a workspace
-never: print header or env values
-fails: unparseable file or unknown field -> error, never an empty config; unset ${VAR} without a default -> that server fails
+purpose: Sole owner of ~/.dizzi/mcp.toml: the MCP servers, their scopes and tool filters; and of the keys /mcp saves for HTTP servers.
+does: load, check and save the config (0600, replaced in one step); expand ${VAR} and ${VAR:-default}; say which servers apply in a workspace; save, read and forget a server's key in ~/.dizzi/mcp-<server>.header-key (0600), sent in the header its secret_header names
+never: print header or env values or a saved key; write a saved key into mcp.toml
+fails: unparseable file or unknown field -> error, never an empty config; unset ${VAR} without a default -> that server fails; secret_header without its saved key -> that server fails
 paths: crates/dizzi-loop/src/mcp/config.rs
 notes: Built 2026-12-02. The bash sandbox may not read it.
 

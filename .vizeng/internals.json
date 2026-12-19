@@ -1791,7 +1791,7 @@
         ],
         "fails": [
           "server fails to start -> left out and named on the startup line; required -> dizzi run refuses to start",
-          "401 -> 'needs a login: dizzi mcp login <server>'",
+          "401 -> 'needs a login: dizzi mcp login <server>', or with a saved key 'set a new one in /mcp'",
           "call fails, times out or is interrupted -> error result with the reason"
         ],
         "paths": [
@@ -1812,14 +1812,16 @@
       "group": "loop",
       "card": {
         "role": "Store",
-        "purpose": "Sole owner of ~/.dizzi/mcp.toml: the MCP servers, their scopes and tool filters.",
+        "purpose": "Sole owner of ~/.dizzi/mcp.toml: the MCP servers, their scopes and tool filters; and of the keys /mcp saves for HTTP servers.",
         "does": [
           "load, check and save the config (0600, replaced in one step)",
           "expand ${VAR} and ${VAR:-default}",
-          "say which servers apply in a workspace"
+          "say which servers apply in a workspace",
+          "save, read and forget a server's key in ~/.dizzi/mcp-<server>.header-key (0600), sent in the header its secret_header names"
         ],
         "never": [
-          "print header or env values"
+          "print header or env values or a saved key",
+          "write a saved key into mcp.toml"
         ],
         "fails": [
           "unparseable file or unknown field -> error, never an empty config",

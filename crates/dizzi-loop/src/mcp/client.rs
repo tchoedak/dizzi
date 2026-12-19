@@ -31,6 +31,8 @@ pub struct Client {
     /// (home, url) for an HTTP server signed in with OAuth: a 401 refreshes
     /// the token once and retries.
     oauth: Option<(PathBuf, String)>,
+    /// It sends a key saved by /mcp, so a 401 means that key was refused.
+    saved_key: bool,
 }
 
 fn never() -> bool {
@@ -38,8 +40,10 @@ fn never() -> bool {
 }
 
 /// What to tell the human about a 401.
-fn needs_login(name: &str, had_token: bool) -> String {
-    if had_token {
+fn needs_login(name: &str, had_token: bool, saved_key: bool) -> String {
+    if saved_key && !had_token {
+        "the server refused the saved key; set a new one in /mcp".to_string()
+    } else if had_token {
         format!("the server refused the stored login; sign in again: dizzi mcp login {name}")
     } else {
         format!("needs a login: dizzi mcp login {name}")
@@ -69,7 +73,7 @@ impl Client {
         home: &Path,
         var: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Client, String> {
-        let t = s.transport(var).map_err(|e| format!("{e:#}"))?;
+        let t = s.resolve(home, name, var).map_err(|e| format!("{e:#}"))?;
         let startup = Duration::from_secs(s.startup_secs());
         let mut c = match t {
             Transport::Stdio {
@@ -125,7 +129,9 @@ impl Client {
                         Probe::Legacy => c.initialize(startup)?,
                         Probe::Fail(why) => return Err(why),
                     },
-                    Err(Fail::Http { status: 401, .. }) => return Err(needs_login(name, had)),
+                    Err(Fail::Http { status: 401, .. }) => {
+                        return Err(needs_login(name, had, c.saved_key))
+                    }
                     Err(Fail::Http {
                         status: 400 | 404 | 405,
                         rpc_code,
@@ -160,6 +166,7 @@ impl Client {
             next: 0,
             tool_timeout: Duration::from_secs(s.tool_secs()),
             oauth,
+            saved_key: s.secret_header.is_some(),
         }
     }
 
@@ -176,7 +183,9 @@ impl Client {
                 &never,
             )
             .map_err(|e| match e {
-                Fail::Http { status: 401, .. } => needs_login(&self.name, self.oauth.is_some()),
+                Fail::Http { status: 401, .. } => {
+                    needs_login(&self.name, self.oauth.is_some(), self.saved_key)
+                }
                 e => format!("initialize: {e}"),
             })?;
         self.era = protocol::initialized(&r)?;

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::config::{Config, Server};
+use super::config::{self, Config, Server};
 use super::*;
 
 const FAKE: &str = r#"#!/bin/sh
@@ -340,6 +340,61 @@ fn a_handshake_era_http_server_gets_its_session_and_version_headers() {
         !seen[1].headers.contains_key("mcp-protocol-version"),
         "initialize goes without one"
     );
+}
+
+#[test]
+fn a_key_saved_by_mcp_is_sent_and_a_refused_one_says_to_set_it_again() {
+    let want = format!("k{}", std::process::id());
+    let expected = want.clone();
+    let (port, seen) = serve(Arc::new(move |req: &Seen, _| {
+        let (v, m) = rpc(req);
+        let id = v["id"].clone();
+        if req.headers.get("x-api-key") != Some(&expected) {
+            return (401, vec![], String::new());
+        }
+        match m.as_str() {
+            "server/discover" => json_reply(
+                json!({"jsonrpc": "2.0", "id": id, "result": {"supportedVersions": ["2026-07-28"]}}),
+            ),
+            _ => json_reply(
+                json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [{"name": "t", "inputSchema": {"type": "object"}}]}}),
+            ),
+        }
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let s = Server {
+        url: Some(format!("http://127.0.0.1:{port}/mcp")),
+        secret_header: Some("X-API-Key".into()),
+        enabled: true,
+        ..Server::default()
+    };
+    let missing = client::Client::connect("k", &s, home, &no_env)
+        .err()
+        .unwrap();
+    assert!(missing.contains("saved key is missing"), "{missing}");
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "nothing is sent without the key"
+    );
+
+    config::save_secret(home, "k", "wrong").unwrap();
+    let refused = client::Client::connect("k", &s, home, &no_env)
+        .err()
+        .unwrap();
+    assert!(
+        refused.contains("refused the saved key") && refused.contains("/mcp"),
+        "{refused}"
+    );
+
+    config::save_secret(home, "k", &want).unwrap();
+    let c = client::Client::connect("k", &s, home, &no_env).unwrap();
+    assert_eq!(c.tools.len(), 1);
+    assert!(!seen
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.headers.contains_key("authorization")));
 }
 
 #[test]
