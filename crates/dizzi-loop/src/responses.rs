@@ -253,11 +253,8 @@ impl http::Assembler for Events {
                 self.response = Some(e["response"].clone());
                 None
             }
-            "response.failed" => {
-                let err = &e["response"]["error"];
-                return Err(failure(err["code"].as_str(), err["message"].as_str()));
-            }
-            "error" => return Err(failure(e["code"].as_str(), e["message"].as_str())),
+            "response.failed" => return Err(failure(&e["response"]["error"], &e)),
+            "error" => return Err(failure(&e, &e)),
             _ => None,
         })
     }
@@ -357,9 +354,30 @@ impl http::Assembler for Events {
     }
 }
 
-/// A failure the API reported mid-stream. Its server errors are retried;
-/// spent usage is `Exhausted`, which the agent fails over on.
-fn failure(code: Option<&str>, message: Option<&str>) -> anyhow::Error {
+/// A failure the API reported mid-stream, from its error object `err`
+/// (documented flat, sometimes nested under `error`) within `event`. Its
+/// server errors are retried; spent usage is `Exhausted`, which the agent
+/// fails over on. A failure that names neither code nor message quotes the
+/// event, so the reason is never lost.
+fn failure(err: &Value, event: &Value) -> anyhow::Error {
+    let field = |k: &str| err[k].as_str().or_else(|| err["error"][k].as_str());
+    let (code, message) = (field("code"), field("message"));
+    if code.is_none() && message.is_none() {
+        let raw = event.to_string();
+        let cut = raw.char_indices().nth(600).map_or(raw.len(), |(i, _)| i);
+        return StreamError {
+            message: format!(
+                "the API failed the response without a code or message: {}",
+                &raw[..cut]
+            ),
+            retryable: false,
+        }
+        .into();
+    }
+    failure_of(code, message)
+}
+
+fn failure_of(code: Option<&str>, message: Option<&str>) -> anyhow::Error {
     if code.is_some_and(crate::failover::exhausted_code) {
         let why = code
             .and_then(|c| plan_error(c, None))
@@ -653,6 +671,25 @@ mod tests {
             .feed(r#"{"type": "error", "code": "rate_limit_exceeded", "message": "slow down"}"#)
             .unwrap_err();
         assert!(format!("{e:#}").contains("slow down"), "{e:#}");
+        // Failure events in shapes other than the documented one keep
+        // what they say, so the human sees why the response failed.
+        let nested = Events::default()
+            .feed(r#"{"type": "error", "error": {"code": "server_error", "message": "upstream"}}"#)
+            .unwrap_err()
+            .downcast::<StreamError>()
+            .unwrap();
+        assert!(
+            nested.message.contains("upstream") && nested.retryable,
+            "{}",
+            nested.message
+        );
+        let bare = Events::default()
+            .feed(r#"{"type": "response.failed", "response": {"status": "failed", "error": null, "detail": "odd"}}"#)
+            .unwrap_err();
+        assert!(
+            format!("{bare:#}").contains("\"detail\":\"odd\""),
+            "{bare:#}"
+        );
     }
 
     #[test]
@@ -755,7 +792,7 @@ mod tests {
         assert_eq!(plan_refusal(500, "not json"), None);
         // Mid-stream, the same codes read the same way; the spent limit is
         // `Exhausted`, which is never retried and fails over.
-        let e = failure(Some("subscription_sharing_usage_limit_exceeded"), None);
+        let e = failure_of(Some("subscription_sharing_usage_limit_exceeded"), None);
         let e = e.downcast_ref::<crate::failover::Exhausted>().unwrap();
         assert!(e.why.contains("usage limit"), "{e}");
     }
