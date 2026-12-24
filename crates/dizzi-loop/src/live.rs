@@ -373,6 +373,40 @@ fn signal(sig: &str, t: &Target) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// A process's pid, group and `ps` state (`Z` for a zombie).
+pub type State = (u32, u32, String);
+
+/// Parses `ps -A -o pid=,pgid=,stat=`.
+pub fn parse_states(text: &str) -> Vec<State> {
+    text.lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            Some((
+                w.next()?.parse().ok()?,
+                w.next()?.parse().ok()?,
+                w.next()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// Whether anything the target names is still running. A zombie has
+/// exited and only waits for its parent to reap it; `kill -0` on Linux
+/// still finds it, so liveness is read from `ps` instead.
+pub fn alive(t: &Target, states: &[State]) -> bool {
+    states.iter().any(|(pid, pgid, stat)| {
+        !stat.starts_with('Z')
+            && match t {
+                Target::Group(g) => pgid == g,
+                Target::Pid(p) => pid == p,
+            }
+    })
+}
+
+fn states() -> Result<Vec<State>> {
+    Ok(parse_states(&ps(&["-A", "-o", "pid=,pgid=,stat="])?))
+}
+
 /// Asks the targets to stop (TERM), and forces (KILL) whatever is still
 /// alive after `grace`. Errors name what survived both.
 pub fn kill(targets: &[Target], grace: Duration) -> Result<()> {
@@ -380,13 +414,15 @@ pub fn kill(targets: &[Target], grace: Duration) -> Result<()> {
     let until = Instant::now() + grace;
     while !left.is_empty() && Instant::now() < until {
         thread::sleep(Duration::from_millis(50));
-        left.retain(|t| signal("-0", t));
+        let now = states()?;
+        left.retain(|t| alive(t, &now));
     }
     for t in &left {
         signal("-KILL", t);
     }
     thread::sleep(Duration::from_millis(100));
-    left.retain(|t| signal("-0", t));
+    let now = states()?;
+    left.retain(|t| alive(t, &now));
     if left.is_empty() {
         Ok(())
     } else {
@@ -765,6 +801,19 @@ mod tests {
             "background · pid 200 · up 01:00 · 2 processes · :3000 :3001 · npm run dev"
         );
         assert_eq!((r[1].session, r[1].job), (0, Some(0)));
+    }
+
+    #[test]
+    fn a_zombie_is_not_alive() {
+        let st = parse_states("  10    10 Z\n  11    10 Z+\n  20    20 S+\n");
+        assert!(
+            !alive(&Target::Group(10), &st),
+            "a group of zombies has exited"
+        );
+        assert!(!alive(&Target::Pid(11), &st));
+        assert!(alive(&Target::Group(20), &st));
+        assert!(alive(&Target::Pid(20), &st));
+        assert!(!alive(&Target::Pid(99), &st));
     }
 
     #[test]
