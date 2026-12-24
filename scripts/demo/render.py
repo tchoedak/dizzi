@@ -88,7 +88,8 @@ def main(session, outdir, title):
             best_box = (steps, svg(scr2, rows, title, scale=2.0))
         out.append((t, box, svg(scr2, rows, title)))
     final = svg(scr2, rows, title, scale=2.0)
-    open(f"{outdir}/dizzi-turn.png", "wb").write(png(best_box[1]))
+    if best_box:  # a recording with no model turn (scripts/demo/ps.sh) has none
+        open(f"{outdir}/dizzi-turn.png", "wb").write(png(best_box[1]))
     open(f"{outdir}/dizzi-done.png", "wb").write(png(final))
     # GIF: real time while typing, 8x while the turn runs; no delay under 40ms.
     timed, pending = [], 0.0
@@ -105,7 +106,7 @@ def main(session, outdir, title):
     q[0].save(f"{outdir}/dizzi-demo.gif", save_all=True, append_images=q[1:], loop=0,
               duration=[max(40, int(round(d * 1000 / 10) * 10)) for _, d in timed], optimize=True, disposal=1)
     total = sum(d for _, d in timed)
-    print(f"{len(out)} screens -> {len(timed)} GIF frames, {total:.1f}s; {rows} rows; mid-turn still has {best_box[0]} steps")
+    print(f"{len(out)} screens -> {len(timed)} GIF frames, {total:.1f}s; {rows} rows" + (f"; mid-turn still has {best_box[0]} steps" if best_box else ""))
 
 if __name__ == "__main__":
     main(sys.argv[1], sys.argv[2], sys.argv[3])

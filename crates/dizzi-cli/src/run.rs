@@ -24,7 +24,7 @@ use dizzi_loop::mcp::{Mcp, McpTool, Started};
 use dizzi_loop::responses::Responses;
 use dizzi_loop::tools::Workspace;
 use dizzi_loop::view::{Plain, View};
-use signal_hook::consts::SIGINT;
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use crate::editor::{Choice, Command as MenuCommand};
 use crate::focus::{summary_lines, Focus, Line, Style, Summary};
@@ -206,7 +206,7 @@ fn theme(flag: Option<&str>, last: Option<&'static Theme>) -> Result<&'static Th
 }
 
 /// The colors to draw in, if any: `theme` at the terminal's depth.
-fn paint(theme: &'static Theme) -> Option<Palette> {
+pub(crate) fn paint(theme: &'static Theme) -> Option<Palette> {
     color().then(|| Palette {
         theme,
         depth: crate::theme::depth(std::env::var("COLORTERM").ok().as_deref()),
@@ -935,11 +935,12 @@ fn command(line: &str) -> Option<(&str, &str)> {
 }
 
 /// The REPL's commands, in the order the prompt's menu lists them.
-const COMMANDS: [&str; 10] = [
+const COMMANDS: [&str; 11] = [
     "/model",
     "/effort",
     "/providers",
     "/mcp",
+    "/ps",
     "/failover",
     "/theme",
     "/new",
@@ -1769,6 +1770,17 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
     agent.header = args.header;
     agent.gating = args.gating;
     agent.nap_at = args.nap_at;
+    // Listed by /ps and `dizzi ps` in every session; without it this one is
+    // invisible there, which is said rather than hidden.
+    match dizzi_loop::live::Handle::register(
+        home,
+        &agent.session_id,
+        &agent.workspace.root,
+        &agent.settings.model,
+    ) {
+        Ok(h) => agent.workspace.registry = Some(Arc::new(h)),
+        Err(e) => eprintln!("dizzi: /ps will not list this session: {e:#}"),
+    }
     if args.failover {
         // A chain that does not read stops the run here, not when usage
         // runs out.
@@ -1911,6 +1923,33 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
         signal_hook::flag::register_conditional_shutdown(SIGINT, 130, flag.clone())
             .context("install the Ctrl-C handler")?;
         signal_hook::flag::register(SIGINT, flag).context("install the Ctrl-C handler")?;
+    }
+    // /ps in another session ends this one with SIGTERM: put the terminal
+    // back and remove the record before going.
+    {
+        let tty = screen.tty.clone();
+        let record = agent
+            .workspace
+            .registry
+            .as_ref()
+            .map(|h| h.path().to_owned());
+        let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP])
+            .context("install the SIGTERM handler")?;
+        thread::spawn(move || {
+            if let Some(sig) = signals.forever().next() {
+                if let Some(t) = &tty {
+                    let _ = t.restore();
+                }
+                let _ = crossterm::terminal::disable_raw_mode();
+                if let Some(p) = &record {
+                    let _ = std::fs::remove_file(p);
+                }
+                if sig == SIGTERM {
+                    eprintln!("\r\ndizzi: this session was ended (SIGTERM, likely /ps in another session)\r");
+                }
+                std::process::exit(128 + sig);
+            }
+        });
     }
 
     if let Some(p) = args.prompt {
@@ -2144,6 +2183,17 @@ pub fn run(args: RunArgs, home: &Path, socket: PathBuf) -> Result<u8> {
                     crate::mcp::manager::manage(&mut agent, home, &mut started, paint)
                 {
                     eprintln!("dizzi: /mcp: {e:#}");
+                }
+                continue;
+            }
+            Input::Line(l) if command(&l).is_some_and(|(w, _)| w == "/ps") => {
+                let r = if term.is_some() {
+                    crate::ps::view(home, paint)
+                } else {
+                    crate::ps::print(home)
+                };
+                if let Err(e) = r {
+                    eprintln!("dizzi: /ps: {e:#}");
                 }
                 continue;
             }

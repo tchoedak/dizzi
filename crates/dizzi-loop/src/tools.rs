@@ -111,6 +111,9 @@ pub struct Workspace {
     /// Canonical directories beyond the root the file tools may use, and
     /// bash may write unless read-only (`--add-dir`).
     pub dirs: Vec<PathBuf>,
+    /// This session's live record (`/ps`): each command's process group is
+    /// written there while it runs and while what it left behind lives.
+    pub registry: Option<Arc<crate::live::Handle>>,
 }
 
 /// The tail of a running command's output.
@@ -243,6 +246,7 @@ impl Workspace {
             changed_sources: Vec::new(),
             read_only: false,
             dirs: Vec::new(),
+            registry: None,
         })
     }
 
@@ -588,9 +592,47 @@ impl Workspace {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut child = match cmd.spawn() {
+        let child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => return fail(format!("could not start the command: {e}")),
+        };
+        let pgid = child.id();
+        let mut registry_error = None;
+        if let Some(r) = &self.registry {
+            let command = host_input["command"].as_str().unwrap_or_default();
+            if let Err(e) = r.started(pgid, command) {
+                registry_error = Some(format!("{e:#}"));
+            }
+        }
+        let outcome = self.wait(child, secs, host_input);
+        if let Some(r) = &self.registry {
+            if let Err(e) = r.finished(pgid, &outcome.background) {
+                registry_error.get_or_insert(format!("{e:#}"));
+            }
+        }
+        match registry_error {
+            None => outcome,
+            Some(e) => Outcome {
+                content: format!(
+                    "{}\n[could not update the /ps record: {e}]",
+                    outcome.content
+                ),
+                ..outcome
+            },
+        }
+    }
+
+    /// Waits for a started command under the time limit and the interrupt.
+    fn wait(&self, mut child: std::process::Child, secs: u64, host_input: Value) -> Outcome {
+        let fail = |e: String| Outcome {
+            content: e,
+            is_error: true,
+            exit_code: None,
+            timed_out: false,
+            interrupted: false,
+            background: Vec::new(),
+            host_tool: "Bash".into(),
+            host_input: host_input.clone(),
         };
         let mut stdout = child.stdout.take().expect("piped stdout");
         let (done, output) = mpsc::channel();
