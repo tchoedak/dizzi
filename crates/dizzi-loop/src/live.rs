@@ -9,7 +9,7 @@
 //! killed only while a verified member is alive in it: the kernel does not
 //! reuse a group's id while the group has members.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -27,6 +27,10 @@ use crate::tools::BackgroundProcess;
 pub struct Proc {
     pub pid: u32,
     pub pgid: u32,
+    /// Tenths of a percent of one CPU (`ps` prints one decimal).
+    pub cpu_tenths: u32,
+    /// Resident memory in KiB.
+    pub rss_kib: u64,
     /// Time since it started, as `ps` prints it (`[[dd-]hh:]mm:ss`).
     pub elapsed: String,
     /// Start time, as `ps` prints it: identifies the process across a
@@ -83,7 +87,8 @@ pub struct LiveJob {
 pub struct LiveSession {
     pub record: Record,
     pub path: PathBuf,
-    pub elapsed: String,
+    /// The session's own dizzi process.
+    pub proc: Proc,
     /// The session reading the snapshot.
     pub this: bool,
     pub jobs: Vec<LiveJob>,
@@ -105,7 +110,10 @@ pub enum Target {
     Pid(u32),
 }
 
-/// Parses `ps -A -o pid=,pgid=,etime=,lstart=,command=` run with `LC_ALL=C`
+/// The `ps -o` columns `parse_ps` reads.
+const PS_FORMAT: &str = "pid=,pgid=,pcpu=,rss=,etime=,lstart=,command=";
+
+/// Parses `ps -o` with `PS_FORMAT`, run with `LC_ALL=C`
 /// (`lstart` is five words: `Mon Jun  2 10:11:12 2025`).
 pub fn parse_ps(text: &str) -> Vec<Proc> {
     text.lines()
@@ -113,6 +121,8 @@ pub fn parse_ps(text: &str) -> Vec<Proc> {
             let mut w = line.split_whitespace();
             let pid = w.next()?.parse().ok()?;
             let pgid = w.next()?.parse().ok()?;
+            let cpu: f32 = w.next()?.parse().ok()?;
+            let rss_kib = w.next()?.parse().ok()?;
             let elapsed = w.next()?.to_string();
             let started: Vec<&str> = w.by_ref().take(5).collect();
             if started.len() < 5 {
@@ -121,6 +131,8 @@ pub fn parse_ps(text: &str) -> Vec<Proc> {
             Some(Proc {
                 pid,
                 pgid,
+                cpu_tenths: (cpu * 10.0).round() as u32,
+                rss_kib,
                 elapsed,
                 started: started.join(" "),
                 command: w.collect::<Vec<_>>().join(" "),
@@ -164,7 +176,7 @@ pub fn resolve(
             .filter_map(|j| live_job(j, procs))
             .collect();
         s.sessions.push(LiveSession {
-            elapsed: proc.elapsed.clone(),
+            proc: proc.clone(),
             this: record.pid == me,
             record,
             path,
@@ -273,11 +285,7 @@ fn ps(args: &[&str]) -> Result<String> {
 
 /// Every process, one snapshot.
 pub fn processes() -> Result<Vec<Proc>> {
-    Ok(parse_ps(&ps(&[
-        "-A",
-        "-o",
-        "pid=,pgid=,etime=,lstart=,command=",
-    ])?))
+    Ok(parse_ps(&ps(&["-A", "-o", PS_FORMAT])?))
 }
 
 /// The start times of these pids, for those still alive.
@@ -290,18 +298,13 @@ fn start_times(pids: &[u32]) -> Result<Vec<Member>> {
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    Ok(parse_ps(&ps(&[
-        "-o",
-        "pid=,pgid=,etime=,lstart=,command=",
-        "-p",
-        &list,
-    ])?)
-    .into_iter()
-    .map(|p| Member {
-        pid: p.pid,
-        started: p.started,
-    })
-    .collect())
+    Ok(parse_ps(&ps(&["-o", PS_FORMAT, "-p", &list])?)
+        .into_iter()
+        .map(|p| Member {
+            pid: p.pid,
+            started: p.started,
+        })
+        .collect())
 }
 
 /// Reads every record and checks it against the processes now running.
@@ -546,105 +549,12 @@ impl Drop for Handle {
     }
 }
 
-/// Rows of the `/ps` view, in order: each session, then its processes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Row {
-    /// 0 for a session, 1 for a process.
-    pub depth: u8,
-    pub text: String,
-    pub detail: Option<String>,
-    /// Index into the snapshot's sessions, and the job within it.
-    pub session: usize,
-    pub job: Option<usize>,
-}
-
 /// `p` with the home directory shown as `~`.
 pub fn tilde(p: &str, home_dir: Option<&str>) -> String {
     match home_dir {
         Some(h) if !h.is_empty() && p.starts_with(h) => format!("~{}", &p[h.len()..]),
         _ => p.to_string(),
     }
-}
-
-pub fn rows(s: &Snapshot, ports: &HashMap<u32, Vec<u16>>, home_dir: Option<&str>) -> Vec<Row> {
-    let mut out = Vec::new();
-    for (si, sess) in s.sessions.iter().enumerate() {
-        let r = &sess.record;
-        let n: usize = sess.jobs.iter().map(|j| j.procs.len()).sum();
-        let mut text = format!(
-            "session {} · {} · {} · up {}",
-            r.pid,
-            tilde(&r.cwd, home_dir),
-            r.model,
-            sess.elapsed
-        );
-        text.push_str(&match n {
-            0 => " · no processes".to_string(),
-            1 => " · 1 process".to_string(),
-            n => format!(" · {n} processes"),
-        });
-        if sess.this {
-            text.push_str(" · this session");
-        }
-        out.push(Row {
-            depth: 0,
-            text,
-            detail: r.goal.clone(),
-            session: si,
-            job: None,
-        });
-        for (ji, j) in sess.jobs.iter().enumerate() {
-            let mut by_cmd: BTreeMap<u32, &Proc> = BTreeMap::new();
-            for p in &j.procs {
-                by_cmd.insert(p.pid, p);
-            }
-            let leader = j
-                .procs
-                .iter()
-                .find(|p| p.pid == j.pgid)
-                .unwrap_or(&j.procs[0]);
-            let job_ports: Vec<String> = j
-                .procs
-                .iter()
-                .flat_map(|p| ports.get(&p.pid).into_iter().flatten())
-                .map(|p| format!(":{p}"))
-                .collect();
-            let mut text = format!(
-                "{} · pid {} · up {}",
-                if j.running {
-                    "running now"
-                } else {
-                    "background"
-                },
-                leader.pid,
-                leader.elapsed
-            );
-            if j.procs.len() > 1 {
-                text.push_str(&format!(" · {} processes", j.procs.len()));
-            }
-            if !job_ports.is_empty() {
-                text.push_str(&format!(" · {}", job_ports.join(" ")));
-            }
-            text.push_str(&format!(
-                " · {}",
-                j.command.split_whitespace().collect::<Vec<_>>().join(" ")
-            ));
-            out.push(Row {
-                depth: 1,
-                text,
-                detail: Some(
-                    by_cmd
-                        .values()
-                        .map(|p| format!("{} {}", p.pid, p.command))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                ),
-                session: si,
-                job: Some(ji),
-            });
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -657,6 +567,8 @@ mod tests {
         Proc {
             pid,
             pgid,
+            cpu_tenths: 0,
+            rss_kib: 1024,
             elapsed: "01:00".into(),
             started: "Mon Jun 2 10:11:12 2025".into(),
             command: cmd.into(),
@@ -685,12 +597,16 @@ mod tests {
 
     #[test]
     fn parses_ps_with_its_five_word_start_time() {
-        let text = format!("  412   412     01:02 {START} /bin/sh -c npm run dev\nbad line\n");
+        let text = format!(
+            "  412   412  12.5  20480     01:02 {START} /bin/sh -c npm run dev\nbad line\n"
+        );
         assert_eq!(
             parse_ps(&text),
             vec![Proc {
                 pid: 412,
                 pgid: 412,
+                cpu_tenths: 125,
+                rss_kib: 20480,
                 elapsed: "01:02".into(),
                 started: "Mon Jun 2 10:11:12 2025".into(),
                 command: "/bin/sh -c npm run dev".into(),
@@ -773,34 +689,6 @@ mod tests {
     fn unreadable_records_are_reported_not_skipped() {
         let s = resolve(vec![("bad".into(), Err("eof".into()))], &[], 1);
         assert_eq!(s.broken, vec![(PathBuf::from("bad"), "eof".to_string())]);
-    }
-
-    #[test]
-    fn rows_show_sessions_then_their_processes_with_ports() {
-        let job = Job {
-            pgid: 200,
-            command: "npm   run dev".into(),
-            members: vec![member(200)],
-            running: false,
-        };
-        let procs = [
-            proc(100, 100, "dizzi run"),
-            proc(200, 200, "node"),
-            proc(201, 200, "node w"),
-        ];
-        let s = resolve(vec![("a".into(), Ok(record(100, vec![job])))], &procs, 100);
-        let ports = HashMap::from([(201, vec![3000, 3001])]);
-        let r = rows(&s, &ports, Some("/Users/me"));
-        assert_eq!(
-            r[0].text,
-            "session 100 · ~/repo · m · up 01:00 · 2 processes · this session"
-        );
-        assert_eq!(r[0].detail.as_deref(), Some("ship it"));
-        assert_eq!(
-            r[1].text,
-            "background · pid 200 · up 01:00 · 2 processes · :3000 :3001 · npm run dev"
-        );
-        assert_eq!((r[1].session, r[1].job), (0, Some(0)));
     }
 
     #[test]
