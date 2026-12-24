@@ -899,7 +899,9 @@ pub fn check_processes(pids: &[u32]) -> Result<Vec<(u32, ProcessState)>, String>
         .args(["-o", "pid=", "-p", &list])
         .output()
         .map_err(|e| format!("could not run /bin/ps: {e}"))?;
-    if !output.status.success() {
+    // `ps -p` exits 1, saying nothing, when none of the pids exist: every
+    // job has exited, which is an answer, not a failure.
+    if !output.status.success() && !output.stderr.is_empty() {
         return Err(format!("/bin/ps failed: {}", diagnostic(&output.stderr)));
     }
     let alive: std::collections::HashSet<u32> = String::from_utf8_lossy(&output.stdout)
