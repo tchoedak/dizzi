@@ -56,7 +56,7 @@ impl Tally {
     /// False-done turns as a share of turns with edits.
     pub fn rate(&self) -> Option<f64> {
         let n = self.with_edits();
-        (n > 0).then(|| self.false_done as f64 / n as f64)
+        (n > 0).then_some(self.false_done as f64 / n as f64)
     }
 }
 
@@ -340,7 +340,7 @@ pub fn score(report: &Report, labels: &str) -> Result<Score> {
         false_done += corpus(c) * fd / n;
         edits += corpus(c) * (1.0 - no_edit / n);
     }
-    s.corrected_rate = (edits > 0.0).then(|| false_done / edits);
+    s.corrected_rate = (edits > 0.0).then_some(false_done / edits);
     Ok(s)
 }
 
