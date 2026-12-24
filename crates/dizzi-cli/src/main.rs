@@ -21,6 +21,7 @@ mod markdown;
 mod mascot;
 mod mcp;
 mod prompt;
+mod ps;
 mod review_hook;
 mod run;
 mod theme;
@@ -71,6 +72,8 @@ enum Cmd {
     Daemon,
     /// Check whether dizzid is running.
     Status,
+    /// Live dizzi sessions and the processes they started; `k` kills one.
+    Ps,
     /// Recent episodes (recorded tool calls), newest first.
     Episodes {
         /// Only this session.
@@ -470,6 +473,7 @@ fn main() -> ExitCode {
         Cmd::Fb(args) => run_fb(args),
         Cmd::Daemon => Ok(dizzid::entry::main(&dizzi_agent_ready)),
         Cmd::Status => run_status(),
+        Cmd::Ps => run_ps(),
         Cmd::Providers => run_providers(),
         Cmd::Episodes { session, limit } => run_episodes(session, limit),
         Cmd::Memory { action } => run_memory(action),
@@ -1156,6 +1160,16 @@ fn run_sleep(days: Option<u32>, dry_run: bool) -> Result<ExitCode> {
 }
 
 /// Reports without starting dizzid: status is how you find out it is down.
+fn run_ps() -> Result<ExitCode> {
+    let home = paths::dizzi_home()?;
+    if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        ps::view(&home, run::paint(theme::THEMES[0]))?;
+    } else {
+        ps::print(&home)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run_status() -> Result<ExitCode> {
     let c = DaemonClient::new(paths::socket_path(&paths::dizzi_home()?));
     match c.call::<_, Pong>(rpc::PING, &serde_json::json!({})) {

@@ -457,6 +457,15 @@ impl Agent {
     /// end of the user message.
     fn push_header(&mut self, prompt_id: &str) -> Result<()> {
         self.refresh_background();
+        if let Some(r) = &self.workspace.registry {
+            if let Err(e) = r.describe(
+                &self.session_id,
+                &self.settings.model,
+                self.ledger.goal.as_deref(),
+            ) {
+                self.say(&format!("dizzi: could not update the /ps record: {e:#}"));
+            }
+        }
         let body = Body::gather(&self.workspace.root, self.workspace.sandbox);
         self.ledger.observe_git(&body.git);
         self.workspace.changed_sources(

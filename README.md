@@ -24,9 +24,16 @@ One binary, `dizzi`: the agent, and its daemon dizzid (`dizzi daemon`).
 | ✅ | **Cost per turn** | Every turn ends with its tokens and cost |
 | ✅ | **Refusal recovery** | A declined request is resent to Anthropic's fallback model instead of ending the task |
 | ✅ | **Sessions** | `/new` starts a fresh one and `/resume` lists and takes up an old one in place; `dizzi run --resume` picks up the last one in the repo |
+| ✅ | **Live sessions and processes** | `/ps` (or `dizzi ps`) lists every running dizzi session and the servers and scripts its commands left running, with ports; `k` kills one, or ends a whole session |
 | ✅ | **Claude Code and Codex hooks** | The same mechanisms run inside other harnesses ([docs/hooks.md](docs/hooks.md)) |
 | ✅ | **Ablation flags** | Every mechanism can be switched off and measured (`dizzi bench`, `dizzi eval`) |
 | 🔜 | **Habits and learned caution** | Compiling repeated work into habits; slowing down where past turns went wrong |
+
+### What is still running, and who started it
+
+`/ps` shows every live dizzi session with the processes its commands started, the ports they listen on, and the command that started them. `k` on a process stops its whole process group; `k` on another session asks once, then stops everything it started and ends it.
+
+![/ps listing two dizzi sessions, killing a background server, then ending the other session](docs/assets/dizzi-ps.gif)
 
 ## Benchmarks
 
